@@ -1,9 +1,26 @@
-#include <iostream> 
+#include <iostream>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <cstdlib>
+#include <string>
+#include <vector>
+#include <functional>
+#include <algorithm>
 #include "raylib.h"
+#include "raymath.h"
+#include "rlgl.h"
 
-enum Screen { SCREEN_START, SCREEN_LOCATIONS };
+// ---- Build ----
+// Linux:
+//   g++ -std=c++17 -O2 OceanHackathon.cpp -o Trajectory $(pkg-config --cflags --libs raylib)
+// macOS: built as a double-clickable app on GitHub by .github/workflows/build-macos.yml
 
+enum Screen { SCREEN_START, SCREEN_LOCATIONS, SCREEN_LOADING, SCREEN_OCEAN };
+
+// =====================================================================
+//  2D UI HELPERS (unchanged)
+// =====================================================================
 void DrawPixelGrid(int width, int height, int spacing, int labelEvery) {
     const Color minor = {40, 40, 40, 255};
     const Color major = {80, 80, 80, 255};
@@ -56,9 +73,1911 @@ Rectangle CoverSource(Texture2D tex, int sw, int sh, float focusY) {
     return { (tex.width - srcW) / 2.0f, (tex.height - srcH) * focusY, srcW, srcH };
 }
 
+// =====================================================================
+//  OCEAN LOCATIONS
+//  World units are metres. You spawn at (0, 0) above the water, looking along +Z.
+//  Every value below is safe to tweak.
+// =====================================================================
+struct OceanEnv {
+    const char* name;
+    float   sunAzimuth, sunElevation;   // degrees. azimuth 0 = straight ahead at spawn, + = to your left
+    Vector3 sunColor, skyZenith, skyHorizon;
+    float   cloudCover;                 // 0..1
+    float   fogDensity;                 // distance haze per metre (bigger = hazier horizon)
+    Vector3 waterDeep;                  // colour of the water column (what the seabed fades into)
+    Vector3 waterSurface;               // colour of light scattered at the surface
+    float   clarity;                    // metres. bigger = clearer water = seabed visible from deeper.
+                                        // Deep sites are exaggerated on purpose so the bottom stays visible.
+    Vector3 absorbRatio;                // how fast red/green/blue fade underwater (real water loses red first)
+    float   waveScale;                  // wave steepness multiplier (0 = flat calm)
+    float   waveLength;                 // wavelength multiplier (bigger = longer, slower swell)
+    float   waveDir;                    // degrees, main swell direction
+    float   foam;                       // whitecaps 0..1
+    float   sprayRate;                  // spray bursts per second off the wave crests
+    int     ambientKind;                // 0 = drifting sea mist, 1 = falling snow
+    int     ambientCount;
+    Color   planktonTint;               // particles suspended in the water
+};
+
+static const OceanEnv ENVS[3] = {
+    {   // ---- Great Barrier Reef: shallow, clear, tropical. Lagoon floor ~13-23 m ----
+        "Great Barrier Reef",
+        35.0f, 58.0f,
+        { 1.00f, 0.96f, 0.88f }, { 0.14f, 0.40f, 0.84f }, { 0.62f, 0.80f, 0.95f },
+        0.35f, 0.00007f,
+        { 0.02f, 0.40f, 0.55f }, { 0.04f, 0.50f, 0.58f },
+        40.0f, { 1.5f, 1.0f, 0.85f },      // gentle red loss keeps the coral colourful
+        0.45f, 0.85f, 20.0f, 0.15f, 5.0f,
+        0, 25, { 170, 255, 235, 255 }
+    },
+    {   // ---- Monterey Canyon: cold Pacific swell above a ~1,000 m deep submarine canyon ----
+        "Monterey Canyon",
+        15.0f, 28.0f,
+        { 1.00f, 0.90f, 0.75f }, { 0.33f, 0.50f, 0.74f }, { 0.78f, 0.82f, 0.86f },
+        0.55f, 0.00022f,
+        { 0.02f, 0.17f, 0.21f }, { 0.05f, 0.25f, 0.29f },
+        1800.0f, { 3.2f, 1.0f, 0.75f },
+        0.70f, 1.40f, -15.0f, 0.50f, 22.0f,
+        0, 70, { 170, 235, 165, 255 }
+    },
+    {   // ---- Arctic: ~1,250 m deep basin, low polar sun, sea ice and icebergs ----
+        "Arctic Bottom",
+        -25.0f, 9.0f,
+        { 1.00f, 0.78f, 0.55f }, { 0.30f, 0.45f, 0.68f }, { 0.86f, 0.80f, 0.78f },
+        0.25f, 0.00011f,
+        { 0.01f, 0.11f, 0.17f }, { 0.03f, 0.16f, 0.23f },
+        2200.0f, { 3.2f, 1.0f, 0.75f },
+        0.25f, 0.75f, 40.0f, 0.05f, 0.0f,
+        1, 1400, { 220, 240, 255, 255 }
+    },
+};
+
+static Vector3 SunDirection(const OceanEnv& e) {
+    float az = e.sunAzimuth * DEG2RAD, el = e.sunElevation * DEG2RAD;
+    return { cosf(el) * sinf(az), sinf(el), cosf(el) * cosf(az) };
+}
+
+// =====================================================================
+//  NOISE + RANDOM (CPU side)
+// =====================================================================
+static float Hash2i(int x, int y) {
+    uint32_t h = (uint32_t)x * 374761393u + (uint32_t)y * 668265263u;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    h ^= h >> 16;
+    return (h & 0xFFFFFF) / 16777215.0f;
+}
+static float Noise2(float x, float y) {
+    int xi = (int)floorf(x), yi = (int)floorf(y);
+    float fx = x - xi, fy = y - yi;
+    float ux = fx * fx * (3 - 2 * fx), uy = fy * fy * (3 - 2 * fy);
+    float a = Hash2i(xi, yi), b = Hash2i(xi + 1, yi), c = Hash2i(xi, yi + 1), d = Hash2i(xi + 1, yi + 1);
+    return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
+}
+static float Fbm2(float x, float y, int oct) {           // 0..1
+    float s = 0, a = 0.5f, norm = 0;
+    for (int i = 0; i < oct; i++) { s += a * Noise2(x, y); norm += a; x = x * 2.03f + 17.1f; y = y * 2.03f + 9.7f; a *= 0.5f; }
+    return s / norm;
+}
+static float Ridged2(float x, float y, int oct) {        // 0..1, sharp ridges (mountains)
+    float s = 0, a = 0.5f, norm = 0;
+    for (int i = 0; i < oct; i++) { float n = 1 - fabsf(Noise2(x, y) * 2 - 1); s += a * n * n; norm += a; x = x * 2.03f + 17.1f; y = y * 2.03f + 9.7f; a *= 0.5f; }
+    return s / norm;
+}
+static float SmoothStepF(float e0, float e1, float x) {
+    float t = Clamp((x - e0) / (e1 - e0), 0.0f, 1.0f);
+    return t * t * (3 - 2 * t);
+}
+
+// Small deterministic random generator (same chunk -> same coral every time)
+struct Rng {
+    uint32_t s;
+    explicit Rng(uint32_t seed) : s(seed * 2654435761u + 0x9E3779B9u) { if (s == 0) s = 1; for (int i = 0; i < 4; i++) next(); }
+    uint32_t next() { s ^= s << 13; s ^= s >> 17; s ^= s << 5; return s; }
+    float f() { return (next() & 0xFFFFFF) / 16777216.0f; }
+    float r(float a, float b) { return a + (b - a) * f(); }
+    int   i(int a, int b) { return a + (int)(f() * (b - a + 1)); }     // inclusive
+};
+static uint32_t HashCell(int x, int z) { return (uint32_t)x * 73856093u ^ (uint32_t)z * 19349663u ^ 0x5bd1e995u; }
+
+// =====================================================================
+//  TERRAIN HEIGHT PER LOCATION  (y < 0 = seabed, y > 0 = land)
+// =====================================================================
+static const float TERRAIN_R = 8000.0f;   // terrain covers -R..R on both axes
+
+// ---- Great Barrier Reef islands ----
+struct ReefIsland { float x, z, r, peak; bool cay; };
+static const ReefIsland REEF_ISLANDS[] = {
+    {  -250.0f,   400.0f, 120.0f,   7.0f, true  },   // small palm cay close to where you start
+    { -1900.0f,   900.0f, 650.0f, 210.0f, false },   // hilly, forested continental islands
+    {  2300.0f,  1500.0f, 900.0f, 330.0f, false },
+    {   700.0f,  4300.0f, 320.0f,  70.0f, false },
+    {  -800.0f, -2500.0f, 220.0f,   6.0f, true  },
+    {  2700.0f, -2000.0f, 520.0f, 150.0f, false },
+};
+static const int REEF_ISLAND_COUNT = sizeof(REEF_ISLANDS) / sizeof(REEF_ISLANDS[0]);
+static const float ISLAND_PATCH = 2.3f;   // fine terrain patch half-size, in island radii
+
+// Height of one island (sandy beach, then hills), continuing as a gentle underwater slope
+static float ReefIslandHeight(const ReefIsland& I, float x, float z, float* dOut) {
+    float dx = x - I.x, dz = z - I.z;
+    float fr = 1.6f / I.r;
+    float warp = (Fbm2(x * fr + I.x * 0.013f, z * fr + I.z * 0.017f, 3) - 0.5f) * 0.5f;   // wiggly coastline
+    float d = sqrtf(dx * dx + dz * dz) / I.r * (1.0f + warp);
+    *dOut = d;
+    if (d < 1.0f) {
+        float s     = 1.0f - d;
+        float b     = fminf(32.0f / I.r, 0.35f);                  // ~32 m wide beach
+        float beach = 2.2f * SmoothStepF(0.0f, b, s);
+        float rough = I.cay ? 1.0f : 0.6f + 0.8f * Ridged2(x * 0.004f, z * 0.004f, 5);
+        float hill  = (I.peak - 2.2f) * powf(SmoothStepF(b * 0.7f, b + 0.6f, s), 1.3f) * rough;
+        return beach + fmaxf(hill, 0.0f);
+    }
+    return -(d - 1.0f) * I.r * 0.07f - 40.0f * SmoothStepF(1.15f, 1.6f, d);
+}
+
+// Rocky mounds ("bommies") that coral grows on
+static float ReefBommieMask(float x, float z) {
+    float patch = Fbm2(x * 0.008f + 31.0f, z * 0.008f + 77.0f, 4);
+    return SmoothStepF(0.56f, 0.66f, patch) * SmoothStepF(15.0f, 45.0f, sqrtf(x * x + z * z));
+}
+static float ReefCoralDensity(float x, float z) {
+    float reef = SmoothStepF(0.42f, 0.60f, Fbm2(x * 0.012f + 5.0f, z * 0.012f + 3.0f, 3));
+    return 0.12f + 0.88f * fmaxf(reef, ReefBommieMask(x, z));
+}
+static float ReefSeagrassMask(float x, float z) {
+    return SmoothStepF(0.50f, 0.62f, Fbm2(x * 0.02f + 40.0f, z * 0.02f - 20.0f, 3));
+}
+
+static float ReefHeight(float x, float z) {
+    float h = -18.0f + (Fbm2(x * 0.004f, z * 0.004f, 4) - 0.5f) * 10.0f;       // lagoon floor, ~13-23 m deep
+    float top = -2.0f - Fbm2(x * 0.06f, z * 0.06f, 3) * 4.0f;                    // bommie tops 2-6 m deep
+    h = Lerp(h, top, ReefBommieMask(x, z));
+    for (int k = 0; k < REEF_ISLAND_COUNT; k++) {
+        const ReefIsland& I = REEF_ISLANDS[k];
+        float dx = x - I.x, dz = z - I.z;
+        if (dx * dx + dz * dz > (I.r * 2.3f) * (I.r * 2.3f)) continue;           // too far to matter
+        float d;
+        h = fmaxf(h, ReefIslandHeight(I, x, z, &d));
+        float flat = -1.6f - 1.2f * Fbm2(x * 0.02f, z * 0.02f, 2);              // shallow fringing reef flat
+        h = fmaxf(h, Lerp(flat, -40.0f, SmoothStepF(1.1f, 1.45f, d)));
+    }
+    return h;
+}
+
+static float MontereyHeight(float x, float z) {
+    // A bay: coast on both sides and behind you, open ocean ahead (+Z)
+    float wig        = (Fbm2(x * 0.0012f, z * 0.0012f, 4) - 0.5f) * 700.0f;
+    float coastX     = 3000.0f + fmaxf(z - 1500.0f, 0.0f) * 0.7f;
+    float inlandSide = fabsf(x) - coastX + wig;
+    float inlandBack = (-z) - (2600.0f + 300.0f * sinf(x * 0.0011f)) + wig;
+    float inland     = fmaxf(inlandSide, inlandBack);
+
+    if (inland > 0.0f) {   // land: bluffs, golden hills, coastal mountains up to ~1,000 m
+        float rise    = powf(SmoothStepF(0.0f, 3500.0f, inland), 0.8f);
+        float ridges  = 0.45f + 0.75f * Ridged2(x * 0.0011f + 5.0f, z * 0.0011f + 9.0f, 5);
+        float cliff   = 35.0f * SmoothStepF(0.0f, 120.0f, inland);
+        float lowBack = Lerp(1.0f, 0.55f, SmoothStepF(-300.0f, 300.0f, inlandBack - inlandSide));
+        return cliff + 1000.0f * rise * ridges * lowBack;
+    }
+
+    float off   = -inland;    // metres offshore
+    float shelf = -(15.0f * SmoothStepF(0.0f, 150.0f, off) + fminf(off, 2600.0f) * 0.04f);
+
+    // The canyon: a winding trench that starts near the head of the bay and deepens seaward
+    float xc     = 280.0f * sinf(z / 1100.0f) + 120.0f * sinf(z / 430.0f + 1.0f);
+    float w      = 330.0f + 0.06f * (z + 2600.0f);
+    float t      = (x - xc) / w;
+    float deep   = 1000.0f * (1.0f + 0.12f * (z / 3000.0f));
+    float canyon = deep * SmoothStepF(-2500.0f, -900.0f, z) * expf(-t * t)
+                 * (0.85f + 0.3f * Fbm2(x * 0.004f, z * 0.004f, 3));
+    canyon *= SmoothStepF(0.0f, 600.0f, off);
+
+    float bumps = (Fbm2(x * 0.01f, z * 0.01f, 3) - 0.5f) * 12.0f * SmoothStepF(0.0f, 200.0f, off);
+    return shelf - canyon + bumps;
+}
+
+static float ArcticHeight(float x, float z) {
+    float seabed = -1150.0f + (Fbm2(x * 0.0007f, z * 0.0007f, 5) - 0.5f) * 300.0f;
+    float wig    = (Fbm2(z * 0.0009f + 3.0f, x * 0.0009f, 4) - 0.5f) * 900.0f;
+    float inland = x - 2900.0f + wig;   // a mountainous, glaciated coast on your left
+    float h;
+
+    if (inland > 0.0f) {
+        float rise   = powf(SmoothStepF(0.0f, 2600.0f, inland), 0.7f);
+        float ridges = 0.45f + 0.8f * Ridged2(x * 0.0014f, z * 0.0014f, 5);
+        h = 25.0f * SmoothStepF(0.0f, 80.0f, inland) + 1050.0f * rise * ridges;
+        // fjords cut into the mountains
+        float v = fabsf(sinf(z * 0.0018f + Fbm2(x * 0.0012f, 7.0f, 3) * 4.0f));
+        h -= (1.0f - SmoothStepF(0.0f, 0.25f, v)) * 700.0f * SmoothStepF(0.0f, 400.0f, inland);
+    } else {
+        float off = -inland;
+        h = Lerp(0.0f, seabed, powf(SmoothStepF(0.0f, 2400.0f, off), 0.8f));
+    }
+
+    // A distant snowy island on your right
+    float dx = x + 4200.0f, dz = z - 2600.0f;
+    float d  = sqrtf(dx * dx + dz * dz) / 1300.0f * (1.0f + (Fbm2(x * 0.002f, z * 0.002f, 3) - 0.5f) * 0.5f);
+    float isl = 650.0f * (1.0f - d * d) * (d < 1.0f ? 0.5f + 0.8f * Ridged2(x * 0.002f + 40.0f, z * 0.002f, 5) : 1.0f);
+    return fmaxf(h, isl);
+}
+
+static float LocationHeight(int loc, float x, float z) {
+    float h = (loc == 0) ? ReefHeight(x, z) : (loc == 1) ? MontereyHeight(x, z) : ArcticHeight(x, z);
+    // sink everything into the sea near the edge of the terrain so there is no hard cut-off
+    float edge = SmoothStepF(0.78f * TERRAIN_R, 0.97f * TERRAIN_R, fmaxf(fabsf(x), fabsf(z)));
+    return Lerp(h, fminf(h, -150.0f), edge);
+}
+
+// The big terrain mesh is pushed down under each reef island; the island gets its own detailed patch on top
+static float TerrainMeshHeight(int loc, float x, float z) {
+    float h = LocationHeight(loc, x, z);
+    if (loc == 0) {
+        for (int k = 0; k < REEF_ISLAND_COUNT; k++) {
+            const ReefIsland& I = REEF_ISLANDS[k];
+            float q = fmaxf(fabsf(x - I.x), fabsf(z - I.z)) / (I.r * ISLAND_PATCH);
+            if (q < 1.0f) h -= 6.0f * SmoothStepF(1.0f, 0.9f, q);
+        }
+    }
+    return h;
+}
+
+static Vector3 Mix3(Vector3 a, Vector3 b, float t) { return Vector3Lerp(a, b, Clamp(t, 0.0f, 1.0f)); }
+static Color ToColor(Vector3 c) {
+    return { (unsigned char)(Clamp(c.x, 0.0f, 1.0f) * 255), (unsigned char)(Clamp(c.y, 0.0f, 1.0f) * 255),
+             (unsigned char)(Clamp(c.z, 0.0f, 1.0f) * 255), 255 };
+}
+static Color Shade(Color c, float k) {
+    return { (unsigned char)Clamp(c.r * k, 0.0f, 255.0f), (unsigned char)Clamp(c.g * k, 0.0f, 255.0f),
+             (unsigned char)Clamp(c.b * k, 0.0f, 255.0f), c.a };
+}
+// Vertex alpha is used as "how much this vertex sways" (0 = rigid). See WORLD_VS.
+static Color WithSway(Color c, float sway) { c.a = (unsigned char)(255.0f * (1.0f - Clamp(sway, 0.0f, 1.0f))); return c; }
+
+static Color TerrainColor(int loc, float x, float z, float h, float ny) {
+    float n  = Fbm2(x * 0.02f + 11.0f, z * 0.02f + 5.0f, 3);   // small patches
+    float n2 = Fbm2(x * 0.0025f, z * 0.0025f, 3);              // large patches
+    Vector3 c;
+
+    if (loc == 0) {   // reef: peach sand, rocky bommies, jungle-green islands
+        Vector3 sandWet = { 0.84f, 0.70f, 0.58f }, sandDry = { 0.97f, 0.85f, 0.74f }, seaSand = { 0.94f, 0.87f, 0.77f };
+        if (h < -0.3f) {
+            float rock = ReefBommieMask(x, z);
+            c = Mix3(Vector3Scale(seaSand, 0.92f + 0.16f * n), Mix3({ 0.60f, 0.56f, 0.62f }, { 0.50f, 0.48f, 0.56f }, n), rock);
+            c = Mix3(c, { 0.55f, 0.66f, 0.42f }, ReefSeagrassMask(x, z) * (1.0f - rock) * 0.5f);
+        } else if (h < 0.5f) {
+            c = sandWet;
+        } else if (h < 2.6f) {
+            c = Mix3(sandWet, sandDry, SmoothStepF(0.5f, 1.2f, h));
+        } else {
+            Vector3 grass  = Mix3({ 0.22f, 0.45f, 0.16f }, { 0.30f, 0.52f, 0.20f }, n);
+            Vector3 forest = Mix3({ 0.10f, 0.30f, 0.10f }, { 0.16f, 0.36f, 0.12f }, n);
+            c = Mix3(grass, forest, SmoothStepF(6.0f, 14.0f, h));
+            c = Mix3({ 0.50f, 0.45f, 0.38f }, c, SmoothStepF(0.55f, 0.8f, ny));
+            c = Mix3(sandDry, c, SmoothStepF(2.6f, 4.0f, h));
+        }
+    } else if (loc == 1) {   // Monterey
+        if (h < -0.4f) {
+            c = Mix3({ 0.42f, 0.40f, 0.34f }, { 0.30f, 0.29f, 0.27f }, SmoothStepF(0.9f, 0.6f, ny));
+            c = Vector3Scale(c, 0.85f + 0.3f * n);
+        } else if (h < 6.0f && ny > 0.85f) {
+            c = { 0.82f, 0.76f, 0.60f };
+        } else {
+            Vector3 grass  = Mix3({ 0.66f, 0.58f, 0.33f }, { 0.55f, 0.50f, 0.30f }, n);
+            Vector3 forest = { 0.17f, 0.27f, 0.13f };
+            Vector3 land   = Mix3(grass, forest, SmoothStepF(0.5f, 0.65f, n2 + h * 0.0002f));
+            c = Mix3({ 0.47f, 0.42f, 0.36f }, land, SmoothStepF(0.55f, 0.8f, ny));
+        }
+    } else {   // Arctic
+        if (h < -0.4f) {
+            c = Mix3({ 0.33f, 0.34f, 0.36f }, { 0.24f, 0.25f, 0.27f }, n);
+        } else {
+            Vector3 rock = Mix3({ 0.28f, 0.27f, 0.28f }, { 0.38f, 0.36f, 0.35f }, n);
+            float snow = SmoothStepF(0.6f, 0.78f, ny) * SmoothStepF(10.0f, 60.0f, h);
+            c = Mix3(rock, { 0.93f, 0.95f, 0.99f }, snow);
+        }
+    }
+    return ToColor(c);
+}
+
+// =====================================================================
+//  WAVES (same Gerstner formula on the CPU and in the shader)
+// =====================================================================
+struct OceanWave { float dx, dz, steep, length; };
+static const int WAVE_COUNT = 6;
+
+static void MakeWaves(const OceanEnv& e, OceanWave* out, float* ampSum) {
+    static const float ang[WAVE_COUNT] = { 0.0f, 28.0f, -33.0f, 62.0f, -75.0f, 12.0f };
+    static const float len[WAVE_COUNT] = { 60.0f, 31.0f, 22.0f, 13.5f, 8.5f, 5.2f };
+    static const float stp[WAVE_COUNT] = { 0.18f, 0.15f, 0.13f, 0.11f, 0.09f, 0.07f };
+    *ampSum = 0;
+    for (int i = 0; i < WAVE_COUNT; i++) {
+        float a = (e.waveDir + ang[i]) * DEG2RAD;
+        out[i] = { cosf(a), sinf(a), stp[i] * e.waveScale, len[i] * e.waveLength };
+        *ampSum += out[i].steep * out[i].length / (2.0f * PI);
+    }
+}
+
+// Returns the displacement of the water surface at (x, z); writes the surface normal
+static Vector3 Gerstner(const OceanWave* w, float x, float z, float t, Vector3* normal) {
+    Vector3 d = { 0, 0, 0 }, tan = { 1, 0, 0 }, bin = { 0, 0, 1 };
+    for (int i = 0; i < WAVE_COUNT; i++) {
+        float k = 2.0f * PI / w[i].length;
+        float c = sqrtf(9.81f / k);
+        float f = k * (w[i].dx * x + w[i].dz * z - c * t);
+        float a = w[i].steep / k, s = sinf(f), co = cosf(f), q = w[i].steep;
+        d.x += w[i].dx * a * co;  d.y += a * s;  d.z += w[i].dz * a * co;
+        tan.x -= w[i].dx * w[i].dx * q * s;  tan.y += w[i].dx * q * co;  tan.z -= w[i].dx * w[i].dz * q * s;
+        bin.x -= w[i].dx * w[i].dz * q * s;  bin.y += w[i].dz * q * co;  bin.z -= w[i].dz * w[i].dz * q * s;
+    }
+    if (normal) *normal = Vector3Normalize(Vector3CrossProduct(bin, tan));
+    return d;
+}
+
+// =====================================================================
+//  SHADERS (embedded, GLSL 330)
+// =====================================================================
+static const char* GLSL_COMMON = R"(
+uniform vec3  sunDir;
+uniform vec3  sunColor;
+uniform vec3  skyZenith;
+uniform vec3  skyHorizon;
+uniform float cloudCover;
+uniform float time;
+uniform vec3  camPos;
+uniform float fogDensity;
+uniform vec3  waterDeep;
+uniform vec3  absorb;      // per-channel light loss per metre of water
+uniform float camUnder;    // 1 when the camera is below the water surface
+
+float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+float vnoise(vec2 p) {
+    vec2 i = floor(p), f = fract(p);
+    vec2 u = f*f*(3.0 - 2.0*f);
+    return mix(mix(hash12(i), hash12(i + vec2(1.0, 0.0)), u.x),
+               mix(hash12(i + vec2(0.0, 1.0)), hash12(i + vec2(1.0, 1.0)), u.x), u.y);
+}
+float fbm(vec2 p) {
+    float s = 0.0, a = 0.5;
+    for (int i = 0; i < 5; i++) { s += a*vnoise(p); p = p*2.03 + vec2(17.1, 9.2); a *= 0.5; }
+    return s / 0.96875;
+}
+// Sky gradient + glow around the sun (no clouds, no sun disk). Also used as the haze colour.
+vec3 skyBase(vec3 dir) {
+    float h = max(dir.y, 0.0);
+    vec3 col = mix(skyHorizon, skyZenith, pow(h, 0.5));
+    float sd = max(dot(dir, sunDir), 0.0);
+    col += sunColor * (0.20*pow(sd, 6.0) + 0.30*pow(sd, 48.0) + 0.12*pow(sd, 2.0)*(1.0 - h));
+    if (dir.y < 0.0) col = mix(col, skyHorizon*0.75, clamp(-dir.y*3.0, 0.0, 1.0));
+    return col;
+}
+vec3 skyColor(vec3 dir, bool sunDisk) {
+    vec3 col = skyBase(dir);
+    if (dir.y > 0.0 && cloudCover > 0.0) {
+        vec2 uv = dir.xz / (dir.y + 0.1) * 1.4 + vec2(time*0.006, time*0.003);
+        float n = fbm(uv);
+        float th = 0.72 - cloudCover*0.35;
+        float c = smoothstep(th, th + 0.18, n) * smoothstep(0.0, 0.12, dir.y);
+        float sd = max(dot(dir, sunDir), 0.0);
+        vec3 cloudCol = mix(vec3(1.0), sunColor, 0.3) * (0.82 + 0.25*pow(sd, 4.0)) - 0.12*vec3(n);
+        col = mix(col, cloudCol, c*0.9);
+    }
+    if (sunDisk) col += sunColor * smoothstep(0.99955, 0.99975, dot(dir, sunDir)) * 6.0;
+    return col;
+}
+vec3 applyFog(vec3 col, vec3 worldPos, out float fogAmt) {
+    vec3 d = worldPos - camPos;
+    float dist = length(d);
+    vec3 dir = d / max(dist, 0.0001);
+    fogAmt = 1.0 - exp(-dist * fogDensity);
+    vec3 fogCol = skyBase(normalize(vec3(dir.x, max(dir.y, 0.0) + 0.001, dir.z)));
+    return mix(col, fogCol, fogAmt);
+}
+// Colour of the water itself along a line of sight (lighter looking up, darker looking down when diving)
+vec3 waterScatter(vec3 viewDir) {
+    if (camUnder < 0.5) return waterDeep;
+    float up = clamp(viewDir.y*0.5 + 0.5, 0.0, 1.0);
+    return waterDeep * (0.45 + 1.1*up*up) * exp(-absorb * max(-camPos.y, 0.0) * 0.6);
+}
+// Fraction of the line from the camera to a point (at height yf) that is under water
+float underFrac(float yf) {
+    float yc = camUnder > 0.5 ? min(camPos.y, -0.01) : max(camPos.y, 0.01);
+    if (yc < 0.0 && yf < 0.0) return 1.0;
+    if (yc >= 0.0 && yf >= 0.0) return 0.0;
+    if (yc >= 0.0) return (-yf) / (yc - yf);
+    return (-yc) / (yf - yc);
+}
+)";
+
+static const char* GLSL_GERSTNER = R"(
+uniform vec4 waves[6];   // xy = direction, z = steepness, w = wavelength
+// 'dist' = distance from the camera: short waves fade out far away so they don't shimmer
+vec3 gerstner(vec2 p, float dist, out vec3 n) {
+    vec3 d = vec3(0.0), tg = vec3(1.0, 0.0, 0.0), bn = vec3(0.0, 0.0, 1.0);
+    for (int i = 0; i < 6; i++) {
+        vec4 w = waves[i];
+        float q = w.z * (1.0 - smoothstep(w.w*10.0, w.w*60.0, dist));
+        float k = 6.2831853 / w.w;
+        float c = sqrt(9.81 / k);
+        float f = k * (dot(w.xy, p) - c * time);
+        float a = q / k, s = sin(f), co = cos(f);
+        d  += vec3(w.x*a*co, a*s, w.y*a*co);
+        tg += vec3(-w.x*w.x*q*s, w.x*q*co, -w.x*w.y*q*s);
+        bn += vec3(-w.x*w.y*q*s, w.y*q*co, -w.y*w.y*q*s);
+    }
+    n = normalize(cross(bn, tg));
+    return d;
+}
+)";
+
+// Water depth near the reef islands, baked into a texture (used for shoreline foam and turquoise shallows)
+static const char* GLSL_SHORE = R"(
+uniform sampler2D texture0;
+uniform float hasShoreMap;
+uniform float shoreExtent;
+float shoreDepth(vec2 xz) {
+    if (hasShoreMap < 0.5) return 100.0;
+    vec2 uv = xz / (2.0*shoreExtent) + 0.5;
+    if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) return 100.0;
+    return -(textureLod(texture0, uv, 0.0).r * 12.0 - 6.0);
+}
+)";
+
+// ---- Sky dome ----
+static const char* SKY_VS = R"(
+in vec3 vertexPosition;
+uniform mat4 mvp;
+out vec3 vDir;
+void main() { vDir = vertexPosition; gl_Position = mvp * vec4(vertexPosition, 1.0); }
+)";
+static const char* SKY_FS = R"(
+in vec3 vDir;
+out vec4 finalColor;
+void main() { finalColor = vec4(skyColor(normalize(vDir), true), 1.0); }
+)";
+
+// ---- Terrain, coral, plants, animals, ice (lit, with underwater absorption + caustics) ----
+static const char* WORLD_VS = R"(
+in vec3 vertexPosition;
+in vec3 vertexNormal;
+in vec4 vertexColor;
+uniform mat4 mvp;
+uniform mat4 matModel;
+uniform mat4 matNormal;
+uniform float time;
+out vec3 vPos;
+out vec3 vNormal;
+out vec4 vColor;
+void main() {
+    vec3 p = vertexPosition;
+    // vertex alpha < 1 means "this part sways" (palm fronds in the wind, seagrass in the current)
+    float sway = 1.0 - vertexColor.a;
+    if (sway > 0.001) {
+        vec3 w0 = (matModel * vec4(p, 1.0)).xyz;
+        float ph = w0.x*0.31 + w0.z*0.23;
+        p += vec3(sin(time*1.4 + ph) + 0.5*sin(time*2.3 + ph*1.7), 0.0, cos(time*1.1 + ph*1.3)) * sway * 0.3;
+    }
+    vPos    = (matModel * vec4(p, 1.0)).xyz;
+    vNormal = normalize((matNormal * vec4(vertexNormal, 0.0)).xyz);
+    vColor  = vertexColor;
+    gl_Position = mvp * vec4(p, 1.0);
+}
+)";
+static const char* WORLD_FS = R"(
+in vec3 vPos;
+in vec3 vNormal;
+in vec4 vColor;
+out vec4 finalColor;
+
+// Web of bright lines that sunlight makes on the seabed after passing through waves
+float caustics(vec2 p) {
+    float c = 0.0;
+    vec2 warp = vec2(vnoise(p*0.5 + time*0.1), vnoise(p*0.5 - time*0.1 + 7.0)) * 2.0;
+    for (int k = 0; k < 3; k++) {
+        float s = 1.0 + float(k)*0.63;
+        vec2 q = p*s + vec2(time*0.35, -time*0.25)*(1.0 + float(k)*0.4) + warp;
+        c += pow(1.0 - abs(vnoise(q)*2.0 - 1.0), 8.0);
+    }
+    return c / 3.0;
+}
+
+void main() {
+    vec3 N = normalize(vNormal);
+    if (!gl_FrontFacing) N = -N;           // leaves, vase coral etc. are seen from both sides
+    vec3 base = vColor.rgb;
+    vec3 toFrag = vPos - camPos;
+    float dist = length(toFrag);
+    float closeUp = 1.0 - smoothstep(30.0, 350.0, dist);
+    base *= mix(1.0, 0.85 + 0.3*(0.6*vnoise(vPos.xz*0.7) + 0.4*vnoise(vPos.xz*2.9)), closeUp);
+
+    float depth = -vPos.y;
+    vec3 ambient = mix(skyHorizon, skyZenith, 0.5 + 0.5*N.y) * 0.45;
+    float ndl = max(dot(N, sunDir), 0.0);
+    vec3 col;
+
+    if (depth > 0.0) {
+        float ripple = 0.5 + 0.5*sin(dot(vPos.xz, vec2(1.7, 0.8)) + vnoise(vPos.xz*0.35)*6.0);
+        base *= mix(1.0, 0.9 + 0.2*ripple, closeUp * smoothstep(0.85, 0.98, N.y));
+
+        vec3  down = exp(-absorb * depth);                       // sunlight left at this depth
+        float c = caustics(vPos.xz * 0.35) * exp(-depth * 0.05) * (1.0 - smoothstep(60.0, 300.0, dist))
+                * (0.35 + 0.65*max(N.y, 0.0));
+        vec3 light = (sunColor * ndl * (0.75 + 0.5*c) + ambient) * down
+                   + vec3(0.5, 1.0, 1.0) * c * 1.4 * exp(-depth * 0.04)
+                   + waterDeep * 0.3;
+        col = base * light;
+    } else {
+        col = base * (sunColor * ndl + ambient);
+    }
+
+    float frac = underFrac(vPos.y);
+    if (frac > 0.0) {
+        vec3 T = exp(-absorb * dist * frac);
+        col = col * T + waterScatter(toFrag / max(dist, 0.001)) * (1.0 - T);
+    }
+    if (camUnder < 0.5) { float f; col = applyFog(col, vPos, f); }
+    finalColor = vec4(col, 1.0);
+}
+)";
+
+// ---- Water surface ----
+static const char* WATER_VS = R"(
+in vec3 vertexPosition;
+uniform mat4 mvp;
+uniform mat4 matModel;
+uniform float time;
+uniform vec3 camPos;
+out vec3 vPos;
+out vec2 vXZ;
+out float vHeight;
+)";   // + GLSL_GERSTNER + GLSL_SHORE + WATER_VS_MAIN
+static const char* WATER_VS_MAIN = R"(
+void main() {
+    vec3 wp = (matModel * vec4(vertexPosition, 1.0)).xyz;
+    vec3 n;
+    float dist = length(wp.xz - camPos.xz);
+    vec3 d = gerstner(wp.xz, dist, n);
+    float fade = 1.0 - smoothstep(400.0, 3000.0, dist);                // no tiny waves far away
+    fade *= mix(0.25, 1.0, smoothstep(0.0, 4.0, shoreDepth(wp.xz)));   // small waves lapping the beach
+    d *= fade;
+    vXZ = wp.xz;
+    vPos = wp + d;
+    vHeight = d.y;
+    gl_Position = mvp * vec4(vertexPosition + d, 1.0);   // model matrix is a pure translation
+}
+)";
+static const char* WATER_FS = R"(
+in vec3 vPos;
+in vec2 vXZ;
+in float vHeight;
+uniform vec3  waterSurface;
+uniform float waveAmp;
+uniform float foamAmount;
+uniform float surfaceAlpha;
+out vec4 finalColor;
+
+float ripH(vec2 p) {
+    return vnoise(p*0.9 + vec2(time*0.7, time*0.45))*0.6 + vnoise(p*2.6 + vec2(-time*1.1, time*0.5))*0.4;
+}
+
+void main() {
+    vec3 toCam = camPos - vPos;
+    float dist = length(toCam);
+    vec3 V = toCam / dist;
+
+    vec3 N;
+    gerstner(vXZ, dist, N);
+    // small ripples on top of the big waves (faded with distance to avoid shimmering)
+    float detail = 1.0 - smoothstep(20.0, 260.0, dist);
+    float e = 0.08;
+    float h0 = ripH(vXZ);
+    vec2 g = vec2(ripH(vXZ + vec2(e, 0.0)) - h0, ripH(vXZ + vec2(0.0, e)) - h0) / e;
+    N = normalize(N + vec3(-g.x, 0.0, -g.y) * 0.35 * detail);
+    N = normalize(mix(N, vec3(0.0, 1.0, 0.0), smoothstep(300.0, 4000.0, dist) * 0.8));
+
+    // ---- Seen from below: bright window of sky straight up, mirror of the deep water further out ----
+    if (camUnder > 0.5) {
+        vec3 I = -V;
+        vec3 inSc = waterScatter(I);
+        vec3 col = inSc * 0.8;
+        vec3 t = refract(I, -N, 1.333);
+        if (dot(t, t) > 0.0001) col = mix(col, skyColor(normalize(t), true) * 1.1, smoothstep(0.0, 0.3, t.y));
+        vec3 T = exp(-absorb * dist);
+        finalColor = vec4(col * T + inSc * (1.0 - T), 1.0);
+        return;
+    }
+
+    // ---- Seen from above ----
+    float depthS = shoreDepth(vXZ);
+    float shallow = 1.0 - smoothstep(0.3, 6.0, depthS);
+
+    vec3 R = reflect(-V, N);
+    R.y = abs(R.y);
+    float fres = 0.02 + 0.98 * pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 5.0);
+    vec3 refl = skyColor(R, false);
+
+    float crest = clamp(vHeight / max(waveAmp, 0.01), -1.0, 1.0);
+    vec3 surfCol = mix(waterSurface, vec3(0.20, 0.80, 0.76), shallow);    // turquoise over sand
+    vec3 body = surfCol * (0.55 + 0.45*max(dot(N, sunDir), 0.0)) * (1.0 + 0.35*max(crest, 0.0));
+    body += surfCol * 1.5 * pow(max(dot(V, -sunDir), 0.0), 4.0) * max(crest, 0.0);   // light through wave tops
+
+    float sr = max(dot(R, sunDir), 0.0);
+    float spec = pow(sr, 900.0) * 30.0 + pow(sr, 60.0) * 0.4;
+    vec3 col = mix(body, refl, fres) + sunColor * spec;
+
+    float foam = smoothstep(0.45, 0.9, crest + 0.35*(vnoise(vXZ*0.35 + time*0.2) - 0.5)) * foamAmount;
+    foam *= 0.5 + 0.5*vnoise(vXZ*1.7 - time*0.3);
+    // white surf line and lacy foam along the beach
+    float swash = 0.45 + 0.35*sin(time*0.9 + vnoise(vXZ*0.03)*6.2831);
+    float edge  = 1.0 - smoothstep(0.0, swash, depthS);
+    float lace  = smoothstep(0.4, 0.75, vnoise(vXZ*1.3 + vec2(time*0.15, -time*0.1))) * (1.0 - smoothstep(0.4, 2.5, depthS));
+    foam = max(foam, clamp(edge*0.9 + lace*0.6, 0.0, 1.0) * hasShoreMap);
+    col = mix(col, vec3(0.94, 0.97, 0.98) * (0.75 + 0.25*max(dot(N, sunDir), 0.0)), foam);
+
+    float alpha = max(mix(mix(0.12, surfaceAlpha, smoothstep(0.0, 5.0, depthS)), 1.0, fres), foam);
+    float fogA;
+    col = applyFog(col, vPos, fogA);
+    alpha = mix(alpha, 1.0, fogA);
+    alpha = mix(alpha, 1.0, smoothstep(5500.0, 7500.0, length(vPos.xz)));   // past the end of the seabed
+    finalColor = vec4(col, alpha);
+}
+)";
+
+static Shader LoadShaderParts(std::initializer_list<const char*> vs, std::initializer_list<const char*> fs, const char* name) {
+    std::string v = "#version 330\n", f = "#version 330\n";
+    for (const char* s : vs) v += s;
+    for (const char* s : fs) f += s;
+    Shader sh = LoadShaderFromMemory(v.c_str(), f.c_str());
+    if (sh.id == rlGetShaderIdDefault()) TraceLog(LOG_ERROR, "%s shader failed to compile (see log above)", name);
+    return sh;
+}
+
+static void SetU1(Shader s, const char* n, float v)   { SetShaderValue(s, GetShaderLocation(s, n), &v, SHADER_UNIFORM_FLOAT); }
+static void SetU3(Shader s, const char* n, Vector3 v) { SetShaderValue(s, GetShaderLocation(s, n), &v, SHADER_UNIFORM_VEC3); }
+
+// =====================================================================
+//  MESH BUILDING
+// =====================================================================
+// Uploads a non-indexed, flat-shaded mesh and frees the CPU copy
+static Mesh MakeMesh(const std::vector<Vector3>& pos, const std::vector<Vector3>& nrm, const std::vector<Color>* col) {
+    Mesh m = {};
+    m.vertexCount   = (int)pos.size();
+    m.triangleCount = (int)pos.size() / 3;
+    m.vertices = (float*)MemAlloc(m.vertexCount * 3 * sizeof(float));
+    m.normals  = (float*)MemAlloc(m.vertexCount * 3 * sizeof(float));
+    memcpy(m.vertices, pos.data(), m.vertexCount * 3 * sizeof(float));
+    memcpy(m.normals,  nrm.data(), m.vertexCount * 3 * sizeof(float));
+    if (col) {
+        m.colors = (unsigned char*)MemAlloc(m.vertexCount * 4);
+        memcpy(m.colors, col->data(), m.vertexCount * 4);
+    }
+    UploadMesh(&m, false);
+    MemFree(m.vertices); MemFree(m.normals); MemFree(m.colors);
+    m.vertices = nullptr; m.normals = nullptr; m.colors = nullptr;
+    return m;
+}
+
+// Collects flat-shaded triangles. Each triangle is turned so its normal faces 'outward'.
+struct MeshBuilder {
+    std::vector<Vector3> P, N;
+    std::vector<Color> C;
+    void tri(Vector3 a, Vector3 b, Vector3 c, Color ca, Color cb, Color cc, Vector3 outward) {
+        Vector3 n = Vector3CrossProduct(Vector3Subtract(b, a), Vector3Subtract(c, a));
+        float len = Vector3Length(n);
+        if (len < 1e-8f) return;                         // skip degenerate triangles (sphere poles)
+        n = Vector3Scale(n, 1.0f / len);
+        if (Vector3DotProduct(n, outward) < 0) { std::swap(b, c); std::swap(cb, cc); n = Vector3Negate(n); }
+        P.push_back(a); P.push_back(b); P.push_back(c);
+        N.push_back(n); N.push_back(n); N.push_back(n);
+        C.push_back(ca); C.push_back(cb); C.push_back(cc);
+    }
+    void tri(Vector3 a, Vector3 b, Vector3 c, Color col, Vector3 outward) { tri(a, b, c, col, col, col, outward); }
+    // face points away from the point 'inside'
+    void triIn(Vector3 a, Vector3 b, Vector3 c, Color col, Vector3 inside) {
+        Vector3 centre = Vector3Scale(Vector3Add(Vector3Add(a, b), c), 1.0f / 3.0f);
+        tri(a, b, c, col, col, col, Vector3Subtract(centre, inside));
+    }
+    bool empty() const { return P.empty(); }
+    size_t triangles() const { return P.size() / 3; }
+    Mesh build() const { return MakeMesh(P, N, &C); }
+};
+
+// Smooth-shaded height grid split into tiles (so each tile fits 16-bit indices)
+static void BuildTiledGrid(std::vector<Mesh>& out, const std::vector<float>& ax, const std::vector<float>& az,
+                           const std::function<float(float, float)>& heightFn,
+                           const std::function<Color(float, float, float, float)>& colorFn, bool skirt) {
+    int NX = (int)ax.size(), NZ = (int)az.size();
+    std::vector<float> H(NX * NZ);
+    std::vector<Vector3> Nn(NX * NZ);
+    std::vector<Color> Cc(NX * NZ, WHITE);
+    for (int j = 0; j < NZ; j++)
+        for (int i = 0; i < NX; i++) H[j * NX + i] = heightFn(ax[i], az[j]);
+    for (int j = 0; j < NZ; j++)
+        for (int i = 0; i < NX; i++) {
+            int i0 = i > 0 ? i - 1 : i, i1 = i < NX - 1 ? i + 1 : i;
+            int j0 = j > 0 ? j - 1 : j, j1 = j < NZ - 1 ? j + 1 : j;
+            float dhdx = (H[j * NX + i1] - H[j * NX + i0]) / (ax[i1] - ax[i0]);
+            float dhdz = (H[j1 * NX + i] - H[j0 * NX + i]) / (az[j1] - az[j0]);
+            Nn[j * NX + i] = Vector3Normalize({ -dhdx, 1.0f, -dhdz });
+            if (colorFn) Cc[j * NX + i] = colorFn(ax[i], az[j], H[j * NX + i], Nn[j * NX + i].y);
+        }
+    if (skirt) {   // pull the outer edge down so no cracks show where this patch meets the big terrain
+        for (int i = 0; i < NX; i++) { H[i] -= 6.0f; H[(NZ - 1) * NX + i] -= 6.0f; }
+        for (int j = 1; j < NZ - 1; j++) { H[j * NX] -= 6.0f; H[j * NX + NX - 1] -= 6.0f; }
+    }
+    const int T = 127;
+    for (int tz = 0; tz < NZ - 1; tz += T)
+        for (int tx = 0; tx < NX - 1; tx += T) {
+            int cx = std::min(T, NX - 1 - tx), cz = std::min(T, NZ - 1 - tz);
+            int vx = cx + 1, vz = cz + 1;
+            Mesh m = {};
+            m.vertexCount   = vx * vz;
+            m.triangleCount = cx * cz * 2;
+            m.vertices = (float*)MemAlloc(m.vertexCount * 3 * sizeof(float));
+            m.normals  = (float*)MemAlloc(m.vertexCount * 3 * sizeof(float));
+            m.indices  = (unsigned short*)MemAlloc(m.triangleCount * 3 * sizeof(unsigned short));
+            if (colorFn) m.colors = (unsigned char*)MemAlloc(m.vertexCount * 4);
+            for (int j = 0; j < vz; j++)
+                for (int i = 0; i < vx; i++) {
+                    int g = (tz + j) * NX + (tx + i), v = j * vx + i;
+                    m.vertices[v * 3 + 0] = ax[tx + i]; m.vertices[v * 3 + 1] = H[g]; m.vertices[v * 3 + 2] = az[tz + j];
+                    m.normals[v * 3 + 0] = Nn[g].x;     m.normals[v * 3 + 1] = Nn[g].y; m.normals[v * 3 + 2] = Nn[g].z;
+                    if (colorFn) memcpy(&m.colors[v * 4], &Cc[g], 4);
+                }
+            int k = 0;
+            for (int j = 0; j < cz; j++)
+                for (int i = 0; i < cx; i++) {
+                    unsigned short A = j * vx + i, B = A + 1, Cv = A + vx, D = Cv + 1;
+                    m.indices[k++] = A; m.indices[k++] = Cv; m.indices[k++] = B;
+                    m.indices[k++] = B; m.indices[k++] = Cv; m.indices[k++] = D;
+                }
+            UploadMesh(&m, false);
+            MemFree(m.vertices); MemFree(m.normals); MemFree(m.colors);   // indices stay: DrawMesh checks them
+            m.vertices = nullptr; m.normals = nullptr; m.colors = nullptr;
+            out.push_back(m);
+        }
+}
+
+// Grid coordinates that are dense near the middle (where you are) and sparse far away
+static std::vector<float> WarpedAxis(int n, float R, float k) {
+    std::vector<float> a(n + 1);
+    for (int i = 0; i <= n; i++) {
+        float u = -1.0f + 2.0f * i / n;
+        a[i] = R * (k * u + (1.0f - k) * u * u * u);
+    }
+    return a;
+}
+static std::vector<float> UniformAxis(float from, float to, int cells) {
+    std::vector<float> a(cells + 1);
+    for (int i = 0; i <= cells; i++) a[i] = from + (to - from) * i / cells;
+    return a;
+}
+
+// =====================================================================
+//  SHAPES  (all flat-shaded low-poly, built into a MeshBuilder)
+// =====================================================================
+static const Vector3 UP = { 0, 1, 0 };
+
+static void Basis(Vector3 a, Vector3* u, Vector3* v) {
+    Vector3 ref = fabsf(a.y) < 0.9f ? Vector3{ 0, 1, 0 } : Vector3{ 1, 0, 0 };
+    *u = Vector3Normalize(Vector3CrossProduct(a, ref));
+    *v = Vector3CrossProduct(a, *u);
+}
+static Vector3 RotateAxis(Vector3 v, Vector3 k, float a) {   // Rodrigues, k must be normalized
+    float c = cosf(a), s = sinf(a);
+    return Vector3Add(Vector3Add(Vector3Scale(v, c), Vector3Scale(Vector3CrossProduct(k, v), s)),
+                      Vector3Scale(k, Vector3DotProduct(k, v) * (1.0f - c)));
+}
+
+// Lumpy ellipsoid (or dome when hemi = true). stripes > 0 adds brain-coral grooves.
+static void AddBlob(MeshBuilder& mb, Rng& rng, Vector3 c, Vector3 rad, int rings, int slices, Color col,
+                    float lump, float shadeVar, bool hemi = false, bool stripes = false, float sway = 0.0f) {
+    float seed = rng.r(0.0f, 100.0f), rot = rng.r(0.0f, 2.0f * PI);
+    std::vector<Vector3> g((rings + 1) * slices);
+    for (int r = 0; r <= rings; r++) {
+        float th = (hemi ? 0.5f * PI : PI) * r / rings;
+        for (int s = 0; s < slices; s++) {
+            float ph = 2.0f * PI * s / slices + rot;
+            Vector3 d = { sinf(th) * cosf(ph), cosf(th), sinf(th) * sinf(ph) };
+            float k = 1.0f + lump * (Noise2(d.x * 1.9f + seed, d.z * 1.9f + d.y * 1.3f + seed * 0.31f) - 0.5f) * 2.0f;
+            g[r * slices + s] = { c.x + d.x * rad.x * k, c.y + d.y * rad.y * k, c.z + d.z * rad.z * k };
+        }
+    }
+    for (int r = 0; r < rings; r++)
+        for (int s = 0; s < slices; s++) {
+            int s1 = (s + 1) % slices;
+            Vector3 a = g[r * slices + s], b = g[r * slices + s1], cc = g[(r + 1) * slices + s], d = g[(r + 1) * slices + s1];
+            Color tc = Shade(col, 1.0f - shadeVar * rng.f());
+            if (stripes && ((r + s) % 2 == 0)) tc = Shade(tc, 0.78f);
+            tc = WithSway(tc, sway);
+            mb.triIn(a, cc, b, tc, c);
+            mb.triIn(b, cc, d, tc, c);
+        }
+}
+
+enum TubeCap { CAP_NONE, CAP_SOLID, CAP_HOLLOW };
+// Cylinder/cone from p0 to p1. CAP_HOLLOW makes an open pipe end (tube coral).
+static void AddTube(MeshBuilder& mb, Vector3 p0, Vector3 p1, float r0, float r1, int sides,
+                    Color c0, Color c1, Color capCol, TubeCap cap) {
+    Vector3 ax = Vector3Subtract(p1, p0);
+    float len = Vector3Length(ax);
+    if (len < 1e-4f) return;
+    Vector3 a = Vector3Scale(ax, 1.0f / len), u, v;
+    Basis(a, &u, &v);
+    float ri = r1 * 0.62f, depthIn = fminf(len * 0.7f, r1 * 2.5f);
+    Vector3 pin = Vector3Subtract(p1, Vector3Scale(a, depthIn));
+    for (int k = 0; k < sides; k++) {
+        float a0 = 2.0f * PI * k / sides, a1 = 2.0f * PI * (k + 1) / sides;
+        Vector3 d0 = Vector3Add(Vector3Scale(u, cosf(a0)), Vector3Scale(v, sinf(a0)));
+        Vector3 d1 = Vector3Add(Vector3Scale(u, cosf(a1)), Vector3Scale(v, sinf(a1)));
+        Vector3 out = Vector3Add(d0, d1);
+        Vector3 b0 = Vector3Add(p0, Vector3Scale(d0, r0)), b1 = Vector3Add(p0, Vector3Scale(d1, r0));
+        Vector3 t0 = Vector3Add(p1, Vector3Scale(d0, r1)), t1 = Vector3Add(p1, Vector3Scale(d1, r1));
+        mb.tri(b0, b1, t1, c0, c0, c1, out);
+        mb.tri(b0, t1, t0, c0, c1, c1, out);
+        if (cap == CAP_SOLID) mb.tri(p1, t0, t1, capCol, a);
+        if (cap == CAP_HOLLOW) {
+            Vector3 i0 = Vector3Add(p1, Vector3Scale(d0, ri)), i1 = Vector3Add(p1, Vector3Scale(d1, ri));
+            Vector3 j0 = Vector3Add(pin, Vector3Scale(d0, ri)), j1 = Vector3Add(pin, Vector3Scale(d1, ri));
+            mb.tri(t0, t1, i1, capCol, a);                       // rim
+            mb.tri(t0, i1, i0, capCol, a);
+            Color dark = Shade(c1, 0.45f);
+            mb.tri(i0, i1, j1, dark, Vector3Negate(out));        // inside wall faces the axis
+            mb.tri(i0, j1, j0, dark, Vector3Negate(out));
+            mb.tri(pin, j0, j1, Shade(c1, 0.3f), a);             // bottom of the pipe
+        }
+    }
+}
+
+// Leaf strip with a centre fold (palm fronds, ferns). Tips sway more than the base.
+static void AddFrond(MeshBuilder& mb, Vector3 base, Vector3 dirH, float L, float rise, float droop, float width,
+                     int segs, Color col, float sway0, float sway1) {
+    Vector3 side = Vector3Normalize(Vector3CrossProduct(UP, dirH));
+    auto P = [&](float s) {
+        return Vector3Add(Vector3Add(base, Vector3Scale(dirH, L * s)), Vector3Scale(UP, L * (rise * s - droop * s * s)));
+    };
+    for (int i = 0; i < segs; i++) {
+        float s0 = (float)i / segs, s1 = (float)(i + 1) / segs;
+        float w0 = width * (0.15f + 0.85f * sinf(PI * fminf(s0 * 1.1f, 1.0f)));
+        float w1 = width * (0.15f + 0.85f * sinf(PI * fminf(s1 * 1.1f, 1.0f)));
+        if (i == segs - 1) w1 = 0.0f;
+        Vector3 c0 = P(s0), c1 = P(s1);
+        Vector3 l0 = Vector3Add(c0, Vector3Add(Vector3Scale(side,  w0), Vector3Scale(UP, -w0 * 0.35f)));
+        Vector3 r0 = Vector3Add(c0, Vector3Add(Vector3Scale(side, -w0), Vector3Scale(UP, -w0 * 0.35f)));
+        Vector3 l1 = Vector3Add(c1, Vector3Add(Vector3Scale(side,  w1), Vector3Scale(UP, -w1 * 0.35f)));
+        Vector3 r1 = Vector3Add(c1, Vector3Add(Vector3Scale(side, -w1), Vector3Scale(UP, -w1 * 0.35f)));
+        Color k0 = WithSway(col, Lerp(sway0, sway1, s0)), k1 = WithSway(col, Lerp(sway0, sway1, s1));
+        Color kd0 = Shade(k0, 0.85f), kd1 = Shade(k1, 0.85f);
+        mb.tri(c0, l0, l1, k0, k0, k1, UP);
+        mb.tri(c0, l1, c1, k0, k1, k1, UP);
+        mb.tri(c0, c1, r1, kd0, kd1, kd1, UP);
+        mb.tri(c0, r1, r0, kd0, kd1, kd0, UP);
+    }
+}
+
+// Seagrass blade: tapers to a point, tip sways in the current
+static void AddBlade(MeshBuilder& mb, Vector3 base, float h, float w, Vector3 bend, Color col) {
+    const int SEG = 3;
+    Vector3 side = Vector3Normalize(Vector3CrossProduct(UP, bend));
+    for (int i = 0; i < SEG; i++) {
+        float t0 = (float)i / SEG, t1 = (float)(i + 1) / SEG;
+        Vector3 c0 = Vector3Add(base, Vector3Add(Vector3Scale(UP, h * t0), Vector3Scale(bend, h * 0.3f * t0 * t0)));
+        Vector3 c1 = Vector3Add(base, Vector3Add(Vector3Scale(UP, h * t1), Vector3Scale(bend, h * 0.3f * t1 * t1)));
+        float w0 = w * (1.0f - t0), w1 = w * (1.0f - t1);
+        Color k0 = WithSway(Shade(col, 0.8f + 0.3f * t0), 0.95f * t0), k1 = WithSway(Shade(col, 0.8f + 0.3f * t1), 0.95f * t1);
+        Vector3 a = Vector3Add(c0, Vector3Scale(side, w0)), b = Vector3Subtract(c0, Vector3Scale(side, w0));
+        Vector3 c = Vector3Add(c1, Vector3Scale(side, w1)), d = Vector3Subtract(c1, Vector3Scale(side, w1));
+        mb.tri(a, b, d, k0, k0, k1, bend);
+        if (i < SEG - 1) mb.tri(a, d, c, k0, k1, k1, bend);
+    }
+}
+
+// ---------------- CORAL (from the L1 sketch) ----------------
+static Color CoralColor(Rng& rng) {
+    static const Vector3 pal[] = {
+        { 0.96f, 0.45f, 0.68f }, { 0.84f, 0.30f, 0.74f }, { 0.60f, 0.42f, 0.88f }, { 0.98f, 0.84f, 0.32f },
+        { 0.99f, 0.56f, 0.25f }, { 0.92f, 0.30f, 0.32f }, { 0.30f, 0.56f, 0.96f }, { 0.28f, 0.80f, 0.74f },
+        { 0.66f, 0.86f, 0.34f }, { 1.00f, 0.62f, 0.52f },
+    };
+    return ToColor(Vector3Scale(pal[rng.i(0, 9)], rng.r(0.85f, 1.1f)));
+}
+static Color PastelColor(Rng& rng) {   // the soft, rounded shapes at the back of the sketch
+    Color c = CoralColor(rng);
+    Vector3 v = { c.r / 255.0f, c.g / 255.0f, c.b / 255.0f };
+    return ToColor(Mix3(v, { 0.78f, 0.76f, 0.84f }, rng.r(0.45f, 0.7f)));
+}
+
+// 1) Vase / cup coral: a cone that opens upward with a wavy rim (pink shape in the sketch)
+static void AddVaseCoral(MeshBuilder& mb, Rng& rng, Vector3 base, float R, float H, Color col) {
+    const int SIDES = 14, RINGS = 4;
+    float ph1 = rng.r(0, 6.28f), ph2 = rng.r(0, 6.28f);
+    AddTube(mb, Vector3Subtract(base, Vector3Scale(UP, 0.1f)), Vector3Add(base, Vector3Scale(UP, H * 0.18f)),
+            R * 0.14f, R * 0.12f, 6, Shade(col, 0.7f), Shade(col, 0.8f), col, CAP_NONE);
+    auto ringPt = [&](int k, int s) {
+        float t = (float)k / RINGS, th = 2.0f * PI * s / SIDES;
+        float r = Lerp(R * 0.12f, R, powf(t, 0.7f)) * (1.0f + 0.13f * sinf(6.0f * th + ph1) * t * t * t);
+        float y = H * 0.18f + t * H * 0.82f + 0.09f * H * sinf(5.0f * th + ph2) * t * t * t;
+        return Vector3{ base.x + cosf(th) * r, base.y + y, base.z + sinf(th) * r };
+    };
+    for (int k = 0; k < RINGS; k++)
+        for (int s = 0; s < SIDES; s++) {
+            Vector3 a = ringPt(k, s), b = ringPt(k, s + 1), c = ringPt(k + 1, s), d = ringPt(k + 1, s + 1);
+            Vector3 axisPt = { base.x, (a.y + d.y) * 0.5f, base.z };
+            Color tc = Shade(col, 0.75f + 0.3f * k / RINGS);
+            mb.triIn(a, c, b, tc, axisPt);
+            mb.triIn(b, c, d, tc, axisPt);
+        }
+}
+
+// 2) Branching (staghorn) coral: cylinders that split, with lighter open tips (yellow shape)
+static void AddBranch(MeshBuilder& mb, Rng& rng, Vector3 p, Vector3 dir, float len, float r, int depth,
+                      Color col, Color tip, float maxY) {
+    Vector3 e = Vector3Add(p, Vector3Scale(dir, len));
+    if (e.y > maxY) { len = fmaxf(0.05f, (maxY - p.y) / fmaxf(dir.y, 0.2f)); e = Vector3Add(p, Vector3Scale(dir, len)); }
+    bool leaf = depth == 0;
+    AddTube(mb, p, e, r, r * 0.85f, 6, col, col, tip, leaf ? CAP_SOLID : CAP_NONE);
+    if (leaf) return;
+    int n = rng.i(2, 3);
+    for (int i = 0; i < n; i++) {
+        Vector3 u, v;
+        Basis(dir, &u, &v);
+        float around = rng.r(0, 2.0f * PI);
+        Vector3 axis = Vector3Add(Vector3Scale(u, cosf(around)), Vector3Scale(v, sinf(around)));
+        Vector3 nd = RotateAxis(dir, axis, rng.r(0.35f, 0.8f));
+        nd = Vector3Normalize(Vector3Add(nd, Vector3Scale(UP, 0.3f)));
+        Vector3 start = Vector3Subtract(e, Vector3Scale(nd, r * 0.5f));
+        AddBranch(mb, rng, start, nd, len * rng.r(0.65f, 0.85f), r * 0.78f, depth - 1, col, tip, maxY);
+    }
+}
+
+// 3) Tube / pipe coral: angled open-topped cylinders rising from a mound (orange shape)
+static void AddTubeCoral(MeshBuilder& mb, Rng& rng, Vector3 base, float S, Color col, float maxY) {
+    AddBlob(mb, rng, base, { 0.45f * S, 0.3f * S, 0.45f * S }, 2, 6, Shade(col, 0.75f), 0.2f, 0.1f, true);
+    int n = rng.i(4, 6);
+    for (int i = 0; i < n; i++) {
+        float ang = 2.0f * PI * i / n + rng.r(-0.3f, 0.3f), off = rng.r(0.05f, 0.28f) * S, tilt = rng.r(0.12f, 0.55f);
+        Vector3 start = { base.x + cosf(ang) * off, base.y + 0.1f * S, base.z + sinf(ang) * off };
+        Vector3 dir = { cosf(ang) * sinf(tilt), cosf(tilt), sinf(ang) * sinf(tilt) };
+        float len = fminf(rng.r(0.45f, 1.0f) * S, (maxY - start.y) / dir.y);
+        if (len < 0.1f) continue;
+        float r = rng.r(0.10f, 0.17f) * S;
+        AddTube(mb, start, Vector3Add(start, Vector3Scale(dir, len)), r, r * 1.12f, 5, Shade(col, 0.85f), col,
+                Shade(col, 1.15f), CAP_HOLLOW);
+    }
+}
+
+// Filler: small brain-coral dome (the "∩" shape)
+static void AddDomeCoral(MeshBuilder& mb, Rng& rng, Vector3 base, float r, Color col) {
+    AddBlob(mb, rng, Vector3Subtract(base, Vector3Scale(UP, 0.05f * r)), { r, r * rng.r(0.6f, 0.9f), r }, 3, 8, col, 0.12f, 0.08f, true, true);
+}
+
+struct Obstacle { float x, z, r, top; };
+
+// One cluster arranged like the sketch: rounded shapes at the back, the three main shapes in front, fillers around
+static void AddCoralCluster(MeshBuilder& mb, Rng& rng, float cx, float cz, float h0, std::vector<Obstacle>& obs) {
+    const float maxY = -0.8f;                        // keep every piece under the surface
+    float S = fminf(rng.r(0.7f, 1.7f), (maxY - h0) / 2.6f);
+    if (S < 0.35f) return;
+    auto groundAt = [](float x, float z) { return ReefHeight(x, z) - 0.1f; };
+    float back = rng.r(0, 2.0f * PI);                // which side is the "back" of the cluster
+    Vector3 bdir = { cosf(back), 0, sinf(back) };
+
+    int nb = rng.i(1, 3);                            // big rounded boulders
+    float topY = h0;
+    for (int i = 0; i < nb; i++) {
+        float a = back + rng.r(-1.0f, 1.0f), off = rng.r(0.2f, 0.7f) * S, rad = rng.r(0.45f, 0.85f) * S;
+        float bx = cx + cosf(a) * off, bz = cz + sinf(a) * off, gy = groundAt(bx, bz);
+        float ry = rad * rng.r(0.55f, 0.85f);
+        AddBlob(mb, rng, { bx, gy + ry * 0.3f, bz }, { rad, ry, rad * rng.r(0.8f, 1.1f) }, 3, 6, PastelColor(rng), 0.22f, 0.12f);
+        topY = fmaxf(topY, gy + ry * 1.3f);
+    }
+    if (rng.f() < 0.8f) {                            // vase coral sitting toward the middle
+        float bx = cx + bdir.x * 0.15f * S, bz = cz + bdir.z * 0.15f * S, gy = groundAt(bx, bz);
+        float H = fminf(rng.r(0.7f, 1.1f) * S, maxY - gy);
+        if (H > 0.3f) { AddVaseCoral(mb, rng, { bx, gy, bz }, rng.r(0.45f, 0.75f) * S, H, CoralColor(rng)); topY = fmaxf(topY, gy + H); }
+    }
+    int nbr = rng.i(1, 2);                           // branching coral, toward the back
+    for (int i = 0; i < nbr; i++) {
+        float a = back + rng.r(-1.2f, 1.2f), off = rng.r(0.3f, 0.8f) * S;
+        float bx = cx + cosf(a) * off, bz = cz + sinf(a) * off, gy = groundAt(bx, bz);
+        Color c = CoralColor(rng);
+        Vector3 d0 = Vector3Normalize({ rng.r(-0.2f, 0.2f), 1.0f, rng.r(-0.2f, 0.2f) });
+        AddBranch(mb, rng, { bx, gy, bz }, d0, 0.5f * S, 0.09f * S, 2, c, Shade(c, 1.25f), maxY);
+        topY = fmaxf(topY, fminf(gy + 1.6f * S, maxY));
+    }
+    if (rng.f() < 0.75f) {                           // tube coral in front
+        float bx = cx - bdir.x * 0.6f * S, bz = cz - bdir.z * 0.6f * S, gy = groundAt(bx, bz);
+        AddTubeCoral(mb, rng, { bx, gy, bz }, 0.9f * S, CoralColor(rng), maxY);
+        topY = fmaxf(topY, gy + 0.9f * S);
+    }
+    int nd = rng.i(2, 5);                            // fillers
+    for (int i = 0; i < nd; i++) {
+        float a = rng.r(0, 2.0f * PI), off = rng.r(0.7f, 1.3f) * S;
+        float bx = cx + cosf(a) * off, bz = cz + sinf(a) * off;
+        AddDomeCoral(mb, rng, { bx, groundAt(bx, bz), bz }, rng.r(0.15f, 0.35f) * S, CoralColor(rng));
+    }
+    obs.push_back({ cx, cz, 1.25f * S, topY });
+}
+
+// ---------------- ISLAND PLANTS ----------------
+static void AddPalm(MeshBuilder& mb, Rng& rng, Vector3 base, Vector3 leanDir, float H) {
+    const int SEG = 5;
+    float lean = rng.r(0.12f, 0.4f);
+    auto P = [&](float t) {
+        return Vector3Add(Vector3Add(base, Vector3Scale(UP, H * t)), Vector3Scale(leanDir, H * lean * powf(t, 1.7f)));
+    };
+    Color barkA = ToColor({ 0.50f, 0.40f, 0.28f }), barkB = ToColor({ 0.40f, 0.31f, 0.22f });
+    for (int i = 0; i < SEG; i++) {
+        float t0 = (float)i / SEG, t1 = (float)(i + 1) / SEG;
+        Color c = (i % 2) ? barkA : barkB;
+        AddTube(mb, P(t0 - (i == 0 ? 0.08f : 0.0f)), P(t1), Lerp(0.28f, 0.17f, t0), Lerp(0.28f, 0.17f, t1), 5,
+                WithSway(c, 0.12f * t0), WithSway(c, 0.12f * t1), c, CAP_NONE);
+    }
+    Vector3 top = P(1.0f);
+    int n = rng.i(7, 9);
+    float L = H * rng.r(0.36f, 0.48f);
+    for (int i = 0; i < n; i++) {
+        float a = 2.0f * PI * i / n + rng.r(-0.2f, 0.2f);
+        Vector3 dirH = { cosf(a), 0, sinf(a) };
+        Color leaf = ToColor(Mix3({ 0.22f, 0.50f, 0.14f }, { 0.40f, 0.62f, 0.20f }, rng.f()));
+        AddFrond(mb, top, dirH, L * rng.r(0.85f, 1.1f), rng.r(0.25f, 0.5f), rng.r(0.7f, 1.0f), L * 0.16f, 3, leaf, 0.12f, 0.5f);
+    }
+    for (int i = 0; i < 3; i++) {   // coconuts
+        float a = rng.r(0, 2.0f * PI);
+        Vector3 c = Vector3Add(top, { cosf(a) * 0.25f, -0.3f, sinf(a) * 0.25f });
+        AddBlob(mb, rng, c, { 0.16f, 0.18f, 0.16f }, 2, 5, ToColor({ 0.40f, 0.33f, 0.12f }), 0.1f, 0.1f, false, false, 0.12f);
+    }
+}
+static void AddJungleTree(MeshBuilder& mb, Rng& rng, Vector3 base, float size, bool trunk) {
+    float th = size * rng.r(0.8f, 1.2f);
+    if (trunk) AddTube(mb, Vector3Subtract(base, Vector3Scale(UP, 1.5f)), Vector3Add(base, Vector3Scale(UP, th)),
+                       0.1f * size, 0.06f * size, 5, ToColor({ 0.36f, 0.28f, 0.20f }), ToColor({ 0.40f, 0.31f, 0.22f }), WHITE, CAP_NONE);
+    Vector3 leafBase = rng.f() < 0.06f ? Vector3{ 0.85f, 0.25f, 0.20f }    // a flowering flame tree now and then
+                                       : Mix3({ 0.10f, 0.30f, 0.10f }, { 0.30f, 0.50f, 0.16f }, rng.f());
+    int n = trunk ? rng.i(1, 3) : 1;
+    for (int i = 0; i < n; i++) {
+        Vector3 c = Vector3Add(base, { rng.r(-0.35f, 0.35f) * size, th + size * rng.r(0.2f, 0.5f), rng.r(-0.35f, 0.35f) * size });
+        float r = size * rng.r(0.6f, 0.9f);
+        AddBlob(mb, rng, c, { r, r * 0.75f, r }, 3, 6, ToColor(leafBase), 0.3f, 0.2f, false, false, 0.04f);
+    }
+}
+static void AddHoopPine(MeshBuilder& mb, Rng& rng, Vector3 base, float H) {
+    Color dark = ToColor(Mix3({ 0.08f, 0.22f, 0.12f }, { 0.12f, 0.30f, 0.14f }, rng.f()));
+    AddTube(mb, Vector3Subtract(base, Vector3Scale(UP, 1.0f)), Vector3Add(base, Vector3Scale(UP, H)), 0.25f, 0.08f, 4,
+            ToColor({ 0.35f, 0.27f, 0.20f }), ToColor({ 0.35f, 0.27f, 0.20f }), WHITE, CAP_NONE);
+    for (int t = 0; t < 3; t++) {
+        float y0 = H * (0.35f + 0.2f * t), r = H * (0.22f - 0.05f * t);
+        AddTube(mb, Vector3Add(base, Vector3Scale(UP, y0)), Vector3Add(base, Vector3Scale(UP, y0 + H * 0.3f)), r, 0.02f, 6,
+                dark, Shade(dark, 1.2f), dark, CAP_NONE);
+    }
+}
+static void AddBush(MeshBuilder& mb, Rng& rng, Vector3 base, float r, bool flowers) {
+    Color g = ToColor(Mix3({ 0.15f, 0.38f, 0.12f }, { 0.32f, 0.55f, 0.18f }, rng.f()));
+    AddBlob(mb, rng, Vector3Add(base, Vector3Scale(UP, r * 0.35f)), { r, r * 0.7f, r }, 3, 6, g, 0.3f, 0.2f, false, false, 0.05f);
+    if (!flowers) return;
+    static const Vector3 fc[] = { { 0.95f, 0.20f, 0.30f }, { 1.0f, 0.45f, 0.70f }, { 1.0f, 0.85f, 0.25f }, { 0.98f, 0.98f, 0.95f } };
+    Color f = ToColor(fc[rng.i(0, 3)]);
+    for (int i = 0; i < 5; i++) {
+        float a = rng.r(0, 2.0f * PI), e = rng.r(0.2f, 1.2f);
+        Vector3 p = Vector3Add(base, { cosf(a) * r * 0.85f * cosf(e * 0.5f), r * 0.35f + r * 0.6f * sinf(e), sinf(a) * r * 0.85f * cosf(e * 0.5f) });
+        AddBlob(mb, rng, p, { 0.14f, 0.1f, 0.14f }, 2, 5, f, 0.1f, 0.1f, false, false, 0.05f);
+    }
+}
+static void AddFern(MeshBuilder& mb, Rng& rng, Vector3 base, float L) {
+    int n = rng.i(5, 8);
+    Color g = ToColor(Mix3({ 0.20f, 0.50f, 0.15f }, { 0.35f, 0.62f, 0.22f }, rng.f()));
+    for (int i = 0; i < n; i++) {
+        float a = 2.0f * PI * i / n + rng.r(-0.3f, 0.3f);
+        AddFrond(mb, Vector3Add(base, Vector3Scale(UP, 0.05f)), { cosf(a), 0, sinf(a) }, L * rng.r(0.7f, 1.1f),
+                 rng.r(0.8f, 1.3f), rng.r(1.0f, 1.4f), L * 0.18f, 3, g, 0.0f, 0.35f);
+    }
+}
+
+// ---------------- ICE (Arctic) ----------------
+static Mesh BuildIceberg(float radius, float above, float seed) {
+    const int RINGS = 9, SLICES = 14;
+    std::vector<Vector3> g((RINGS + 1) * SLICES);
+    for (int r = 0; r <= RINGS; r++)
+        for (int s = 0; s < SLICES; s++) {
+            float th = PI * r / RINGS, ph = 2.0f * PI * s / SLICES;
+            Vector3 d = { sinf(th) * cosf(ph), cosf(th), sinf(th) * sinf(ph) };
+            float bump = 0.75f + 0.5f * Fbm2(d.x * 1.7f + seed, d.z * 1.7f + d.y * 1.3f + seed * 0.37f, 3);
+            Vector3 p = Vector3Scale(d, bump);
+            if (p.y > 0.0f) { if (p.y > 0.55f) p.y = 0.55f + (p.y - 0.55f) * 0.2f; p.y *= above / 0.6f; }
+            else            { p.y *= above * 2.5f; }
+            p.x *= radius; p.z *= radius;
+            g[r * SLICES + s] = p;
+        }
+    MeshBuilder mb;
+    Vector3 inside = { 0, 0, 0 };
+    for (int r = 0; r < RINGS; r++)
+        for (int s = 0; s < SLICES; s++) {
+            int s1 = (s + 1) % SLICES;
+            Vector3 a = g[r * SLICES + s], b = g[r * SLICES + s1], c = g[(r + 1) * SLICES + s], d = g[(r + 1) * SLICES + s1];
+            float shade = 0.92f + 0.08f * Noise2(r * 3.1f + seed, s * 1.7f);
+            Color ice = ToColor({ 0.93f * shade, 0.97f * shade, 1.0f });
+            mb.triIn(a, c, b, ice, inside);
+            mb.triIn(b, c, d, ice, inside);
+        }
+    return mb.build();
+}
+static Mesh BuildFloe() {
+    const int SIDES = 10;
+    const float TOP = 0.22f, BOT = -0.30f;
+    std::vector<Vector3> ring(SIDES);
+    for (int i = 0; i < SIDES; i++) {
+        float a = 2.0f * PI * i / SIDES, r = 0.8f + 0.4f * Noise2(i * 1.3f, 4.2f);
+        ring[i] = { cosf(a) * r, 0, sinf(a) * r };
+    }
+    MeshBuilder mb;
+    Color top = { 238, 244, 250, 255 }, side = { 190, 220, 235, 255 };
+    Vector3 ct = { 0, TOP, 0 }, cb = { 0, BOT, 0 };
+    for (int i = 0; i < SIDES; i++) {
+        Vector3 r0 = ring[i], r1 = ring[(i + 1) % SIDES];
+        Vector3 t0 = { r0.x, TOP, r0.z }, t1 = { r1.x, TOP, r1.z }, b0 = { r0.x, BOT, r0.z }, b1 = { r1.x, BOT, r1.z };
+        Vector3 out = { r0.x + r1.x, 0, r0.z + r1.z };
+        mb.tri(ct, t0, t1, top, UP);
+        mb.tri(cb, b1, b0, side, Vector3Negate(UP));
+        mb.tri(t0, b0, b1, side, out);
+        mb.tri(t0, b1, t1, side, out);
+    }
+    return mb.build();
+}
+
+// ---------------- ANIMALS (local space, facing +Z) ----------------
+static Mesh BuildTurtleMesh() {
+    MeshBuilder mb; Rng rng(77);
+    Color shell = ToColor({ 0.42f, 0.36f, 0.20f }), skin = ToColor({ 0.50f, 0.50f, 0.38f });
+    AddBlob(mb, rng, { 0, 0.10f, 0 }, { 0.45f, 0.25f, 0.55f }, 4, 9, shell, 0.08f, 0.15f, true, true);
+    AddBlob(mb, rng, { 0, 0.10f, 0 }, { 0.43f, 0.07f, 0.52f }, 2, 9, Shade(skin, 1.2f), 0.05f, 0.05f);
+    AddBlob(mb, rng, { 0, 0.16f, 0.62f }, { 0.12f, 0.10f, 0.16f }, 3, 6, skin, 0.1f, 0.1f);
+    for (int s = -1; s <= 1; s += 2) {
+        AddBlob(mb, rng, { s * 0.50f, 0.08f, 0.28f }, { 0.30f, 0.04f, 0.12f }, 2, 6, skin, 0.1f, 0.1f);
+        AddBlob(mb, rng, { s * 0.32f, 0.06f, -0.45f }, { 0.14f, 0.04f, 0.12f }, 2, 6, skin, 0.1f, 0.1f);
+    }
+    return mb.build();
+}
+static Mesh BuildCrabMesh() {
+    MeshBuilder mb; Rng rng(91);
+    Color body = ToColor({ 0.95f, 0.42f, 0.18f }), dark = ToColor({ 0.75f, 0.28f, 0.12f });
+    AddBlob(mb, rng, { 0, 0.07f, 0 }, { 0.17f, 0.08f, 0.13f }, 3, 8, body, 0.05f, 0.1f, true);
+    for (int s = -1; s <= 1; s += 2) {
+        AddBlob(mb, rng, { s * 0.17f, 0.08f, 0.16f }, { 0.07f, 0.05f, 0.08f }, 2, 6, body, 0.05f, 0.1f);       // claws
+        AddBlob(mb, rng, { s * 0.04f, 0.14f, 0.10f }, { 0.02f, 0.03f, 0.02f }, 2, 4, BLACK, 0.0f, 0.0f);       // eyes
+        for (int l = 0; l < 3; l++) {
+            Vector3 a = { s * 0.12f, 0.06f, 0.05f - l * 0.07f }, b = { s * 0.28f, 0.0f, 0.03f - l * 0.09f };
+            AddTube(mb, a, b, 0.015f, 0.01f, 4, dark, dark, dark, CAP_NONE);
+        }
+    }
+    return mb.build();
+}
+static Mesh BuildBirdBodyMesh() {
+    MeshBuilder mb; Rng rng(5);
+    Color white = ToColor({ 0.95f, 0.95f, 0.95f });
+    AddBlob(mb, rng, { 0, 0, 0 }, { 0.09f, 0.08f, 0.32f }, 3, 6, white, 0.05f, 0.05f);
+    AddBlob(mb, rng, { 0, 0.04f, 0.32f }, { 0.07f, 0.07f, 0.08f }, 2, 6, white, 0.05f, 0.05f);
+    AddTube(mb, { 0, 0.03f, 0.38f }, { 0, 0.02f, 0.50f }, 0.022f, 0.004f, 4, ToColor({ 1.0f, 0.7f, 0.2f }), ToColor({ 1.0f, 0.7f, 0.2f }), WHITE, CAP_NONE);
+    return mb.build();
+}
+static Mesh BuildBirdWingMesh() {   // right wing, root at x = 0
+    MeshBuilder mb;
+    Color w = ToColor({ 0.92f, 0.92f, 0.92f }), tip = ToColor({ 0.18f, 0.18f, 0.2f });
+    Vector3 r0 = { 0.0f, 0, 0.14f }, r1 = { 0.0f, 0, -0.14f }, m0 = { 0.5f, 0, 0.10f }, m1 = { 0.5f, 0, -0.10f };
+    Vector3 t0 = { 0.95f, 0, -0.05f }, t1 = { 0.95f, 0, -0.14f };
+    mb.tri(r0, m0, m1, w, UP); mb.tri(r0, m1, r1, w, UP);
+    mb.tri(m0, t0, t1, tip, UP); mb.tri(m0, t1, m1, tip, UP);
+    return mb.build();
+}
+
+// =====================================================================
+//  WORLD STATE (one location loaded at a time)
+// =====================================================================
+struct Particle { Vector3 p, v; float life, maxLife, size, seed; };
+struct Floe { float x, z, scale, rot; };
+struct CoralChunk { int cx, cz; Mesh mesh; std::vector<Obstacle> obs; };
+struct Bird { Vector3 c; float R, alt, speed, a0, seed; };
+struct Critter { Vector3 base; Vector3 seaward; float seed; };
+
+static const float CHUNK = 40.0f;          // coral is built in 40 m squares around you
+static const int   CHUNK_RANGE = 3;        // ... this many squares in every direction
+static const float SHORE_EXTENT = 5000.0f; // shore map covers -5000..5000 m
+static const float EYE = 2.2f;             // eye height above the waves when floating
+
+struct World {
+    int loc = -1;
+    std::vector<Mesh> terrain, islandPatches, vegetation;
+    std::vector<CoralChunk> chunks;
+    Texture2D shoreTex = {};
+    std::vector<Mesh> bergs;
+    std::vector<Vector3> bergPos;
+    Mesh floeMesh = {};
+    std::vector<Floe> floes;
+    Mesh turtleMesh = {}, crabMesh = {}, birdBody = {}, birdWing = {};
+    std::vector<Bird> birds;
+    std::vector<Critter> turtles, crabs;
+    OceanWave waves[WAVE_COUNT];
+    float waveAmp = 0;
+    float time = 0;
+    std::vector<Particle> plankton, ambient, spray, rays;
+    float sprayAcc = 0;
+    // player
+    Vector3 pos = { 0, 3, 0 };
+    Vector3 vel = { 0, 0, 0 };
+    float yaw = 0, pitch = -0.08f;
+    float dive = 0;              // metres below the floating eye height (0 = at the surface, never negative)
+    bool under = false;
+    Vector3 up = { 0, 1, 0 };
+    int lookSkip = 0;
+};
+
+static float Rand01() { return GetRandomValue(0, 100000) / 100000.0f; }
+static float RandRange(float a, float b) { return a + (b - a) * Rand01(); }
+
+static void UnloadMeshes(std::vector<Mesh>& v) { for (Mesh& m : v) UnloadMesh(m); v.clear(); }
+static void UnloadWorld(World& w) {
+    UnloadMeshes(w.terrain); UnloadMeshes(w.islandPatches); UnloadMeshes(w.vegetation); UnloadMeshes(w.bergs);
+    for (CoralChunk& c : w.chunks) if (c.mesh.vertexCount > 0) UnloadMesh(c.mesh);
+    Mesh* ms[] = { &w.floeMesh, &w.turtleMesh, &w.crabMesh, &w.birdBody, &w.birdWing };
+    for (Mesh* m : ms) if (m->vertexCount > 0) UnloadMesh(*m);
+    if (w.shoreTex.id > 0) UnloadTexture(w.shoreTex);
+    w = World();
+}
+
+// ---------------- Coral chunks ----------------
+static CoralChunk BuildCoralChunk(int cx, int cz) {
+    CoralChunk ch = {};
+    ch.cx = cx; ch.cz = cz;
+    Rng rng(HashCell(cx, cz));
+    MeshBuilder mb;
+    float x0 = cx * CHUNK, z0 = cz * CHUNK;
+
+    const float CELL = 5.0f;   // coral clusters on a jittered 5 m grid
+    for (int j = 0; j < (int)(CHUNK / CELL); j++)
+        for (int i = 0; i < (int)(CHUNK / CELL); i++) {
+            float x = x0 + (i + rng.r(0.15f, 0.85f)) * CELL, z = z0 + (j + rng.r(0.15f, 0.85f)) * CELL;
+            float h = ReefHeight(x, z);
+            if (h > -2.2f) { rng.f(); continue; }
+            if (rng.f() > 0.7f * ReefCoralDensity(x, z)) continue;
+            AddCoralCluster(mb, rng, x, z, h, ch.obs);
+        }
+    for (int k = 0; k < 40; k++) {   // single small corals scattered over the sand
+        float x = x0 + rng.f() * CHUNK, z = z0 + rng.f() * CHUNK, h = ReefHeight(x, z);
+        if (h > -1.6f || rng.f() > 0.15f + 0.5f * ReefCoralDensity(x, z)) continue;
+        Color c = CoralColor(rng);
+        float t = rng.f();
+        if (t < 0.45f)      AddDomeCoral(mb, rng, { x, h, z }, rng.r(0.2f, 0.45f), c);
+        else if (t < 0.75f) AddBranch(mb, rng, { x, h - 0.05f, z }, UP, rng.r(0.25f, 0.4f), 0.06f, 2, c, Shade(c, 1.25f), -0.8f);
+        else                AddTubeCoral(mb, rng, { x, h, z }, rng.r(0.4f, 0.7f), c, -0.8f);
+    }
+    for (int k = 0; k < 700; k++) {  // seagrass meadows
+        float x = x0 + rng.f() * CHUNK, z = z0 + rng.f() * CHUNK;
+        float g = ReefSeagrassMask(x, z) * (1.0f - 0.8f * ReefCoralDensity(x, z));
+        if (rng.f() > g) continue;
+        float h = ReefHeight(x, z);
+        if (h > -1.0f) continue;
+        Color col = ToColor(Mix3({ 0.25f, 0.55f, 0.22f }, { 0.45f, 0.70f, 0.30f }, rng.f()));
+        int n = rng.i(3, 6);
+        for (int b = 0; b < n; b++) {
+            float a = rng.r(0, 2.0f * PI);
+            Vector3 base = { x + rng.r(-0.3f, 0.3f), h - 0.05f, z + rng.r(-0.3f, 0.3f) };
+            AddBlade(mb, base, fminf(rng.r(0.4f, 1.1f), -h - 0.5f), rng.r(0.03f, 0.06f), { cosf(a), 0, sinf(a) }, col);
+        }
+    }
+    if (!mb.empty()) ch.mesh = mb.build();
+    return ch;
+}
+static bool HasChunk(const World& w, int cx, int cz) {
+    for (const CoralChunk& c : w.chunks) if (c.cx == cx && c.cz == cz) return true;
+    return false;
+}
+// Builds the nearest missing chunks (up to maxBuild per call) and drops far ones
+static void UpdateCoralChunks(World& w, int maxBuild) {
+    if (w.loc != 0) return;
+    int ccx = (int)floorf(w.pos.x / CHUNK), ccz = (int)floorf(w.pos.z / CHUNK);
+    for (size_t i = 0; i < w.chunks.size();) {
+        CoralChunk& c = w.chunks[i];
+        if (abs(c.cx - ccx) > CHUNK_RANGE + 1 || abs(c.cz - ccz) > CHUNK_RANGE + 1) {
+            if (c.mesh.vertexCount > 0) UnloadMesh(c.mesh);
+            w.chunks[i] = w.chunks.back();
+            w.chunks.pop_back();
+        } else i++;
+    }
+    float lim = (CHUNK_RANGE + 0.5f) * (CHUNK_RANGE + 0.5f);
+    for (int built = 0; built < maxBuild; built++) {
+        int bx = 0, bz = 0; float best = 1e9f;
+        for (int dz = -CHUNK_RANGE; dz <= CHUNK_RANGE; dz++)
+            for (int dx = -CHUNK_RANGE; dx <= CHUNK_RANGE; dx++) {
+                float d2 = (float)(dx * dx + dz * dz);
+                if (d2 > lim || d2 >= best || HasChunk(w, ccx + dx, ccz + dz)) continue;
+                best = d2; bx = ccx + dx; bz = ccz + dz;
+            }
+        if (best > 1e8f) break;
+        w.chunks.push_back(BuildCoralChunk(bx, bz));
+    }
+}
+
+// ---------------- Islands: plants + animals ----------------
+// Walks out from the island centre along angle 'a' to the first point at beach height
+static bool FindBeachSpot(const ReefIsland& I, float a, float lo, float hi, Vector3* out, Vector3* seaward) {
+    Vector3 dir = { cosf(a), 0, sinf(a) };
+    for (float d = 0.3f * I.r; d < 1.4f * I.r; d += 1.0f) {
+        float x = I.x + dir.x * d, z = I.z + dir.z * d, h = ReefHeight(x, z);
+        if (h < hi && h > lo) { *out = { x, h, z }; *seaward = dir; return true; }
+        if (h < lo) return false;
+    }
+    return false;
+}
+
+static void BuildReefIslands(World& w) {
+    for (int k = 0; k < REEF_ISLAND_COUNT; k++) {
+        const ReefIsland& I = REEF_ISLANDS[k];
+        Rng rng(1000 + k);
+        MeshBuilder mb;
+        bool close = (k == 0);
+        float cell = close ? 3.5f : I.cay ? 6.0f : fmaxf(12.0f, I.r / 40.0f);
+        float ext = I.r * 1.25f;
+        for (float gz = -ext; gz <= ext; gz += cell)
+            for (float gx = -ext; gx <= ext; gx += cell) {
+                float x = I.x + gx + rng.r(-0.45f, 0.45f) * cell, z = I.z + gz + rng.r(-0.45f, 0.45f) * cell;
+                float r = rng.f(), r2 = rng.f();
+                float h = ReefHeight(x, z);
+                if (h < 0.7f) continue;
+                float gxh = (ReefHeight(x + 1.0f, z) - ReefHeight(x - 1.0f, z)) * 0.5f;
+                float gzh = (ReefHeight(x, z + 1.0f) - ReefHeight(x, z - 1.0f)) * 0.5f;
+                float slope = sqrtf(gxh * gxh + gzh * gzh);
+                Vector3 downhill = slope > 1e-4f ? Vector3{ -gxh / slope, 0, -gzh / slope } : Vector3{ 1, 0, 0 };
+                Vector3 p = { x, h - 0.2f, z };
+                float forest = Fbm2(x * 0.01f + k * 7.0f, z * 0.01f, 3);
+                if (h < 3.2f) {                                                    // beach
+                    if (r < (I.cay ? 0.22f : 0.10f)) AddPalm(mb, rng, p, downhill, rng.r(6.0f, 11.0f));
+                    else if (close && r < 0.27f) AddFern(mb, rng, p, rng.r(0.6f, 1.2f));
+                    else if (close && r < 0.30f) AddBlob(mb, rng, { x, h, z }, { 0.5f, 0.3f, 0.4f }, 2, 5, ToColor({ 0.55f, 0.52f, 0.5f }), 0.25f, 0.2f);
+                } else if (slope < 1.1f) {
+                    if (I.cay || h < 10.0f) {                                      // low island / coastal strip
+                        if (r < 0.30f)      AddPalm(mb, rng, p, downhill, rng.r(7.0f, 12.0f));
+                        else if (r < 0.50f) AddBush(mb, rng, p, rng.r(0.8f, 1.8f), r2 < 0.35f);
+                        else if (r < 0.62f && close) AddFern(mb, rng, p, rng.r(0.8f, 1.4f));
+                        else if (r < 0.85f) AddJungleTree(mb, rng, p, rng.r(3.0f, 5.0f), true);
+                    } else {                                                       // forested hills
+                        if (h > 60.0f && r < 0.25f) AddHoopPine(mb, rng, p, rng.r(14.0f, 24.0f));
+                        else if (r < 0.35f + 0.6f * SmoothStepF(0.35f, 0.55f, forest))
+                            AddJungleTree(mb, rng, p, fmaxf(cell * 0.55f, 5.0f) * rng.r(0.8f, 1.2f), cell < 12.0f);
+                        else if (r < 0.95f) AddBush(mb, rng, p, rng.r(1.5f, 3.0f), false);
+                    }
+                } else if (r < 0.3f) {
+                    AddBush(mb, rng, p, rng.r(1.0f, 2.2f), false);                // cliffs: a few shrubs
+                }
+            }
+        if (!mb.empty()) w.vegetation.push_back(mb.build());
+
+        // Animals: turtles + crabs on the beach, seabirds circling overhead
+        int nT = I.cay ? 5 : 2, nC = close ? 16 : I.cay ? 8 : 4, nB = 4 + (int)(I.r / 120.0f);
+        for (int i = 0; i < nT * 4 && (int)w.turtles.size() < 64; i++) {
+            Vector3 p, s;
+            if (FindBeachSpot(I, rng.r(0, 2.0f * PI), 0.4f, 1.6f, &p, &s)) { w.turtles.push_back({ p, s, rng.r(0, 100) }); if (--nT <= 0) break; }
+        }
+        for (int i = 0; i < nC * 4; i++) {
+            Vector3 p, s;
+            if (FindBeachSpot(I, rng.r(0, 2.0f * PI), 0.15f, 1.0f, &p, &s)) { w.crabs.push_back({ p, s, rng.r(0, 100) }); if (--nC <= 0) break; }
+        }
+        for (int i = 0; i < nB; i++) {
+            float R = I.r * rng.r(0.3f, 0.9f) + 20.0f;
+            float alt = (I.cay ? 12.0f : I.peak * 0.6f) + rng.r(8.0f, 40.0f);
+            w.birds.push_back({ { I.x, 0, I.z }, R, alt, rng.r(8.0f, 13.0f) * (rng.f() < 0.5f ? -1.0f : 1.0f), rng.r(0, 2.0f * PI), rng.r(0, 100) });
+        }
+    }
+    w.turtleMesh = BuildTurtleMesh();
+    w.crabMesh   = BuildCrabMesh();
+    w.birdBody   = BuildBirdBodyMesh();
+    w.birdWing   = BuildBirdWingMesh();
+}
+
+// Water depth around the islands, baked into a small texture the water shader reads
+static Texture2D BuildShoreMap() {
+    const int N = 2048;
+    unsigned char* px = (unsigned char*)MemAlloc(N * N);
+    for (int j = 0; j < N; j++)
+        for (int i = 0; i < N; i++) {
+            float x = -SHORE_EXTENT + (i + 0.5f) * 2.0f * SHORE_EXTENT / N;
+            float z = -SHORE_EXTENT + (j + 0.5f) * 2.0f * SHORE_EXTENT / N;
+            bool near = false;
+            for (int k = 0; k < REEF_ISLAND_COUNT && !near; k++) {
+                const ReefIsland& I = REEF_ISLANDS[k];
+                near = fabsf(x - I.x) < I.r * 2.3f && fabsf(z - I.z) < I.r * 2.3f;
+            }
+            float h = near ? ReefHeight(x, z) : -20.0f;
+            px[j * N + i] = (unsigned char)(Clamp((h + 6.0f) / 12.0f, 0.0f, 1.0f) * 255.0f);
+        }
+    Image img = { px, N, N, 1, PIXELFORMAT_UNCOMPRESSED_GRAYSCALE };
+    Texture2D t = LoadTextureFromImage(img);
+    UnloadImage(img);
+    SetTextureFilter(t, TEXTURE_FILTER_BILINEAR);
+    SetTextureWrap(t, TEXTURE_WRAP_CLAMP);
+    return t;
+}
+
+static void BuildWorld(World& w, int loc) {
+    UnloadWorld(w);
+    const OceanEnv& e = ENVS[loc];
+    w.loc = loc;
+    SetRandomSeed(1234 + loc);
+
+    std::vector<float> ax = WarpedAxis(400, TERRAIN_R, 0.06f);
+    BuildTiledGrid(w.terrain, ax, ax,
+                   [loc](float x, float z) { return TerrainMeshHeight(loc, x, z); },
+                   [loc](float x, float z, float h, float ny) { return TerrainColor(loc, x, z, h, ny); }, false);
+    MakeWaves(e, w.waves, &w.waveAmp);
+
+    if (loc == 0) {   // Great Barrier Reef: detailed islands, plants, animals, coral
+        for (int k = 0; k < REEF_ISLAND_COUNT; k++) {
+            const ReefIsland& I = REEF_ISLANDS[k];
+            float half = I.r * ISLAND_PATCH;
+            int cells = (k == 0) ? 252 : 180;   // finest patch on the island next to you
+            std::vector<float> px = UniformAxis(I.x - half, I.x + half, cells), pz = UniformAxis(I.z - half, I.z + half, cells);
+            BuildTiledGrid(w.islandPatches, px, pz,
+                           [](float x, float z) { return LocationHeight(0, x, z); },
+                           [](float x, float z, float h, float ny) { return TerrainColor(0, x, z, h, ny); }, true);
+        }
+        BuildReefIslands(w);
+        w.shoreTex = BuildShoreMap();
+    }
+
+    if (loc == 2) {   // Arctic: icebergs + floating sea ice
+        w.floeMesh = BuildFloe();
+        Vector3 first = { -160.0f, 0.0f, 420.0f };   // one big berg close by
+        for (int i = 0; i < 14; i++) {
+            Vector3 p = first;
+            if (i > 0) {
+                int tries = 0;
+                do {
+                    float a = RandRange(0, 2 * PI), d = RandRange(300.0f, 3800.0f);
+                    p = { sinf(a) * d, 0, cosf(a) * d };
+                } while (LocationHeight(loc, p.x, p.z) > -80.0f && ++tries < 30);
+            }
+            float radius = (i == 0) ? 60.0f : RandRange(15.0f, 90.0f);
+            w.bergs.push_back(BuildIceberg(radius, radius * RandRange(0.35f, 0.7f), (float)i * 13.7f));
+            w.bergPos.push_back(p);
+        }
+        for (int i = 0; i < 50; i++) {
+            float a = RandRange(0, 2 * PI), d = RandRange(25.0f, 700.0f);
+            w.floes.push_back({ sinf(a) * d, cosf(a) * d, RandRange(2.0f, 9.0f), RandRange(0, 360) });
+        }
+    }
+
+    // Particles suspended in the water
+    float top = -(w.waveAmp + 0.6f);
+    for (int i = 0; i < 900; i++) {
+        Particle p = {};
+        p.p = { RandRange(-40, 40), RandRange(-38.0f, top), RandRange(-40, 40) };
+        p.v = { RandRange(-0.05f, 0.05f), RandRange(-0.06f, 0.0f), RandRange(-0.05f, 0.05f) };
+        p.size = RandRange(0.08f, 0.2f);
+        p.seed = RandRange(0, 100);
+        w.plankton.push_back(p);
+    }
+    // Shafts of sunlight seen while diving
+    for (int i = 0; i < 36; i++) {
+        Particle p = {};
+        p.p = { RandRange(-30, 30), 0, RandRange(-30, 30) };
+        p.size = RandRange(1.0f, 3.5f);
+        p.seed = RandRange(0, 100);
+        w.rays.push_back(p);
+    }
+    // Air particles: snow or sea mist
+    for (int i = 0; i < e.ambientCount; i++) {
+        Particle p = {};
+        p.seed = RandRange(0, 100);
+        if (e.ambientKind == 1) {
+            p.p = { RandRange(-45, 45), RandRange(0, 35), RandRange(-45, 45) };
+            p.v = { 0.6f, -RandRange(0.8f, 1.6f), 0.2f };
+            p.size = RandRange(0.05f, 0.12f);
+        } else {
+            p.p = { RandRange(-150, 150), RandRange(0.5f, 10.0f), RandRange(-150, 150) };
+            p.v = { RandRange(0.3f, 0.8f), 0, RandRange(-0.2f, 0.2f) };
+            p.size = RandRange(12.0f, 30.0f);
+        }
+        w.ambient.push_back(p);
+    }
+
+    w.time = 0;
+    w.pos = { 0, Gerstner(w.waves, 0, 0, 0, nullptr).y + EYE, 0 };
+    w.vel = { 0, 0, 0 };
+    w.yaw = 0; w.pitch = -0.08f; w.dive = 0; w.up = { 0, 1, 0 };
+    w.lookSkip = 3;
+    UpdateCoralChunks(w, 1000);
+}
+
+static float WrapAxis(float p, float c, float half) {
+    float d = p - c;
+    if (d > half)  return p - 2 * half;
+    if (d < -half) return p + 2 * half;
+    return p;
+}
+
+// Pushes (x, z) back out to sea whenever the ground there is too close to the surface (islands, beaches, coast)
+static void PushOutOfLand(int loc, Vector3& pos, Vector3& vel) {
+    const float LIMIT = -0.6f;
+    for (int it = 0; it < 4; it++) {
+        float h = LocationHeight(loc, pos.x, pos.z);
+        if (h <= LIMIT) return;
+        const float e = 1.5f;
+        float gx = (LocationHeight(loc, pos.x + e, pos.z) - LocationHeight(loc, pos.x - e, pos.z)) / (2 * e);
+        float gz = (LocationHeight(loc, pos.x, pos.z + e) - LocationHeight(loc, pos.x, pos.z - e)) / (2 * e);
+        float gl = sqrtf(gx * gx + gz * gz);
+        Vector3 n = gl > 1e-4f ? Vector3{ -gx / gl, 0, -gz / gl } : Vector3Normalize({ pos.x + 0.001f, 0, pos.z });
+        float step = fminf((h - LIMIT) / fmaxf(gl, 0.05f) + 0.1f, 6.0f);
+        pos.x += n.x * step; pos.z += n.z * step;
+        float vn = vel.x * n.x + vel.z * n.z;                       // bounce off
+        if (vn < 0) { vel.x -= 1.5f * vn * n.x; vel.z -= 1.5f * vn * n.z; }
+        vel.x += n.x * 1.5f; vel.z += n.z * 1.5f;
+    }
+}
+
+static void UpdateOcean(World& w, Camera3D& cam, float dt) {
+    const OceanEnv& e = ENVS[w.loc];
+    dt = fminf(dt, 0.05f);          // the first frame after loading can be long
+    w.time += dt;
+
+    // ---- Look around ----
+    Vector2 md = GetMouseDelta();
+    if (w.lookSkip > 0) { w.lookSkip--; md = { 0, 0 }; }
+    const float sens = 0.0025f;
+    w.yaw   -= md.x * sens;
+    w.pitch  = Clamp(w.pitch - md.y * sens, -1.5f, 1.5f);
+    Vector3 look = { sinf(w.yaw) * cosf(w.pitch), sinf(w.pitch), cosf(w.yaw) * cosf(w.pitch) };
+
+    // ---- Swim: W/S follow the camera once you're under water (or looking steeply down at the surface) ----
+    Vector3 fwdH  = { sinf(w.yaw), 0, cosf(w.yaw) };
+    Vector3 right = { -cosf(w.yaw), 0, sinf(w.yaw) };
+    Vector3 fwd   = (w.dive > 1.5f || w.pitch < -0.45f) ? look : fwdH;
+    Vector3 wish  = { 0, 0, 0 };
+    if (IsKeyDown(KEY_W)) wish = Vector3Add(wish, fwd);
+    if (IsKeyDown(KEY_S)) wish = Vector3Subtract(wish, fwd);
+    if (IsKeyDown(KEY_D)) wish = Vector3Add(wish, right);
+    if (IsKeyDown(KEY_A)) wish = Vector3Subtract(wish, right);
+    if (IsKeyDown(KEY_SPACE))        wish.y += 1.0f;
+    if (IsKeyDown(KEY_LEFT_CONTROL)) wish.y -= 1.0f;
+    float speed = IsKeyDown(KEY_LEFT_SHIFT) ? 22.0f : 5.0f;
+    if (Vector3Length(wish) > 0) wish = Vector3Scale(Vector3Normalize(wish), speed);
+    w.vel = Vector3Lerp(w.vel, wish, 1.0f - expf(-dt * 3.5f));      // a little drag, like water
+
+    w.pos.x += w.vel.x * dt;
+    w.pos.z += w.vel.z * dt;
+    w.dive  -= w.vel.y * dt;
+    if (w.dive < 0) { w.dive = 0; if (w.vel.y > 0) w.vel.y = 0; }    // can't rise above where you started
+    float r = sqrtf(w.pos.x * w.pos.x + w.pos.z * w.pos.z);
+    if (r > 5500.0f) { w.pos.x *= 5500.0f / r; w.pos.z *= 5500.0f / r; }
+
+    PushOutOfLand(w.loc, w.pos, w.vel);
+
+    // ---- Height: ride the waves at the surface, or swim freely below ----
+    Vector3 wn;
+    float surf = Gerstner(w.waves, w.pos.x, w.pos.z, w.time, &wn).y;
+    float bob  = expf(-w.dive / 2.0f);
+    float eye  = surf * bob + EYE - w.dive;
+    float ground = LocationHeight(w.loc, w.pos.x, w.pos.z) + 1.0f;
+    if (eye < ground) {                              // don't sink into the seabed
+        w.dive = fmaxf(0.0f, w.dive - (ground - eye));
+        eye = surf * expf(-w.dive / 2.0f) + EYE - w.dive;
+        if (w.vel.y < 0) w.vel.y = 0;
+    }
+    if (w.loc == 0 && w.dive > 1.0f) {               // bump into coral
+        int ccx = (int)floorf(w.pos.x / CHUNK), ccz = (int)floorf(w.pos.z / CHUNK);
+        for (CoralChunk& c : w.chunks) {
+            if (abs(c.cx - ccx) > 1 || abs(c.cz - ccz) > 1) continue;
+            for (const Obstacle& o : c.obs) {
+                float dx = w.pos.x - o.x, dz = w.pos.z - o.z, d = sqrtf(dx * dx + dz * dz);
+                float penH = o.r + 0.5f - d, penV = o.top + 0.5f - eye;
+                if (penH <= 0 || penV <= 0) continue;
+                if (penV < penH) {                   // closer to the top: float up over it
+                    w.dive = fmaxf(0.0f, w.dive - penV);
+                    eye += penV;
+                    if (w.vel.y < 0) w.vel.y = 0;
+                } else {                             // push out sideways
+                    Vector3 n = d > 1e-3f ? Vector3{ dx / d, 0, dz / d } : Vector3{ 1, 0, 0 };
+                    w.pos.x += n.x * penH; w.pos.z += n.z * penH;
+                    float vn = w.vel.x * n.x + w.vel.z * n.z;
+                    if (vn < 0) { w.vel.x -= vn * n.x; w.vel.z -= vn * n.z; }
+                }
+            }
+        }
+    }
+    w.pos.y = eye;
+    w.under = eye < surf - 0.05f;
+
+    Vector3 upTarget = Vector3Normalize(Vector3Lerp({ 0, 1, 0 }, wn, 0.3f * bob));
+    w.up = Vector3Normalize(Vector3Lerp(w.up, upTarget, 1.0f - expf(-dt * 4.0f)));
+    cam.position = w.pos;
+    cam.target   = Vector3Add(w.pos, look);
+    cam.up       = w.up;
+
+    UpdateCoralChunks(w, 1);
+
+    // ---- Particles ----
+    float top = -(w.waveAmp + 0.6f);
+    for (Particle& p : w.plankton) {
+        p.p.x += (p.v.x + 0.12f * sinf(w.time * 0.5f + p.seed)) * dt;
+        p.p.y += p.v.y * dt;
+        p.p.z += (p.v.z + 0.12f * cosf(w.time * 0.4f + p.seed)) * dt;
+        p.p.x = WrapAxis(p.p.x, w.pos.x, 40.0f);
+        p.p.z = WrapAxis(p.p.z, w.pos.z, 40.0f);
+        float lo = fminf(-38.0f, w.pos.y - 30.0f);
+        if (p.p.y < lo)  p.p.y = top;
+        if (p.p.y > top) p.p.y = lo;
+    }
+    for (Particle& p : w.rays) {
+        p.p.x = WrapAxis(p.p.x, w.pos.x, 30.0f);
+        p.p.z = WrapAxis(p.p.z, w.pos.z, 30.0f);
+    }
+    for (Particle& p : w.ambient) {
+        if (e.ambientKind == 1) {   // snow
+            p.p.x += (p.v.x + 0.4f * sinf(w.time * 1.3f + p.seed)) * dt;
+            p.p.y += p.v.y * dt;
+            p.p.z += (p.v.z + 0.4f * cosf(w.time * 1.1f + p.seed)) * dt;
+            p.p.x = WrapAxis(p.p.x, w.pos.x, 45.0f);
+            p.p.z = WrapAxis(p.p.z, w.pos.z, 45.0f);
+            float lo = fmaxf(0.0f, w.pos.y - 10.0f);
+            if (p.p.y < lo) p.p.y = lo + 40.0f;
+            if (p.p.y > lo + 40.0f) p.p.y = lo;
+        } else {                    // mist
+            p.p = Vector3Add(p.p, Vector3Scale(p.v, dt));
+            p.p.x = WrapAxis(p.p.x, w.pos.x, 150.0f);
+            p.p.z = WrapAxis(p.p.z, w.pos.z, 150.0f);
+        }
+    }
+    // spray thrown off the wave crests around you
+    w.sprayAcc += e.sprayRate * dt;
+    while (w.sprayAcc >= 1.0f) {
+        w.sprayAcc -= 1.0f;
+        float a = RandRange(0, 2 * PI), d = RandRange(8.0f, 45.0f);
+        float x = w.pos.x + sinf(a) * d, z = w.pos.z + cosf(a) * d;
+        float h = Gerstner(w.waves, x, z, w.time, nullptr).y;
+        if (h < 0.5f * w.waveAmp || w.spray.size() > 600) continue;
+        int count = GetRandomValue(6, 12);
+        for (int i = 0; i < count; i++) {
+            Particle p = {};
+            p.p = { x + RandRange(-0.8f, 0.8f), h, z + RandRange(-0.8f, 0.8f) };
+            p.v = { w.waves[0].dx * 2.0f + RandRange(-1, 1), RandRange(1.5f, 4.0f), w.waves[0].dz * 2.0f + RandRange(-1, 1) };
+            p.maxLife = p.life = RandRange(0.7f, 1.4f);
+            p.size = RandRange(0.08f, 0.22f);
+            w.spray.push_back(p);
+        }
+    }
+    for (size_t i = 0; i < w.spray.size();) {
+        Particle& p = w.spray[i];
+        p.v.y -= 9.81f * dt;
+        p.p = Vector3Add(p.p, Vector3Scale(p.v, dt));
+        p.life -= dt;
+        if (p.life <= 0) { w.spray[i] = w.spray.back(); w.spray.pop_back(); }
+        else i++;
+    }
+}
+
+// Same as BeginMode3D, but with a far clip plane big enough for distant mountains
+static void BeginMode3DFar(Camera3D cam, float nearP, float farP) {
+    rlDrawRenderBatchActive();
+    rlMatrixMode(RL_PROJECTION);
+    rlPushMatrix();
+    rlLoadIdentity();
+    float aspect = (float)GetScreenWidth() / (float)GetScreenHeight();
+    float top = nearP * tanf(cam.fovy * 0.5f * DEG2RAD), right = top * aspect;
+    rlFrustum(-right, right, -top, top, nearP, farP);
+    rlMatrixMode(RL_MODELVIEW);
+    rlLoadIdentity();
+    rlMultMatrixf(MatrixToFloat(MatrixLookAt(cam.position, cam.target, cam.up)));
+    rlEnableDepthTest();
+}
+
+struct OceanGfx {
+    Shader sky, world, water;
+    Material skyMat, worldMat, waterMat;
+    Mesh skyMesh;
+    std::vector<Mesh> waterMesh;
+    Texture2D dot, ray, whiteTex;
+};
+
+static void SetEnvUniforms(Shader s, const World& w, Vector3 camPos) {
+    const OceanEnv& e = ENVS[w.loc];
+    SetU3(s, "sunDir", SunDirection(e));
+    SetU3(s, "sunColor", e.sunColor);
+    SetU3(s, "skyZenith", e.skyZenith);
+    SetU3(s, "skyHorizon", e.skyHorizon);
+    SetU1(s, "cloudCover", e.cloudCover);
+    SetU1(s, "time", w.time);
+    SetU3(s, "camPos", camPos);
+    SetU1(s, "fogDensity", e.fogDensity);
+    SetU3(s, "waterDeep", e.waterDeep);
+    SetU3(s, "waterSurface", e.waterSurface);
+    SetU3(s, "absorb", Vector3Scale(e.absorbRatio, 1.0f / e.clarity));
+    SetU1(s, "camUnder", w.under ? 1.0f : 0.0f);
+    SetU1(s, "waveAmp", w.waveAmp);
+    SetU1(s, "foamAmount", e.foam);
+    SetU1(s, "surfaceAlpha", 0.3f);
+    SetU1(s, "hasShoreMap", w.shoreTex.id > 0 ? 1.0f : 0.0f);
+    SetU1(s, "shoreExtent", SHORE_EXTENT);
+    float wv[WAVE_COUNT * 4];
+    for (int i = 0; i < WAVE_COUNT; i++) {
+        wv[i * 4 + 0] = w.waves[i].dx;    wv[i * 4 + 1] = w.waves[i].dz;
+        wv[i * 4 + 2] = w.waves[i].steep; wv[i * 4 + 3] = w.waves[i].length;
+    }
+    int loc = GetShaderLocation(s, "waves");
+    if (loc >= 0) SetShaderValueV(s, loc, wv, SHADER_UNIFORM_VEC4, WAVE_COUNT);
+}
+
+static const char* FormatMetres(float m) {
+    int v = (int)roundf(m);
+    if (v >= 1000) return TextFormat("%d,%03d m", v / 1000, v % 1000);
+    return TextFormat("%d m", v);
+}
+
+static Vector3 RefractV(Vector3 I, Vector3 N, float eta) {
+    float d = Vector3DotProduct(N, I), k = 1.0f - eta * eta * (1.0f - d * d);
+    if (k < 0) return { 0, 0, 0 };
+    return Vector3Subtract(Vector3Scale(I, eta), Vector3Scale(N, eta * d + sqrtf(k)));
+}
+
+static void DrawAnimals(const World& w, Camera3D cam, OceanGfx& g) {
+    float t = w.time;
+    for (const Critter& c : w.turtles) {        // crawl slowly up and down the beach
+        if (Vector3Distance(c.base, cam.position) > 700.0f) continue;
+        float s = sinf(t * 0.12f + c.seed) * 2.5f, ds = cosf(t * 0.12f + c.seed);
+        float x = c.base.x + c.seaward.x * s, z = c.base.z + c.seaward.z * s;
+        float yaw = atan2f(c.seaward.x, c.seaward.z) + (ds < 0 ? PI : 0.0f);
+        Matrix m = MatrixMultiply(MatrixMultiply(MatrixScale(1.1f, 1.1f, 1.1f), MatrixRotateY(yaw)),
+                                  MatrixTranslate(x, ReefHeight(x, z) - 0.05f, z));
+        DrawMesh(w.turtleMesh, g.worldMat, m);
+    }
+    for (const Critter& c : w.crabs) {          // scuttle sideways along the waterline
+        if (Vector3Distance(c.base, cam.position) > 250.0f) continue;
+        Vector3 along = { -c.seaward.z, 0, c.seaward.x };
+        float s = sinf(t * 0.9f + c.seed) * 1.8f + sinf(t * 2.7f + c.seed * 3.0f) * 0.3f;
+        float x = c.base.x + along.x * s, z = c.base.z + along.z * s;
+        Matrix m = MatrixMultiply(MatrixMultiply(MatrixScale(1.6f, 1.6f, 1.6f), MatrixRotateY(atan2f(c.seaward.x, c.seaward.z))),
+                                  MatrixTranslate(x, ReefHeight(x, z), z));
+        DrawMesh(w.crabMesh, g.worldMat, m);
+    }
+    for (const Bird& b : w.birds) {             // seabirds circling the islands
+        float a = b.a0 + t * b.speed / b.R;
+        Vector3 p = { b.c.x + cosf(a) * b.R, b.alt + 3.0f * sinf(t * 0.4f + b.seed), b.c.z + sinf(a) * b.R };
+        float sgn = b.speed > 0 ? 1.0f : -1.0f;
+        Vector3 dir = { -sinf(a) * sgn, 0, cosf(a) * sgn };
+        float flap = (sinf(t * 2.0f + b.seed) > 0.3f) ? sinf(t * 9.0f + b.seed) * 0.6f : 0.12f;   // flap, then glide
+        Matrix body = MatrixMultiply(MatrixMultiply(MatrixScale(1.8f, 1.8f, 1.8f),
+                                     MatrixMultiply(MatrixRotateZ(-0.3f * sgn), MatrixRotateY(atan2f(dir.x, dir.z)))),
+                                     MatrixTranslate(p.x, p.y, p.z));
+        DrawMesh(w.birdBody, g.worldMat, body);
+        DrawMesh(w.birdWing, g.worldMat, MatrixMultiply(MatrixMultiply(MatrixTranslate(0.06f, 0, 0), MatrixRotateZ(flap)), body));
+        DrawMesh(w.birdWing, g.worldMat, MatrixMultiply(MatrixMultiply(MatrixMultiply(MatrixTranslate(0.06f, 0, 0), MatrixScale(-1, 1, 1)),
+                                                                       MatrixRotateZ(-flap)), body));
+    }
+}
+
+static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh) {
+    const OceanEnv& e = ENVS[w.loc];
+    ClearBackground(ToColor(e.waterDeep));
+
+    SetEnvUniforms(g.sky, w, cam.position);
+    SetEnvUniforms(g.world, w, cam.position);
+    SetEnvUniforms(g.water, w, cam.position);
+    g.waterMat.maps[MATERIAL_MAP_DIFFUSE].texture = w.shoreTex.id > 0 ? w.shoreTex : g.whiteTex;
+
+    BeginMode3DFar(cam, 0.3f, 20000.0f);
+        // Sky dome follows the camera and writes no depth, so everything draws in front of it
+        rlDisableBackfaceCulling(); rlDisableDepthMask();
+        DrawMesh(g.skyMesh, g.skyMat, MatrixMultiply(MatrixScale(1000, 1000, 1000),
+                 MatrixTranslate(cam.position.x, cam.position.y, cam.position.z)));
+        rlEnableDepthMask(); rlEnableBackfaceCulling();
+
+        // Seabed + land
+        for (const Mesh& m : w.terrain)       DrawMesh(m, g.worldMat, MatrixIdentity());
+        for (const Mesh& m : w.islandPatches) DrawMesh(m, g.worldMat, MatrixIdentity());
+
+        // Plants, coral, animals, ice (two-sided)
+        rlDisableBackfaceCulling();
+        for (const Mesh& m : w.vegetation) DrawMesh(m, g.worldMat, MatrixIdentity());
+        for (const CoralChunk& c : w.chunks) if (c.mesh.vertexCount > 0) DrawMesh(c.mesh, g.worldMat, MatrixIdentity());
+        if (w.loc == 0) DrawAnimals(w, cam, g);
+        for (size_t i = 0; i < w.bergs.size(); i++)
+            DrawMesh(w.bergs[i], g.worldMat, MatrixTranslate(w.bergPos[i].x, 0, w.bergPos[i].z));
+        for (const Floe& f : w.floes) {
+            float y = Gerstner(w.waves, f.x, f.z, w.time, nullptr).y;
+            Matrix m = MatrixMultiply(MatrixMultiply(MatrixScale(f.scale, 1, f.scale), MatrixRotateY(f.rot * DEG2RAD)),
+                                      MatrixTranslate(f.x, y, f.z));
+            DrawMesh(w.floeMesh, g.worldMat, m);
+        }
+        rlEnableBackfaceCulling();
+
+        auto drawPlankton = [&]() {   // particles in the water
+            rlDrawRenderBatchActive(); rlDisableDepthMask();
+            BeginBlendMode(BLEND_ADDITIVE);
+            for (const Particle& p : w.plankton) {
+                float dist = Vector3Distance(p.p, cam.position);
+                float a = (w.under ? 0.6f : expf(p.p.y / 12.0f) * 0.8f) * (1.0f - Clamp(dist / 42.0f, 0.0f, 1.0f));
+                if (a > 0.01f) DrawBillboard(cam, g.dot, p.p, p.size, Fade(e.planktonTint, a));
+            }
+            EndBlendMode();
+            rlDrawRenderBatchActive(); rlEnableDepthMask();
+        };
+        auto drawWater = [&]() {      // follows you; the waves are computed in world space so they don't slide
+            rlDisableBackfaceCulling();
+            for (const Mesh& m : g.waterMesh) DrawMesh(m, g.waterMat, MatrixTranslate(cam.position.x, 0, cam.position.z));
+            rlEnableBackfaceCulling();
+        };
+        if (w.under) { drawWater(); drawPlankton(); }   // from below, the surface is behind the particles
+        else         { drawPlankton(); drawWater(); }   // from above, the water tints them
+
+        if (w.under) {                // shafts of sunlight
+            Vector3 down = RefractV(Vector3Negate(SunDirection(e)), UP, 1.0f / 1.333f);
+            Vector3 rayUp = Vector3Normalize(Vector3Negate(down));
+            float strength = expf(-fmaxf(-cam.position.y, 0.0f) / 25.0f);
+            rlDrawRenderBatchActive(); rlDisableDepthMask();
+            BeginBlendMode(BLEND_ADDITIVE);
+            for (const Particle& p : w.rays) {
+                float a = 0.09f * strength * (0.55f + 0.45f * sinf(w.time * 0.5f + p.seed));
+                Vector3 c = Vector3Add({ p.p.x, 0, p.p.z }, Vector3Scale(rayUp, -14.0f));
+                DrawBillboardPro(cam, g.ray, { 0, 0, (float)g.ray.width, (float)g.ray.height }, c, rayUp,
+                                 { p.size, 28.0f }, { p.size * 0.5f, 14.0f }, 0.0f, Fade({ 170, 235, 255, 255 }, a));
+            }
+            EndBlendMode();
+            rlDrawRenderBatchActive(); rlEnableDepthMask();
+        }
+
+        // Particles in the air (hidden by the surface while diving)
+        rlDrawRenderBatchActive(); rlDisableDepthMask();
+        BeginBlendMode(BLEND_ALPHA);
+        for (const Particle& p : w.ambient) {
+            if (e.ambientKind == 1) DrawBillboard(cam, g.dot, p.p, p.size, Fade(WHITE, 0.9f));
+            else                    DrawBillboard(cam, g.dot, p.p, p.size, Fade(ToColor(e.skyHorizon), 0.05f));
+        }
+        for (const Particle& p : w.spray)
+            DrawBillboard(cam, g.dot, p.p, p.size, Fade(WHITE, 0.75f * p.life / p.maxLife));
+        EndBlendMode();
+        rlDrawRenderBatchActive(); rlEnableDepthMask();
+    EndMode3D();
+
+    // ---- HUD ----
+    if (w.under) DrawRectangle(0, 0, sw, sh, Fade(ToColor(Vector3Scale(e.waterDeep, 0.6f)), 0.12f));
+    int big = sh / 26, small = sh / 48;
+    float seabed = LocationHeight(w.loc, w.pos.x, w.pos.z);
+    DrawText(e.name, 24 + 2, 24 + 2, big, Fade(BLACK, 0.4f));
+    DrawText(e.name, 24, 24, big, WHITE);
+    const char* depthTxt = w.under
+        ? TextFormat("Depth: %s    Seafloor: %s below you", FormatMetres(-w.pos.y), FormatMetres(fmaxf(w.pos.y - seabed, 0.0f)))
+        : TextFormat("Seafloor: %s below the surface", FormatMetres(fmaxf(-seabed, 0.0f)));
+    DrawText(depthTxt, 24, 24 + big + 8, small, Fade(WHITE, 0.9f));
+    const char* help = "Mouse: look    WASD: swim    Shift: faster    Ctrl: dive    Space: rise    Esc: back";
+    DrawText(help, (sw - MeasureText(help, small)) / 2, sh - small - 20, small, Fade(WHITE, 0.8f));
+    DrawFPS(sw - 100, 10);
+}
+
+// Soft vertical streak used for the underwater light shafts
+static Texture2D MakeRayTexture() {
+    const int W = 32, H = 256;
+    Color* px = (Color*)MemAlloc(W * H * sizeof(Color));
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+            float u = (x + 0.5f) / W, v = (y + 0.5f) / H;   // v = 0 at the surface end
+            float a = powf(1.0f - fabsf(2.0f * u - 1.0f), 1.5f) * SmoothStepF(0.0f, 0.08f, v) * powf(1.0f - v, 1.3f);
+            px[y * W + x] = { 255, 255, 255, (unsigned char)(a * 255) };
+        }
+    Image img = { px, W, H, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 };
+    Texture2D t = LoadTextureFromImage(img);
+    UnloadImage(img);
+    SetTextureFilter(t, TEXTURE_FILTER_BILINEAR);
+    return t;
+}
+
+// =====================================================================
+//  MAIN
+// =====================================================================
 int main() {
-   //g++ OceanHackathon.cpp -o Trajectory $(pkg-config --cflags --libs raylib) 
     InitWindow(800, 600, "Ocean Hackathon");   // temporary size, must come first
+    SetExitKey(KEY_NULL);                      // Esc is handled per screen below
+    // Find the PNGs: next to the program, or inside a Mac .app bundle (Contents/Resources)
+    ChangeDirectory(GetApplicationDirectory());
+    if (DirectoryExists("../Resources")) ChangeDirectory("../Resources");
 
     int monitor = GetCurrentMonitor();
     int screenWidth  = GetMonitorWidth(monitor);
@@ -79,12 +1998,36 @@ int main() {
 
     // ---- Location icons (must load after InitWindow) ----
     Texture2D icons[3];
-    const char* iconFiles[3] = { "L1_Icon.png", "L2_Icon.png", "L3_icon.png" };
+    const char* iconFiles[3] = { "L1_Icon.png", "L2_Icon.png", "L3_Icon.png" };
     for (int i = 0; i < 3; i++) {
         icons[i] = LoadTexture(iconFiles[i]);
         if (icons[i].id == 0) TraceLog(LOG_ERROR, "%s failed to load!", iconFiles[i]);
         else SetTextureFilter(icons[i], TEXTURE_FILTER_BILINEAR);   // smoother when scaled
     }
+
+    // ---- 3D ocean resources (shared by all locations) ----
+    OceanGfx gfx;
+    gfx.sky   = LoadShaderParts({ SKY_VS },                                             { GLSL_COMMON, SKY_FS },                              "Sky");
+    gfx.world = LoadShaderParts({ WORLD_VS },                                           { GLSL_COMMON, WORLD_FS },                            "World");
+    gfx.water = LoadShaderParts({ WATER_VS, GLSL_GERSTNER, GLSL_SHORE, WATER_VS_MAIN }, { GLSL_COMMON, GLSL_GERSTNER, GLSL_SHORE, WATER_FS }, "Water");
+    gfx.skyMat   = LoadMaterialDefault(); gfx.skyMat.shader   = gfx.sky;
+    gfx.worldMat = LoadMaterialDefault(); gfx.worldMat.shader = gfx.world;
+    gfx.waterMat = LoadMaterialDefault(); gfx.waterMat.shader = gfx.water;
+    gfx.whiteTex = gfx.waterMat.maps[MATERIAL_MAP_DIFFUSE].texture;
+    gfx.skyMesh  = GenMeshSphere(1.0f, 24, 32);
+    std::vector<float> wax = WarpedAxis(400, 12000.0f, 0.01f);   // flat grid, waves are added in the shader
+    BuildTiledGrid(gfx.waterMesh, wax, wax, [](float, float) { return 0.0f; }, nullptr, false);
+    Image dotImg = GenImageGradientRadial(32, 32, 0.0f, WHITE, BLANK);
+    gfx.dot = LoadTextureFromImage(dotImg);
+    UnloadImage(dotImg);
+    gfx.ray = MakeRayTexture();
+
+    World world;
+    Camera3D cam = {};
+    cam.fovy = 70.0f;
+    cam.projection = CAMERA_PERSPECTIVE;
+    cam.up = { 0, 1, 0 };
+    int pendingLocation = -1;
 
     // =====================================================
     //  START SCREEN LAYOUT
@@ -125,7 +2068,7 @@ int main() {
     int nameH    = cardH * 12 / 100;
     float iconPad = cardW * 0.06f;                              // breathing room around each icon
 
-    const char* names[3] = { "Great Barrier Reef", "Monterey Canyon", "Farm Strait" };   // TODO: real names
+    const char* names[3] = { ENVS[0].name, ENVS[1].name, ENVS[2].name };   // names live in ENVS above
     Rectangle cards[3];
     for (int i = 0; i < 3; i++) {
         cards[i] = { (float)(cardsX + i * (cardW + cardGap)), (float)cardY, (float)cardW, (float)cardH };
@@ -162,10 +2105,10 @@ int main() {
     const Color textCol   = { 150, 255, 250, 255 };
 
     Screen screen = SCREEN_START;
-    int selected = -1;
+    bool quit = false;
 
     SetTargetFPS(60);
-    while(!WindowShouldClose()) {
+    while (!WindowShouldClose() && !quit) {
         // ---- Input ----
         Vector2 mouse = GetMousePosition();
         bool hoverAny = false;
@@ -176,7 +2119,8 @@ int main() {
             if ((hover && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) || IsKeyPressed(KEY_ENTER)) {
                 screen = SCREEN_LOCATIONS;
             }
-        } else {
+            if (IsKeyPressed(KEY_ESCAPE)) quit = true;
+        } else if (screen == SCREEN_LOCATIONS) {
             bool overCircle = CheckCollisionPointCircle(mouse, circleC, (float)circleR);
             if (overCircle) hoverAny = true;
             if (overCircle && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
@@ -193,12 +2137,20 @@ int main() {
                 if (CheckCollisionPointRec(mouse, cards[i])) {
                     hoverAny = true;
                     if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
-                        selected = i;   // TODO: load the chosen location
+                        pendingLocation = i;            // built after the loading frame is shown
+                        screen = SCREEN_LOADING;
                     }
                 }
             }
+            if (IsKeyPressed(KEY_ESCAPE)) quit = true;
+        } else if (screen == SCREEN_OCEAN) {
+            UpdateOcean(world, cam, GetFrameTime());
+            if (IsKeyPressed(KEY_ESCAPE)) {
+                EnableCursor();
+                screen = SCREEN_LOCATIONS;
+            }
         }
-        SetMouseCursor(hoverAny ? MOUSE_CURSOR_POINTING_HAND : MOUSE_CURSOR_DEFAULT);
+        if (screen != SCREEN_OCEAN) SetMouseCursor(hoverAny ? MOUSE_CURSOR_POINTING_HAND : MOUSE_CURSOR_DEFAULT);
 
         // ---- Drawing ----
         BeginDrawing();
@@ -226,7 +2178,7 @@ int main() {
                 DrawCenteredLabel(startBtn, startLabel, startLabelSize, WHITE);
 
                 DrawFPS(10, 10);
-            } else {
+            } else if (screen == SCREEN_LOCATIONS) {
                 DrawTexturePro(bg, src, dst, (Vector2){ 0, 0 }, 0.0f, WHITE);
                 DrawPixelGrid(screenWidth, screenHeight, 100, 2);
                 DrawText(title, textX, textY, fontSize, WHITE);
@@ -278,11 +2230,39 @@ int main() {
                 }
 
                 DrawFPS(10, 10);
+            } else if (screen == SCREEN_LOADING) {
+                DrawTexturePro(bg, src, dst, (Vector2){ 0, 0 }, 0.0f, WHITE);
+                DrawRectangle(0, 0, screenWidth, screenHeight, Fade(BLACK, 0.55f));
+                const char* msg = TextFormat("Heading to %s...", ENVS[pendingLocation].name);
+                DrawCenteredLabel(dst, msg, screenHeight / 18, textCol);
+            } else {
+                DrawOcean(world, cam, gfx, screenWidth, screenHeight);
             }
         EndDrawing();
+
+        // Build the chosen location after the loading message is on screen
+        if (screen == SCREEN_LOADING) {
+            BuildWorld(world, pendingLocation);
+            UpdateOcean(world, cam, 0.0f);
+            DisableCursor();
+            screen = SCREEN_OCEAN;
+        }
     }
+
+    UnloadWorld(world);
+    UnloadMesh(gfx.skyMesh);
+    UnloadMeshes(gfx.waterMesh);
+    UnloadShader(gfx.sky);
+    UnloadShader(gfx.world);
+    UnloadShader(gfx.water);
+    MemFree(gfx.skyMat.maps);
+    MemFree(gfx.worldMat.maps);
+    MemFree(gfx.waterMat.maps);
+    UnloadTexture(gfx.dot);
+    UnloadTexture(gfx.ray);
+
     UnloadTexture(bgStart);
-    UnloadTexture(bg); 
+    UnloadTexture(bg);
     for (int i = 0; i < 3; i++) UnloadTexture(icons[i]);
     CloseWindow();
     return 0;

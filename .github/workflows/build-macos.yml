@@ -1,0 +1,137 @@
+# Builds a double-clickable Mac app on GitHub's Mac machines every time you push.
+#
+#   Test builds:  repo -> "Actions" tab -> latest "Build macOS" run -> Artifacts -> OceanHackathon-macOS
+#   For players:  push a tag (git tag v1.0 && git push --tags) and the .dmg is attached to a
+#                 GitHub Release, giving you a normal public download link.
+#
+# Assumes OceanHackathon.cpp and the .png files are in the root of the repo (change SRC_DIR if not).
+
+name: Build macOS
+
+on:
+  push:
+  workflow_dispatch:        # adds a "Run workflow" button in the Actions tab
+
+env:
+  SRC_DIR: .
+  APP_NAME: Ocean Hackathon               # name shown under the icon in Finder
+  BUNDLE_ID: com.oceanhackathon.trajectory
+
+permissions:
+  contents: write           # needed to attach the .dmg to a Release
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # raylib built from source as a static library for both Apple Silicon and Intel Macs,
+      # so the app runs on any Mac (macOS 11+) with nothing else installed.
+      - name: Build raylib 5.5
+        run: |
+          git clone --depth 1 --branch 5.5 https://github.com/raysan5/raylib.git raylib
+          cmake -S raylib -B raylib/build -DCMAKE_BUILD_TYPE=Release -DBUILD_EXAMPLES=OFF \
+                -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0
+          cmake --build raylib/build --config Release -j 4
+
+      - name: Build program
+        run: |
+          clang++ -std=c++17 -O2 -arch arm64 -arch x86_64 -mmacosx-version-min=11.0 \
+            "$SRC_DIR/OceanHackathon.cpp" -o Trajectory \
+            -Iraylib/src raylib/build/raylib/libraylib.a \
+            -framework OpenGL -framework Cocoa -framework IOKit -framework CoreAudio \
+            -framework CoreVideo -framework QuartzCore
+          lipo -info Trajectory
+
+      # Ocean Hackathon.app/
+      #   Contents/Info.plist        <- tells macOS what this app is
+      #   Contents/MacOS/Trajectory  <- the program
+      #   Contents/Resources/*.png   <- your images (the code looks here)
+      - name: Make .app bundle
+        run: |
+          APP="dist/$APP_NAME.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp Trajectory "$APP/Contents/MacOS/"
+          cp "$SRC_DIR"/*.png "$APP/Contents/Resources/"
+          if [ -f "$SRC_DIR/AppIcon.png" ]; then          # optional: a 1024x1024 AppIcon.png becomes the app icon
+            mkdir AppIcon.iconset
+            for s in 16 32 128 256 512; do
+              sips -z $s $s "$SRC_DIR/AppIcon.png" --out AppIcon.iconset/icon_${s}x${s}.png >/dev/null
+              sips -z $((s*2)) $((s*2)) "$SRC_DIR/AppIcon.png" --out AppIcon.iconset/icon_${s}x${s}@2x.png >/dev/null
+            done
+            iconutil -c icns AppIcon.iconset -o "$APP/Contents/Resources/AppIcon.icns"
+          fi
+          cat > "$APP/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>               <string>$APP_NAME</string>
+            <key>CFBundleDisplayName</key>        <string>$APP_NAME</string>
+            <key>CFBundleExecutable</key>         <string>Trajectory</string>
+            <key>CFBundleIdentifier</key>         <string>$BUNDLE_ID</string>
+            <key>CFBundleIconFile</key>           <string>AppIcon</string>
+            <key>CFBundlePackageType</key>        <string>APPL</string>
+            <key>CFBundleShortVersionString</key> <string>1.0</string>
+            <key>CFBundleVersion</key>            <string>${{ github.run_number }}</string>
+            <key>LSMinimumSystemVersion</key>     <string>11.0</string>
+            <key>NSHighResolutionCapable</key>    <true/>
+          </dict>
+          </plist>
+          PLIST
+          plutil -lint "$APP/Contents/Info.plist"
+
+      # Without an Apple Developer account the app gets a free "ad-hoc" signature (works, but players
+      # must click "Open Anyway" once). Add the secrets listed below to sign + notarize it properly.
+      - name: Sign app
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}          # base64 of your Developer ID .p12
+          MACOS_CERTIFICATE_PWD: ${{ secrets.MACOS_CERTIFICATE_PWD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}      # "Developer ID Application: Name (TEAMID)"
+        run: |
+          APP="dist/$APP_NAME.app"
+          if [ -n "$MACOS_CERTIFICATE" ]; then
+            echo "$MACOS_CERTIFICATE" | base64 --decode > cert.p12
+            security create-keychain -p ci build.keychain
+            security default-keychain -s build.keychain
+            security unlock-keychain -p ci build.keychain
+            security import cert.p12 -k build.keychain -P "$MACOS_CERTIFICATE_PWD" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k ci build.keychain
+            codesign --force --options runtime --timestamp -s "$MACOS_SIGN_IDENTITY" "$APP"
+          else
+            codesign --force -s - "$APP"
+          fi
+          codesign --verify --verbose "$APP"
+
+      - name: Make .dmg (drag-to-Applications installer)
+        run: |
+          ln -s /Applications dist/Applications
+          hdiutil create -volname "$APP_NAME" -srcfolder dist -ov -format UDZO OceanHackathon-macOS.dmg
+
+      - name: Notarize (only if Apple account secrets are set)
+        env:
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}        # app-specific password from appleid.apple.com
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -n "$APPLE_ID" ] && [ -n "$MACOS_SIGN_IDENTITY" ]; then
+            codesign --force --timestamp -s "$MACOS_SIGN_IDENTITY" OceanHackathon-macOS.dmg
+            xcrun notarytool submit OceanHackathon-macOS.dmg --apple-id "$APPLE_ID" \
+              --password "$APPLE_APP_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+            xcrun stapler staple OceanHackathon-macOS.dmg
+          else
+            echo "No Apple Developer secrets - skipping notarization."
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OceanHackathon-macOS
+          path: OceanHackathon-macOS.dmg
+
+      - name: Publish to a GitHub Release (when you push a tag like v1.0)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: OceanHackathon-macOS.dmg
