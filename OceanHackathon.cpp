@@ -383,16 +383,20 @@ static Color TerrainColor(int loc, float x, float z, float h, float ny) {
 //  WAVES (same Gerstner formula on the CPU and in the shader)
 // =====================================================================
 struct OceanWave { float dx, dz, steep, length; };
-static const int WAVE_COUNT = 6;
+static const int WAVE_COUNT = 12;
 
+// A small wave "spectrum": long swell running with the wind, plus shorter chop that is
+// smaller and scattered over more directions - the mix you see on real open water.
 static void MakeWaves(const OceanEnv& e, OceanWave* out, float* ampSum) {
-    static const float ang[WAVE_COUNT] = { 0.0f, 28.0f, -33.0f, 62.0f, -75.0f, 12.0f };
-    static const float len[WAVE_COUNT] = { 60.0f, 31.0f, 22.0f, 13.5f, 8.5f, 5.2f };
-    static const float stp[WAVE_COUNT] = { 0.18f, 0.15f, 0.13f, 0.11f, 0.09f, 0.07f };
+    Rng rng(4242);
+    const float Lmax = 70.0f, Lmin = 3.2f;   // longest / shortest wavelength (m), before waveLength scaling
     *ampSum = 0;
     for (int i = 0; i < WAVE_COUNT; i++) {
-        float a = (e.waveDir + ang[i]) * DEG2RAD;
-        out[i] = { cosf(a), sinf(a), stp[i] * e.waveScale, len[i] * e.waveLength };
+        float t = (float)i / (WAVE_COUNT - 1);
+        float L = Lmax * powf(Lmin / Lmax, t) * e.waveLength;
+        float spread = (15.0f + 55.0f * t) * (rng.f() * 2.0f - 1.0f);   // short waves wander further from the wind
+        float a = (e.waveDir + spread) * DEG2RAD;
+        out[i] = { cosf(a), sinf(a), 0.075f * (1.0f - 0.35f * t) * e.waveScale, L };
         *ampSum += out[i].steep * out[i].length / (2.0f * PI);
     }
 }
@@ -493,11 +497,12 @@ float underFrac(float yf) {
 )";
 
 static const char* GLSL_GERSTNER = R"(
-uniform vec4 waves[6];   // xy = direction, z = steepness, w = wavelength
-// 'dist' = distance from the camera: short waves fade out far away so they don't shimmer
-vec3 gerstner(vec2 p, float dist, out vec3 n) {
+uniform vec4 waves[12];   // xy = direction, z = steepness, w = wavelength
+// 'dist' = distance from the camera: short waves fade out far away so they don't shimmer.
+// 'jac' < 1 where the surface is being squeezed together (steep crests) - that's where foam forms.
+vec3 gerstner(vec2 p, float dist, out vec3 n, out float jac) {
     vec3 d = vec3(0.0), tg = vec3(1.0, 0.0, 0.0), bn = vec3(0.0, 0.0, 1.0);
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 12; i++) {
         vec4 w = waves[i];
         float q = w.z * (1.0 - smoothstep(w.w*10.0, w.w*60.0, dist));
         float k = 6.2831853 / w.w;
@@ -509,6 +514,7 @@ vec3 gerstner(vec2 p, float dist, out vec3 n) {
         bn += vec3(-w.x*w.y*q*s, w.y*q*co, -w.y*w.y*q*s);
     }
     n = normalize(cross(bn, tg));
+    jac = tg.x * bn.z - tg.z * bn.x;
     return d;
 }
 )";
@@ -523,6 +529,18 @@ float shoreDepth(vec2 xz) {
     vec2 uv = xz / (2.0*shoreExtent) + 0.5;
     if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) return 100.0;
     return -(textureLod(texture0, uv, 0.0).r * 12.0 - 6.0);
+}
+)";
+
+// The patch of water around you that reacts to you (see RippleSim), as a height texture
+static const char* GLSL_RIPPLE = R"(
+uniform sampler2D texture1;
+uniform vec2  rippleOrigin;   // world xz of the patch corner
+uniform float rippleSpan;     // patch size in metres
+float rippleH(vec2 xz) {
+    vec2 uv = (xz - rippleOrigin) / rippleSpan;
+    if (uv.x <= 0.0 || uv.y <= 0.0 || uv.x >= 1.0 || uv.y >= 1.0) return 0.0;
+    return textureLod(texture1, uv, 0.0).r;
 }
 )";
 
@@ -633,16 +651,17 @@ uniform vec3 camPos;
 out vec3 vPos;
 out vec2 vXZ;
 out float vHeight;
-)";   // + GLSL_GERSTNER + GLSL_SHORE + WATER_VS_MAIN
+)";   // + GLSL_GERSTNER + GLSL_SHORE + GLSL_RIPPLE + WATER_VS_MAIN
 static const char* WATER_VS_MAIN = R"(
 void main() {
     vec3 wp = (matModel * vec4(vertexPosition, 1.0)).xyz;
-    vec3 n;
+    vec3 n; float jac;
     float dist = length(wp.xz - camPos.xz);
-    vec3 d = gerstner(wp.xz, dist, n);
+    vec3 d = gerstner(wp.xz, dist, n, jac);
     float fade = 1.0 - smoothstep(400.0, 3000.0, dist);                // no tiny waves far away
     fade *= mix(0.25, 1.0, smoothstep(0.0, 4.0, shoreDepth(wp.xz)));   // small waves lapping the beach
     d *= fade;
+    d.y += rippleH(wp.xz);                                             // your splashes and wake
     vXZ = wp.xz;
     vPos = wp + d;
     vHeight = d.y;
@@ -656,11 +675,33 @@ in float vHeight;
 uniform vec3  waterSurface;
 uniform float waveAmp;
 uniform float foamAmount;
-uniform float surfaceAlpha;
+uniform sampler2D texture2;   // everything behind the water surface (for refraction)
+uniform vec2  screenSize;
 out vec4 finalColor;
 
+vec2 hash22(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.xx + p3.yz) * p3.zy);
+}
+// Thin bright lines between slowly moving cells: the lacy network of sea foam
+float foamLace(vec2 p) {
+    vec2 i = floor(p), f = fract(p);
+    float f1 = 8.0, f2 = 8.0;
+    for (int y = -1; y <= 1; y++)
+        for (int x = -1; x <= 1; x++) {
+            vec2 g = vec2(float(x), float(y));
+            vec2 o = 0.5 + 0.45*sin(time*0.5 + 6.2831*hash22(i + g));
+            float d = length(g + o - f);
+            if (d < f1) { f2 = f1; f1 = d; } else if (d < f2) { f2 = d; }
+        }
+    return 1.0 - smoothstep(0.02, 0.14, f2 - f1);
+}
+// Small wind ripples: three layers moving in different directions
 float ripH(vec2 p) {
-    return vnoise(p*0.9 + vec2(time*0.7, time*0.45))*0.6 + vnoise(p*2.6 + vec2(-time*1.1, time*0.5))*0.4;
+    return vnoise(p*0.9 + vec2(time*0.7, time*0.45))*0.5
+         + vnoise(p*2.3 + vec2(-time*1.1, time*0.5))*0.3
+         + vnoise(p*5.7 + vec2(time*1.6, -time*1.3))*0.2;
 }
 
 void main() {
@@ -668,15 +709,36 @@ void main() {
     float dist = length(toCam);
     vec3 V = toCam / dist;
 
-    vec3 N;
-    gerstner(vXZ, dist, N);
-    // small ripples on top of the big waves (faded with distance to avoid shimmering)
-    float detail = 1.0 - smoothstep(20.0, 260.0, dist);
-    float e = 0.08;
+    vec3 N; float jac;
+    gerstner(vXZ, dist, N, jac);
+
+    // ripples you made
+    float e = 0.25;
+    float rc = rippleH(vXZ);
+    vec2 rg = vec2(rippleH(vXZ + vec2(e, 0.0)) - rippleH(vXZ - vec2(e, 0.0)),
+                   rippleH(vXZ + vec2(0.0, e)) - rippleH(vXZ - vec2(0.0, e))) / (2.0*e);
+    // wind ripples (faded with distance to avoid shimmering)
+    float detail = 1.0 - smoothstep(15.0, 260.0, dist);
+    float de = 0.05;
     float h0 = ripH(vXZ);
-    vec2 g = vec2(ripH(vXZ + vec2(e, 0.0)) - h0, ripH(vXZ + vec2(0.0, e)) - h0) / e;
-    N = normalize(N + vec3(-g.x, 0.0, -g.y) * 0.35 * detail);
+    vec2 g = vec2(ripH(vXZ + vec2(de, 0.0)) - h0, ripH(vXZ + vec2(0.0, de)) - h0) / de;
+    N = normalize(N + vec3(-g.x, 0.0, -g.y) * 0.3 * detail + vec3(-rg.x, 0.0, -rg.y) * 1.5);
     N = normalize(mix(N, vec3(0.0, 1.0, 0.0), smoothstep(300.0, 4000.0, dist) * 0.8));
+
+    float crest = clamp(vHeight / max(waveAmp, 0.01), -1.0, 1.0);
+
+    // ---- Foam: where waves bunch up, along the beach, and where you churn the water ----
+    float depthS = shoreDepth(vXZ);
+    float swash = 0.45 + 0.35*sin(time*0.9 + vnoise(vXZ*0.03)*6.2831);
+    float coverage = smoothstep(0.85, 0.5, jac) * foamAmount * 2.0
+                   + smoothstep(0.55, 0.95, crest) * foamAmount * 0.5
+                   + (1.0 - smoothstep(0.0, swash, depthS)) * hasShoreMap
+                   + (1.0 - smoothstep(0.4, 2.5, depthS)) * 0.5 * hasShoreMap
+                   + smoothstep(0.03, 0.2, abs(rc)) * 0.8;
+    coverage = clamp(coverage * (0.6 + 0.8*vnoise(vXZ*0.15 + time*0.05)), 0.0, 1.0);
+    float lace = max(foamLace(vXZ*0.9 + vec2(time*0.05, 0.0)), 0.6*foamLace(vXZ*2.3 - vec2(0.0, time*0.08)));
+    lace = mix(lace, 0.55, smoothstep(40.0, 250.0, dist));   // far away the lines blur into a soft sheet
+    float foam = clamp(coverage*1.2 - (1.0 - lace)*0.9, 0.0, 1.0);   // thin lines first, filling in as it thickens
 
     // ---- Seen from below: bright window of sky straight up, mirror of the deep water further out ----
     if (camUnder > 0.5) {
@@ -685,44 +747,39 @@ void main() {
         vec3 col = inSc * 0.8;
         vec3 t = refract(I, -N, 1.333);
         if (dot(t, t) > 0.0001) col = mix(col, skyColor(normalize(t), true) * 1.1, smoothstep(0.0, 0.3, t.y));
+        col = mix(col, vec3(0.85, 0.95, 1.0), foam * 0.6);
         vec3 T = exp(-absorb * dist);
         finalColor = vec4(col * T + inSc * (1.0 - T), 1.0);
         return;
     }
 
     // ---- Seen from above ----
-    float depthS = shoreDepth(vXZ);
-    float shallow = 1.0 - smoothstep(0.3, 6.0, depthS);
-
     vec3 R = reflect(-V, N);
     R.y = abs(R.y);
     float fres = 0.02 + 0.98 * pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 5.0);
     vec3 refl = skyColor(R, false);
 
-    float crest = clamp(vHeight / max(waveAmp, 0.01), -1.0, 1.0);
-    vec3 surfCol = mix(waterSurface, vec3(0.20, 0.80, 0.76), shallow);    // turquoise over sand
-    vec3 body = surfCol * (0.55 + 0.45*max(dot(N, sunDir), 0.0)) * (1.0 + 0.35*max(crest, 0.0));
-    body += surfCol * 1.5 * pow(max(dot(V, -sunDir), 0.0), 4.0) * max(crest, 0.0);   // light through wave tops
+    // Refraction: whatever is under the surface, bent by the waves
+    vec2 uv = gl_FragCoord.xy / screenSize;
+    float bend = 0.06 / (1.0 + dist * 0.08) * smoothstep(0.0, 1.5, depthS);
+    vec3 refr = texture(texture2, clamp(uv + N.xz * bend, vec2(0.001), vec2(0.999))).rgb;
+
+    // Colour of the water itself, plus sunlight glowing through thin wave tops
+    float shallow = 1.0 - smoothstep(0.3, 6.0, depthS);
+    vec3 surfCol = mix(waterSurface, vec3(0.20, 0.80, 0.76), shallow);
+    vec3 sunFlat = normalize(vec3(sunDir.x, 0.25, sunDir.z));
+    float sss = pow(max(dot(-V, sunFlat), 0.0), 4.0) * smoothstep(0.0, 1.0, crest);
+    vec3 body = surfCol * (0.5 + 0.5*max(dot(N, sunDir), 0.0)) + vec3(0.10, 0.70, 0.60) * sss * 0.8;
+    refr = mix(refr, body, 0.15 + 0.25*(1.0 - shallow));
 
     float sr = max(dot(R, sunDir), 0.0);
-    float spec = pow(sr, 900.0) * 30.0 + pow(sr, 60.0) * 0.4;
-    vec3 col = mix(body, refl, fres) + sunColor * spec;
-
-    float foam = smoothstep(0.45, 0.9, crest + 0.35*(vnoise(vXZ*0.35 + time*0.2) - 0.5)) * foamAmount;
-    foam *= 0.5 + 0.5*vnoise(vXZ*1.7 - time*0.3);
-    // white surf line and lacy foam along the beach
-    float swash = 0.45 + 0.35*sin(time*0.9 + vnoise(vXZ*0.03)*6.2831);
-    float edge  = 1.0 - smoothstep(0.0, swash, depthS);
-    float lace  = smoothstep(0.4, 0.75, vnoise(vXZ*1.3 + vec2(time*0.15, -time*0.1))) * (1.0 - smoothstep(0.4, 2.5, depthS));
-    foam = max(foam, clamp(edge*0.9 + lace*0.6, 0.0, 1.0) * hasShoreMap);
+    float spec = pow(sr, 1200.0) * 40.0 + pow(sr, 80.0) * 0.5;      // sun glitter
+    vec3 col = mix(refr, refl, fres) + sunColor * spec;
     col = mix(col, vec3(0.94, 0.97, 0.98) * (0.75 + 0.25*max(dot(N, sunDir), 0.0)), foam);
 
-    float alpha = max(mix(mix(0.12, surfaceAlpha, smoothstep(0.0, 5.0, depthS)), 1.0, fres), foam);
     float fogA;
     col = applyFog(col, vPos, fogA);
-    alpha = mix(alpha, 1.0, fogA);
-    alpha = mix(alpha, 1.0, smoothstep(5500.0, 7500.0, length(vPos.xz)));   // past the end of the seabed
-    finalColor = vec4(col, alpha);
+    finalColor = vec4(col, 1.0);
 }
 )";
 
@@ -737,6 +794,7 @@ static Shader LoadShaderParts(std::initializer_list<const char*> vs, std::initia
 
 static void SetU1(Shader s, const char* n, float v)   { SetShaderValue(s, GetShaderLocation(s, n), &v, SHADER_UNIFORM_FLOAT); }
 static void SetU3(Shader s, const char* n, Vector3 v) { SetShaderValue(s, GetShaderLocation(s, n), &v, SHADER_UNIFORM_VEC3); }
+static void SetU2(Shader s, const char* n, Vector2 v) { SetShaderValue(s, GetShaderLocation(s, n), &v, SHADER_UNIFORM_VEC2); }
 
 // =====================================================================
 //  MESH BUILDING
@@ -1286,6 +1344,76 @@ static const int   CHUNK_RANGE = 3;        // ... this many squares in every dir
 static const float SHORE_EXTENT = 5000.0f; // shore map covers -5000..5000 m
 static const float EYE = 2.2f;             // eye height above the waves when floating
 
+// =====================================================================
+//  INTERACTIVE WATER: a 64 x 64 m patch around you that follows the wave equation.
+//  Splashes and your wake spread out as real rings at ~2.4 m/s, bounce off each other and fade.
+// =====================================================================
+struct RippleSim {
+    static const int N = 256;
+    float cell = 0.25f;                       // metres per cell
+    int ox = 0, oz = 0;                       // world cell index of the patch corner
+    std::vector<float> prev, cur, next, damp;
+    float acc = 0;
+
+    void reset(float px, float pz) {
+        prev.assign(N * N, 0.0f); cur.assign(N * N, 0.0f); next.assign(N * N, 0.0f); damp.assign(N * N, 1.0f);
+        for (int j = 0; j < N; j++)
+            for (int i = 0; i < N; i++) {      // soft "sponge" border so ripples fade out instead of bouncing off the edge
+                int edge = std::min(std::min(i, N - 1 - i), std::min(j, N - 1 - j));
+                damp[j * N + i] = 0.9985f * (edge < 24 ? 0.92f + 0.08f * edge / 24.0f : 1.0f);
+            }
+        ox = (int)floorf(px / cell) - N / 2; oz = (int)floorf(pz / cell) - N / 2;
+        acc = 0;
+    }
+    static void shift(std::vector<float>& a, int dx, int dz) {
+        std::vector<float> b(N * N, 0.0f);
+        for (int j = 0; j < N; j++) {
+            int sj = j + dz; if (sj < 0 || sj >= N) continue;
+            for (int i = 0; i < N; i++) { int si = i + dx; if (si >= 0 && si < N) b[j * N + i] = a[sj * N + si]; }
+        }
+        a.swap(b);
+    }
+    void follow(float px, float pz) {          // keep the patch centred on you
+        int nx = (int)floorf(px / cell) - N / 2, nz = (int)floorf(pz / cell) - N / 2;
+        int dx = nx - ox, dz = nz - oz;
+        if (dx == 0 && dz == 0) return;
+        if (abs(dx) >= N || abs(dz) >= N) { reset(px, pz); return; }
+        shift(prev, dx, dz); shift(cur, dx, dz);
+        ox = nx; oz = nz;
+    }
+    void impulse(float x, float z, float radius, float amount) {   // push the water down (-) or up (+)
+        float gx = x / cell - ox, gz = z / cell - oz;
+        int r = (int)ceilf(radius * 2.0f / cell);
+        for (int j = (int)gz - r; j <= (int)gz + r; j++)
+            for (int i = (int)gx - r; i <= (int)gx + r; i++) {
+                if (i < 1 || j < 1 || i > N - 2 || j > N - 2) continue;
+                float d2 = ((i - gx) * (i - gx) + (j - gz) * (j - gz)) * cell * cell;
+                float v = amount * expf(-d2 / (radius * radius));
+                cur[j * N + i] += v; prev[j * N + i] += v;     // move the water without flinging it
+            }
+    }
+    void step(float dt) {
+        const float c = 2.4f, DT = 1.0f / 120.0f;
+        const float k = (c * DT / cell) * (c * DT / cell);
+        acc += dt;
+        for (int n = 0; acc >= DT && n < 8; n++) {
+            acc -= DT;
+            for (int j = 1; j < N - 1; j++)
+                for (int i = 1; i < N - 1; i++) {
+                    int id = j * N + i;
+                    float lap = cur[id - 1] + cur[id + 1] + cur[id - N] + cur[id + N] - 4.0f * cur[id];
+                    next[id] = (2.0f * cur[id] - prev[id] + k * lap) * damp[id];
+                }
+            std::swap(prev, cur); std::swap(cur, next);
+        }
+    }
+    float heightAt(float x, float z) const {
+        int i = (int)roundf(x / cell) - ox, j = (int)roundf(z / cell) - oz;
+        if (i < 0 || j < 0 || i >= N || j >= N || cur.empty()) return 0.0f;
+        return cur[j * N + i];
+    }
+};
+
 struct World {
     int loc = -1;
     std::vector<Mesh> terrain, islandPatches, vegetation;
@@ -1301,8 +1429,11 @@ struct World {
     OceanWave waves[WAVE_COUNT];
     float waveAmp = 0;
     float time = 0;
-    std::vector<Particle> plankton, ambient, spray, rays;
+    std::vector<Particle> plankton, ambient, spray, rays, bubbles;
     float sprayAcc = 0;
+    RippleSim ripple;
+    float bobVel = 0;            // vertical speed while floating (buoyancy)
+    float breath = 2.0f;         // seconds until you breathe out bubbles
     // player
     Vector3 pos = { 0, 3, 0 };
     Vector3 vel = { 0, 0, 0 };
@@ -1585,6 +1716,8 @@ static void BuildWorld(World& w, int loc) {
     w.pos = { 0, Gerstner(w.waves, 0, 0, 0, nullptr).y + EYE, 0 };
     w.vel = { 0, 0, 0 };
     w.yaw = 0; w.pitch = -0.08f; w.dive = 0; w.up = { 0, 1, 0 };
+    w.under = false; w.bobVel = 0; w.bubbles.clear();
+    w.ripple.reset(0, 0);
     w.lookSkip = 3;
     UpdateCoralChunks(w, 1000);
 }
@@ -1612,6 +1745,29 @@ static void PushOutOfLand(int loc, Vector3& pos, Vector3& vel) {
         float vn = vel.x * n.x + vel.z * n.z;                       // bounce off
         if (vn < 0) { vel.x -= 1.5f * vn * n.x; vel.z -= 1.5f * vn * n.z; }
         vel.x += n.x * 1.5f; vel.z += n.z * 1.5f;
+    }
+}
+
+static void SpawnSplash(World& w, Vector3 at, int count, float strength) {
+    for (int i = 0; i < count && w.spray.size() < 900; i++) {
+        float a = RandRange(0, 2 * PI), out = RandRange(0.5f, 2.5f) * strength;
+        Particle p = {};
+        p.p = { at.x + cosf(a) * 0.4f, at.y, at.z + sinf(a) * 0.4f };
+        p.v = { cosf(a) * out, RandRange(2.0f, 5.0f) * strength, sinf(a) * out };
+        p.maxLife = p.life = RandRange(0.6f, 1.3f);
+        p.size = RandRange(0.06f, 0.2f);
+        w.spray.push_back(p);
+    }
+}
+static void SpawnBubbles(World& w, Vector3 at, int count, float spread) {
+    for (int i = 0; i < count && w.bubbles.size() < 500; i++) {
+        Particle p = {};
+        p.p = { at.x + RandRange(-spread, spread), at.y + RandRange(-spread, spread), at.z + RandRange(-spread, spread) };
+        p.size = RandRange(0.015f, 0.07f);
+        p.v = { 0, 0.35f + p.size * 12.0f, 0 };         // bigger bubbles rise faster
+        p.maxLife = p.life = 25.0f;
+        p.seed = RandRange(0, 100);
+        w.bubbles.push_back(p);
     }
 }
 
@@ -1653,8 +1809,9 @@ static void UpdateOcean(World& w, Camera3D& cam, float dt) {
     PushOutOfLand(w.loc, w.pos, w.vel);
 
     // ---- Height: ride the waves at the surface, or swim freely below ----
+    w.ripple.follow(w.pos.x, w.pos.z);
     Vector3 wn;
-    float surf = Gerstner(w.waves, w.pos.x, w.pos.z, w.time, &wn).y;
+    float surf = Gerstner(w.waves, w.pos.x, w.pos.z, w.time, &wn).y + w.ripple.heightAt(w.pos.x, w.pos.z);
     float bob  = expf(-w.dive / 2.0f);
     float eye  = surf * bob + EYE - w.dive;
     float ground = LocationHeight(w.loc, w.pos.x, w.pos.z) + 1.0f;
@@ -1684,8 +1841,26 @@ static void UpdateOcean(World& w, Camera3D& cam, float dt) {
             }
         }
     }
-    w.pos.y = eye;
-    w.under = eye < surf - 0.05f;
+    if (w.dive < 0.3f && w.lookSkip == 0) {         // floating: a buoyant body lags behind the waves and settles with a bounce
+        w.bobVel += ((eye - w.pos.y) * 30.0f - w.bobVel * 7.0f) * dt;
+        w.pos.y  += w.bobVel * dt;
+    } else {
+        w.pos.y = eye; w.bobVel = 0.0f;
+    }
+    bool underNow = w.pos.y < surf - 0.05f;
+
+    // ---- Disturb the water ----
+    float speedH  = sqrtf(w.vel.x * w.vel.x + w.vel.z * w.vel.z);
+    float contact = 1.0f - Clamp(fabsf((w.pos.y - 0.8f) - surf) / 1.6f, 0.0f, 1.0f);   // how much of you is at the waterline
+    if (contact > 0.0f)                              // wake while you move through the surface
+        w.ripple.impulse(w.pos.x, w.pos.z, 0.7f, -(0.08f * speedH + 0.1f * fabsf(w.vel.y)) * contact * dt);
+    if (underNow != w.under && w.lookSkip == 0) {    // breaking through the surface: splash!
+        float s = Clamp(0.4f + fabsf(w.vel.y) / 4.0f, 0.4f, 1.5f);
+        w.ripple.impulse(w.pos.x, w.pos.z, 0.9f, -0.5f * s);
+        SpawnSplash(w, { w.pos.x, surf, w.pos.z }, (int)(40 * s), s);
+        if (underNow) SpawnBubbles(w, w.pos, (int)(70 * s), 1.0f);
+    }
+    w.under = underNow;
 
     Vector3 upTarget = Vector3Normalize(Vector3Lerp({ 0, 1, 0 }, wn, 0.3f * bob));
     w.up = Vector3Normalize(Vector3Lerp(w.up, upTarget, 1.0f - expf(-dt * 4.0f)));
@@ -1727,6 +1902,29 @@ static void UpdateOcean(World& w, Camera3D& cam, float dt) {
             p.p.z = WrapAxis(p.p.z, w.pos.z, 150.0f);
         }
     }
+    // bubbles: you breathe out every few seconds underwater; they wobble up and pop at the surface
+    if (w.under) {
+        w.breath -= dt;
+        if (w.breath <= 0) {
+            w.breath = RandRange(3.0f, 4.5f);
+            SpawnBubbles(w, Vector3Add(w.pos, Vector3Add(Vector3Scale(look, 0.4f), { 0, -0.25f, 0 })), GetRandomValue(8, 14), 0.12f);
+        }
+        if (speedH > 6.0f && GetRandomValue(0, 2) == 0) SpawnBubbles(w, Vector3Subtract(w.pos, Vector3Scale(look, 0.6f)), 2, 0.4f);
+    }
+    for (size_t i = 0; i < w.bubbles.size();) {
+        Particle& p = w.bubbles[i];
+        p.p.y += p.v.y * dt;
+        p.p.x += sinf(w.time * 7.0f + p.seed) * 0.12f * dt;
+        p.p.z += cosf(w.time * 6.0f + p.seed * 1.3f) * 0.12f * dt;
+        p.life -= dt;
+        float sy = Gerstner(w.waves, p.p.x, p.p.z, w.time, nullptr).y;
+        if (p.p.y > sy - 0.05f || p.life <= 0) {
+            if (p.p.y > sy - 0.05f && p.size > 0.04f) w.ripple.impulse(p.p.x, p.p.z, 0.15f, 0.004f);   // pop
+            w.bubbles[i] = w.bubbles.back(); w.bubbles.pop_back();
+        } else i++;
+    }
+    w.ripple.step(dt);
+
     // spray thrown off the wave crests around you
     w.sprayAcc += e.sprayRate * dt;
     while (w.sprayAcc >= 1.0f) {
@@ -1756,12 +1954,11 @@ static void UpdateOcean(World& w, Camera3D& cam, float dt) {
 }
 
 // Same as BeginMode3D, but with a far clip plane big enough for distant mountains
-static void BeginMode3DFar(Camera3D cam, float nearP, float farP) {
+static void BeginMode3DFar(Camera3D cam, float nearP, float farP, float aspect) {
     rlDrawRenderBatchActive();
     rlMatrixMode(RL_PROJECTION);
     rlPushMatrix();
     rlLoadIdentity();
-    float aspect = (float)GetScreenWidth() / (float)GetScreenHeight();
     float top = nearP * tanf(cam.fovy * 0.5f * DEG2RAD), right = top * aspect;
     rlFrustum(-right, right, -top, top, nearP, farP);
     rlMatrixMode(RL_MODELVIEW);
@@ -1775,7 +1972,8 @@ struct OceanGfx {
     Material skyMat, worldMat, waterMat;
     Mesh skyMesh;
     std::vector<Mesh> waterMesh;
-    Texture2D dot, ray, whiteTex;
+    Texture2D dot, ray, whiteTex, rippleTex;
+    RenderTexture2D scene, sceneCopy;   // the frame is drawn here first so the water can show what's under it
 };
 
 static void SetEnvUniforms(Shader s, const World& w, Vector3 camPos) {
@@ -1861,9 +2059,20 @@ static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh)
     SetEnvUniforms(g.sky, w, cam.position);
     SetEnvUniforms(g.world, w, cam.position);
     SetEnvUniforms(g.water, w, cam.position);
-    g.waterMat.maps[MATERIAL_MAP_DIFFUSE].texture = w.shoreTex.id > 0 ? w.shoreTex : g.whiteTex;
+    g.waterMat.maps[MATERIAL_MAP_DIFFUSE].texture  = w.shoreTex.id > 0 ? w.shoreTex : g.whiteTex;
+    UpdateTexture(g.rippleTex, w.ripple.cur.data());
+    g.waterMat.maps[MATERIAL_MAP_SPECULAR].texture = g.rippleTex;
+    g.waterMat.maps[MATERIAL_MAP_NORMAL].texture   = g.sceneCopy.texture;
+    int W = g.scene.texture.width, H = g.scene.texture.height;
+    float aspect = (float)W / (float)H;
+    SetU2(g.water, "screenSize", { (float)W, (float)H });
+    SetU2(g.water, "rippleOrigin", { (w.ripple.ox - 0.5f) * w.ripple.cell, (w.ripple.oz - 0.5f) * w.ripple.cell });
+    SetU1(g.water, "rippleSpan", RippleSim::N * w.ripple.cell);
 
-    BeginMode3DFar(cam, 0.3f, 20000.0f);
+    // ================= Pass 1: everything except the water surface =================
+    BeginTextureMode(g.scene);
+    ClearBackground(ToColor(e.waterDeep));
+    BeginMode3DFar(cam, 0.3f, 20000.0f, aspect);
         // Sky dome follows the camera and writes no depth, so everything draws in front of it
         rlDisableBackfaceCulling(); rlDisableDepthMask();
         DrawMesh(g.skyMesh, g.skyMat, MatrixMultiply(MatrixScale(1000, 1000, 1000),
@@ -1889,7 +2098,7 @@ static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh)
         }
         rlEnableBackfaceCulling();
 
-        auto drawPlankton = [&]() {   // particles in the water
+        auto drawPlankton = [&]() {   // particles and bubbles in the water
             rlDrawRenderBatchActive(); rlDisableDepthMask();
             BeginBlendMode(BLEND_ADDITIVE);
             for (const Particle& p : w.plankton) {
@@ -1897,16 +2106,29 @@ static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh)
                 float a = (w.under ? 0.6f : expf(p.p.y / 12.0f) * 0.8f) * (1.0f - Clamp(dist / 42.0f, 0.0f, 1.0f));
                 if (a > 0.01f) DrawBillboard(cam, g.dot, p.p, p.size, Fade(e.planktonTint, a));
             }
+            for (const Particle& p : w.bubbles)
+                DrawBillboard(cam, g.dot, p.p, p.size * 2.5f, Fade({ 220, 245, 255, 255 }, 0.55f));
             EndBlendMode();
             rlDrawRenderBatchActive(); rlEnableDepthMask();
         };
-        auto drawWater = [&]() {      // follows you; the waves are computed in world space so they don't slide
-            rlDisableBackfaceCulling();
-            for (const Mesh& m : g.waterMesh) DrawMesh(m, g.waterMat, MatrixTranslate(cam.position.x, 0, cam.position.z));
-            rlEnableBackfaceCulling();
-        };
-        if (w.under) { drawWater(); drawPlankton(); }   // from below, the surface is behind the particles
-        else         { drawPlankton(); drawWater(); }   // from above, the water tints them
+        if (!w.under) drawPlankton();  // from above they're seen through (and bent by) the water
+    EndMode3D();
+    EndTextureMode();
+
+    // Copy the picture so far; the water shader reads this copy to show the bent seabed beneath it
+    rlBindFramebuffer(RL_READ_FRAMEBUFFER, g.scene.id);
+    rlBindFramebuffer(RL_DRAW_FRAMEBUFFER, g.sceneCopy.id);
+    rlBlitFramebuffer(0, 0, W, H, 0, 0, W, H, 0x00004000);   // 0x4000 = GL_COLOR_BUFFER_BIT
+    rlBindFramebuffer(RL_READ_FRAMEBUFFER, 0);
+    rlBindFramebuffer(RL_DRAW_FRAMEBUFFER, 0);
+
+    // ================= Pass 2: the water surface and what's in front of it (same depth buffer) =================
+    BeginTextureMode(g.scene);
+    BeginMode3DFar(cam, 0.3f, 20000.0f, aspect);
+        rlDisableBackfaceCulling();   // the water mesh follows you; waves are in world space so they don't slide
+        for (const Mesh& m : g.waterMesh) DrawMesh(m, g.waterMat, MatrixTranslate(cam.position.x, 0, cam.position.z));
+        rlEnableBackfaceCulling();
+        if (w.under) drawPlankton();
 
         if (w.under) {                // shafts of sunlight
             Vector3 down = RefractV(Vector3Negate(SunDirection(e)), UP, 1.0f / 1.333f);
@@ -1936,6 +2158,12 @@ static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh)
         EndBlendMode();
         rlDrawRenderBatchActive(); rlEnableDepthMask();
     EndMode3D();
+    EndTextureMode();
+
+    // Show the finished picture (no blending, so it can't go see-through)
+    rlDrawRenderBatchActive(); rlDisableColorBlend();
+    DrawTexturePro(g.scene.texture, { 0, 0, (float)W, (float)-H }, { 0, 0, (float)sw, (float)sh }, { 0, 0 }, 0.0f, WHITE);
+    rlDrawRenderBatchActive(); rlEnableColorBlend();
 
     // ---- HUD ----
     if (w.under) DrawRectangle(0, 0, sw, sh, Fade(ToColor(Vector3Scale(e.waterDeep, 0.6f)), 0.12f));
@@ -2009,18 +2237,26 @@ int main() {
     OceanGfx gfx;
     gfx.sky   = LoadShaderParts({ SKY_VS },                                             { GLSL_COMMON, SKY_FS },                              "Sky");
     gfx.world = LoadShaderParts({ WORLD_VS },                                           { GLSL_COMMON, WORLD_FS },                            "World");
-    gfx.water = LoadShaderParts({ WATER_VS, GLSL_GERSTNER, GLSL_SHORE, WATER_VS_MAIN }, { GLSL_COMMON, GLSL_GERSTNER, GLSL_SHORE, WATER_FS }, "Water");
+    gfx.water = LoadShaderParts({ WATER_VS, GLSL_GERSTNER, GLSL_SHORE, GLSL_RIPPLE, WATER_VS_MAIN },
+                                { GLSL_COMMON, GLSL_GERSTNER, GLSL_SHORE, GLSL_RIPPLE, WATER_FS }, "Water");
     gfx.skyMat   = LoadMaterialDefault(); gfx.skyMat.shader   = gfx.sky;
     gfx.worldMat = LoadMaterialDefault(); gfx.worldMat.shader = gfx.world;
     gfx.waterMat = LoadMaterialDefault(); gfx.waterMat.shader = gfx.water;
     gfx.whiteTex = gfx.waterMat.maps[MATERIAL_MAP_DIFFUSE].texture;
     gfx.skyMesh  = GenMeshSphere(1.0f, 24, 32);
-    std::vector<float> wax = WarpedAxis(400, 12000.0f, 0.01f);   // flat grid, waves are added in the shader
+    std::vector<float> wax = WarpedAxis(400, 12000.0f, 0.006f);   // flat grid, waves are added in the shader
     BuildTiledGrid(gfx.waterMesh, wax, wax, [](float, float) { return 0.0f; }, nullptr, false);
     Image dotImg = GenImageGradientRadial(32, 32, 0.0f, WHITE, BLANK);
     gfx.dot = LoadTextureFromImage(dotImg);
     UnloadImage(dotImg);
     gfx.ray = MakeRayTexture();
+    gfx.scene     = LoadRenderTexture(screenWidth, screenHeight);
+    gfx.sceneCopy = LoadRenderTexture(screenWidth, screenHeight);
+    Image rippleImg = { MemAlloc(RippleSim::N * RippleSim::N * sizeof(float)), RippleSim::N, RippleSim::N, 1, PIXELFORMAT_UNCOMPRESSED_R32 };
+    gfx.rippleTex = LoadTextureFromImage(rippleImg);
+    UnloadImage(rippleImg);
+    SetTextureFilter(gfx.rippleTex, TEXTURE_FILTER_BILINEAR);
+    SetTextureWrap(gfx.rippleTex, TEXTURE_WRAP_CLAMP);
 
     World world;
     Camera3D cam = {};
@@ -2260,6 +2496,9 @@ int main() {
     MemFree(gfx.waterMat.maps);
     UnloadTexture(gfx.dot);
     UnloadTexture(gfx.ray);
+    UnloadTexture(gfx.rippleTex);
+    UnloadRenderTexture(gfx.scene);
+    UnloadRenderTexture(gfx.sceneCopy);
 
     UnloadTexture(bgStart);
     UnloadTexture(bg);
