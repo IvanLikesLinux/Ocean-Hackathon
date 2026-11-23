@@ -77,6 +77,14 @@ Rectangle CoverSource(Texture2D tex, int sw, int sh, float focusY) {
 //  OCEAN LOCATIONS
 //  World units are metres. You spawn at (0, 0) above the water, looking along +Z.
 //  Every value below is safe to tweak.
+//
+//  Real places and the real sun at 12:00 local time on 22 November 2026 (calculated with a solar-position
+//  formula). "Facing" is the compass direction you look at when you arrive; the sun's azimuth below is
+//  measured from there (+ = to your left), so the sun is in its true compass direction.
+//    Great Barrier Reef  Davies Reef, off Townsville (18.8 S)  UTC+10  sun 88.3 deg up, compass 220 deg (SW)  facing N
+//    Monterey Canyon     middle of Monterey Bay (36.8 N)       UTC-8   sun 33.0 deg up, compass 182 deg (S)   facing W, out to sea
+//    Arctic              Disko Bay, Greenland (69.2 N)         UTC-2   sun  0.2 deg up, compass 164 deg (SSE) facing S
+//                        (the sun only just clears the horizon at noon this late in the year)
 // =====================================================================
 struct OceanEnv {
     const char* name;
@@ -102,7 +110,7 @@ struct OceanEnv {
 static const OceanEnv ENVS[3] = {
     {   // ---- Great Barrier Reef: shallow, clear, tropical. Lagoon floor ~13-23 m ----
         "Great Barrier Reef",
-        35.0f, 58.0f,
+        -219.9f, 88.3f,                     // 12:00: almost straight overhead, slightly to the south-west
         { 1.00f, 0.96f, 0.88f }, { 0.14f, 0.40f, 0.84f }, { 0.62f, 0.80f, 0.95f },
         0.35f, 0.00007f,
         { 0.02f, 0.40f, 0.55f }, { 0.04f, 0.50f, 0.58f },
@@ -112,7 +120,7 @@ static const OceanEnv ENVS[3] = {
     },
     {   // ---- Monterey Canyon: cold Pacific swell above a ~1,000 m deep submarine canyon ----
         "Monterey Canyon",
-        15.0f, 28.0f,
+        88.3f, 33.0f,                       // 12:00: due south, which is on your left when facing out to sea
         { 1.00f, 0.90f, 0.75f }, { 0.33f, 0.50f, 0.74f }, { 0.78f, 0.82f, 0.86f },
         0.55f, 0.00022f,
         { 0.02f, 0.17f, 0.21f }, { 0.05f, 0.25f, 0.29f },
@@ -122,7 +130,7 @@ static const OceanEnv ENVS[3] = {
     },
     {   // ---- Arctic: ~1,250 m deep basin, low polar sun, sea ice and icebergs ----
         "Arctic Bottom",
-        -25.0f, 9.0f,
+        16.5f, 0.2f,                        // 12:00: sitting on the horizon, south-south-east
         { 1.00f, 0.78f, 0.55f }, { 0.30f, 0.45f, 0.68f }, { 0.86f, 0.80f, 0.78f },
         0.25f, 0.00011f,
         { 0.01f, 0.11f, 0.17f }, { 0.03f, 0.16f, 0.23f },
@@ -454,7 +462,10 @@ vec3 skyBase(vec3 dir) {
     float h = max(dir.y, 0.0);
     vec3 col = mix(skyHorizon, skyZenith, pow(h, 0.5));
     float sd = max(dot(dir, sunDir), 0.0);
-    col += sunColor * (0.20*pow(sd, 6.0) + 0.30*pow(sd, 48.0) + 0.12*pow(sd, 2.0)*(1.0 - h));
+    // The glow is blended in (not added) so it can never burn out into a big white blob on a bright sky.
+    // That keeps the sun the same size at every location.
+    col = mix(col, sunColor, clamp(0.10*pow(sd, 2.0)*(1.0 - h), 0.0, 1.0));               // warm haze on the sun's side
+    col = mix(col, sunColor, clamp(0.22*pow(sd, 6.0) + 0.45*pow(sd, 48.0), 0.0, 0.85));   // glow right around the sun
     if (dir.y < 0.0) col = mix(col, skyHorizon*0.75, clamp(-dir.y*3.0, 0.0, 1.0));
     return col;
 }
@@ -498,13 +509,14 @@ float underFrac(float yf) {
 
 static const char* GLSL_GERSTNER = R"(
 uniform vec4 waves[12];   // xy = direction, z = steepness, w = wavelength
-// 'dist' = distance from the camera: short waves fade out far away so they don't shimmer.
+// 'lod' = size (m) of one triangle (vertex shader) or one pixel (fragment shader) at this spot.
+// Waves too short to be drawn properly at that size fade out - this is what stops the shimmering.
 // 'jac' < 1 where the surface is being squeezed together (steep crests) - that's where foam forms.
-vec3 gerstner(vec2 p, float dist, out vec3 n, out float jac) {
+vec3 gerstner(vec2 p, float lod, out vec3 n, out float jac) {
     vec3 d = vec3(0.0), tg = vec3(1.0, 0.0, 0.0), bn = vec3(0.0, 0.0, 1.0);
     for (int i = 0; i < 12; i++) {
         vec4 w = waves[i];
-        float q = w.z * (1.0 - smoothstep(w.w*10.0, w.w*60.0, dist));
+        float q = w.z * (1.0 - smoothstep(0.12, 0.3, lod / w.w));
         float k = 6.2831853 / w.w;
         float c = sqrt(9.81 / k);
         float f = k * (dot(w.xy, p) - c * time);
@@ -566,11 +578,16 @@ uniform mat4 mvp;
 uniform mat4 matModel;
 uniform mat4 matNormal;
 uniform float time;
+uniform vec3 fishWag;   // while drawing a fish: x = tail-beat phase, y = how far the tail swings, z = 1
 out vec3 vPos;
 out vec3 vNormal;
 out vec4 vColor;
 void main() {
     vec3 p = vertexPosition;
+    if (fishWag.z > 0.5) {   // fish bodies bend side to side, more toward the tail (snout is +z)
+        float back = clamp((0.25 - p.z) / 0.8, 0.0, 1.0);
+        p.x += sin(fishWag.x - p.z * 6.0) * fishWag.y * back * back;
+    }
     // vertex alpha < 1 means "this part sways" (palm fronds in the wind, seagrass in the current)
     float sway = 1.0 - vertexColor.a;
     if (sway > 0.001) {
@@ -582,6 +599,31 @@ void main() {
     vNormal = normalize((matNormal * vec4(vertexNormal, 0.0)).xyz);
     vColor  = vertexColor;
     gl_Position = mvp * vec4(p, 1.0);
+}
+)";
+// Same as WORLD_VS, but for drawing every fish of one species in a single call (GPU instancing).
+// Each fish's matrix also carries its tail-beat phase and swing in two otherwise unused slots.
+static const char* WORLD_VS_INSTANCED = R"(
+in vec3 vertexPosition;
+in vec3 vertexNormal;
+in vec4 vertexColor;
+in mat4 instanceTransform;
+uniform mat4 mvp;
+out vec3 vPos;
+out vec3 vNormal;
+out vec4 vColor;
+void main() {
+    mat4 M = instanceTransform;
+    float phase = M[0][3], swing = M[1][3];
+    M[0][3] = 0.0; M[1][3] = 0.0;
+    vec3 p = vertexPosition;
+    float back = clamp((0.25 - p.z) / 0.8, 0.0, 1.0);    // body bends more toward the tail (snout is +z)
+    p.x += sin(phase - p.z * 6.0) * swing * back * back;
+    vec4 wp = M * vec4(p, 1.0);
+    vPos = wp.xyz;
+    vNormal = normalize(mat3(M) * vertexNormal);
+    vColor = vertexColor;
+    gl_Position = mvp * wp;
 }
 )";
 static const char* WORLD_FS = R"(
@@ -657,7 +699,8 @@ void main() {
     vec3 wp = (matModel * vec4(vertexPosition, 1.0)).xyz;
     vec3 n; float jac;
     float dist = length(wp.xz - camPos.xz);
-    vec3 d = gerstner(wp.xz, dist, n, jac);
+    float spacing = 0.36 + 0.33 * pow(dist, 0.67);                     // size of the water mesh's triangles here
+    vec3 d = gerstner(wp.xz, spacing * 0.6, n, jac);
     float fade = 1.0 - smoothstep(400.0, 3000.0, dist);                // no tiny waves far away
     fade *= mix(0.25, 1.0, smoothstep(0.0, 4.0, shoreDepth(wp.xz)));   // small waves lapping the beach
     d *= fade;
@@ -697,11 +740,15 @@ float foamLace(vec2 p) {
         }
     return 1.0 - smoothstep(0.02, 0.14, f2 - f1);
 }
-// Small wind ripples: three layers moving in different directions
-float ripH(vec2 p) {
-    return vnoise(p*0.9 + vec2(time*0.7, time*0.45))*0.5
-         + vnoise(p*2.3 + vec2(-time*1.1, time*0.5))*0.3
-         + vnoise(p*5.7 + vec2(time*1.6, -time*1.3))*0.2;
+// Small wind ripples: three layers moving in different directions. Each layer fades out once it's
+// smaller than a few pixels (fp = metres per pixel), otherwise it flickers.
+float ripH(vec2 p, float fp) {
+    float a1 = 1.0 - smoothstep(0.12, 0.3, fp * 1.5 / 1.1);
+    float a2 = 1.0 - smoothstep(0.12, 0.3, fp * 1.5 / 0.43);
+    float a3 = 1.0 - smoothstep(0.12, 0.3, fp * 1.5 / 0.175);
+    return vnoise(p*0.9 + vec2(time*0.7, time*0.45))*0.5*a1
+         + vnoise(p*2.3 + vec2(-time*1.1, time*0.5))*0.3*a2
+         + vnoise(p*5.7 + vec2(time*1.6, -time*1.3))*0.2*a3;
 }
 
 void main() {
@@ -709,20 +756,21 @@ void main() {
     float dist = length(toCam);
     vec3 V = toCam / dist;
 
+    float fp = length(fwidth(vXZ));   // metres of water covered by one pixel here
     vec3 N; float jac;
-    gerstner(vXZ, dist, N, jac);
+    gerstner(vXZ, fp * 1.5, N, jac);
 
     // ripples you made
     float e = 0.25;
     float rc = rippleH(vXZ);
     vec2 rg = vec2(rippleH(vXZ + vec2(e, 0.0)) - rippleH(vXZ - vec2(e, 0.0)),
                    rippleH(vXZ + vec2(0.0, e)) - rippleH(vXZ - vec2(0.0, e))) / (2.0*e);
-    // wind ripples (faded with distance to avoid shimmering)
-    float detail = 1.0 - smoothstep(15.0, 260.0, dist);
+    rg *= 1.0 - smoothstep(0.1, 0.4, fp);
+    // wind ripples
     float de = 0.05;
-    float h0 = ripH(vXZ);
-    vec2 g = vec2(ripH(vXZ + vec2(de, 0.0)) - h0, ripH(vXZ + vec2(0.0, de)) - h0) / de;
-    N = normalize(N + vec3(-g.x, 0.0, -g.y) * 0.3 * detail + vec3(-rg.x, 0.0, -rg.y) * 1.5);
+    float h0 = ripH(vXZ, fp);
+    vec2 g = vec2(ripH(vXZ + vec2(de, 0.0), fp) - h0, ripH(vXZ + vec2(0.0, de), fp) - h0) / de;
+    N = normalize(N + vec3(-g.x, 0.0, -g.y) * 0.3 + vec3(-rg.x, 0.0, -rg.y) * 1.5);
     N = normalize(mix(N, vec3(0.0, 1.0, 0.0), smoothstep(300.0, 4000.0, dist) * 0.8));
 
     float crest = clamp(vHeight / max(waveAmp, 0.01), -1.0, 1.0);
@@ -736,8 +784,10 @@ void main() {
                    + (1.0 - smoothstep(0.4, 2.5, depthS)) * 0.5 * hasShoreMap
                    + smoothstep(0.03, 0.2, abs(rc)) * 0.8;
     coverage = clamp(coverage * (0.6 + 0.8*vnoise(vXZ*0.15 + time*0.05)), 0.0, 1.0);
-    float lace = max(foamLace(vXZ*0.9 + vec2(time*0.05, 0.0)), 0.6*foamLace(vXZ*2.3 - vec2(0.0, time*0.08)));
-    lace = mix(lace, 0.55, smoothstep(40.0, 250.0, dist));   // far away the lines blur into a soft sheet
+    // foam lines blur into a soft sheet once they're thinner than a pixel
+    float lace1 = mix(foamLace(vXZ*0.9 + vec2(time*0.05, 0.0)), 0.55, smoothstep(0.04, 0.15, fp));
+    float lace2 = mix(0.6*foamLace(vXZ*2.3 - vec2(0.0, time*0.08)), 0.33, smoothstep(0.015, 0.06, fp));
+    float lace = max(lace1, lace2);
     float foam = clamp(coverage*1.2 - (1.0 - lace)*0.9, 0.0, 1.0);   // thin lines first, filling in as it thickens
 
     // ---- Seen from below: bright window of sky straight up, mirror of the deep water further out ----
@@ -773,7 +823,8 @@ void main() {
     refr = mix(refr, body, 0.15 + 0.25*(1.0 - shallow));
 
     float sr = max(dot(R, sunDir), 0.0);
-    float spec = pow(sr, 1200.0) * 40.0 + pow(sr, 80.0) * 0.5;      // sun glitter
+    float P = mix(1200.0, 150.0, smoothstep(0.01, 0.2, fp));       // glints widen (and dim) far away instead of flickering
+    float spec = pow(sr, P) * 40.0 * pow(P / 1200.0, 0.8) + pow(sr, 80.0) * 0.5;   // sun glitter
     vec3 col = mix(refr, refl, fres) + sunColor * spec;
     col = mix(col, vec3(0.94, 0.97, 0.98) * (0.75 + 0.25*max(dot(N, sunDir), 0.0)), foam);
 
@@ -846,7 +897,8 @@ struct MeshBuilder {
 // Smooth-shaded height grid split into tiles (so each tile fits 16-bit indices)
 static void BuildTiledGrid(std::vector<Mesh>& out, const std::vector<float>& ax, const std::vector<float>& az,
                            const std::function<float(float, float)>& heightFn,
-                           const std::function<Color(float, float, float, float)>& colorFn, bool skirt) {
+                           const std::function<Color(float, float, float, float)>& colorFn, bool skirt,
+                           std::vector<float>* heightsOut = nullptr) {
     int NX = (int)ax.size(), NZ = (int)az.size();
     std::vector<float> H(NX * NZ);
     std::vector<Vector3> Nn(NX * NZ);
@@ -862,6 +914,7 @@ static void BuildTiledGrid(std::vector<Mesh>& out, const std::vector<float>& ax,
             Nn[j * NX + i] = Vector3Normalize({ -dhdx, 1.0f, -dhdz });
             if (colorFn) Cc[j * NX + i] = colorFn(ax[i], az[j], H[j * NX + i], Nn[j * NX + i].y);
         }
+    if (heightsOut) *heightsOut = H;
     if (skirt) {   // pull the outer edge down so no cracks show where this patch meets the big terrain
         for (int i = 0; i < NX; i++) { H[i] -= 6.0f; H[(NZ - 1) * NX + i] -= 6.0f; }
         for (int j = 1; j < NZ - 1; j++) { H[j * NX] -= 6.0f; H[j * NX + NX - 1] -= 6.0f; }
@@ -898,6 +951,32 @@ static void BuildTiledGrid(std::vector<Mesh>& out, const std::vector<float>& ax,
             out.push_back(m);
         }
 }
+
+// Heights of a terrain grid, read back exactly as the triangles are drawn (same diagonal split),
+// so trees, coral and animals sit on the ground you see instead of floating above it.
+struct TerrainGrid {
+    std::vector<float> ax, az, H;
+    bool containsInner(float x, float z) const {   // skips the outer cell (its edge is pulled down as a skirt)
+        return ax.size() > 3 && x > ax[1] && x < ax[ax.size() - 2] && z > az[1] && z < az[az.size() - 2];
+    }
+    float at(float x, float z) const {
+        int NX = (int)ax.size(), NZ = (int)az.size();
+        int i = (int)(std::upper_bound(ax.begin(), ax.end(), x) - ax.begin()) - 1;
+        int j = (int)(std::upper_bound(az.begin(), az.end(), z) - az.begin()) - 1;
+        i = std::max(0, std::min(i, NX - 2)); j = std::max(0, std::min(j, NZ - 2));
+        float fx = Clamp((x - ax[i]) / (ax[i + 1] - ax[i]), 0.0f, 1.0f), fz = Clamp((z - az[j]) / (az[j + 1] - az[j]), 0.0f, 1.0f);
+        float A = H[j * NX + i], B = H[j * NX + i + 1], C = H[(j + 1) * NX + i], D = H[(j + 1) * NX + i + 1];
+        return (fx + fz <= 1.0f) ? A + (B - A) * fx + (C - A) * fz : D + (C - D) * (1.0f - fx) + (B - D) * (1.0f - fz);
+    }
+};
+struct GroundSampler {
+    TerrainGrid global;
+    std::vector<TerrainGrid> patches;   // detailed island patches drawn on top of the big terrain
+    float at(float x, float z) const {
+        for (const TerrainGrid& p : patches) if (p.containsInner(x, z)) return p.at(x, z);
+        return global.H.empty() ? 0.0f : global.at(x, z);
+    }
+};
 
 // Grid coordinates that are dense near the middle (where you are) and sparse far away
 static std::vector<float> WarpedAxis(int n, float R, float k) {
@@ -1112,14 +1191,81 @@ static void AddDomeCoral(MeshBuilder& mb, Rng& rng, Vector3 base, float r, Color
     AddBlob(mb, rng, Vector3Subtract(base, Vector3Scale(UP, 0.05f * r)), { r, r * rng.r(0.6f, 0.9f), r }, 3, 8, col, 0.12f, 0.08f, true, true);
 }
 
+// Giant kelp (Monterey): stalks rise from a holdfast on the bottom to the surface and spread out as a floating canopy
+static void AddKelp(MeshBuilder& mb, Rng& rng, Vector3 base) {
+    float height = -0.4f - base.y;               // reach just under the surface
+    if (height < 3.0f) return;
+    AddBlob(mb, rng, base, { 0.35f, 0.2f, 0.35f }, 2, 5, ToColor({ 0.32f, 0.26f, 0.12f }), 0.3f, 0.2f, true);   // holdfast
+    int n = rng.i(2, 4);
+    for (int st = 0; st < n; st++) {
+        float ang = rng.r(0, 2.0f * PI);
+        Vector3 drift = { cosf(ang), 0, sinf(ang) };           // the current bends it a little
+        Vector3 side = Vector3Normalize(Vector3CrossProduct(UP, drift));
+        int segs = std::max(3, (int)(height / 2.5f));
+        Vector3 prev = Vector3Add(base, { rng.r(-0.2f, 0.2f), 0.1f, rng.r(-0.2f, 0.2f) });
+        float wPrev = 0.0f;
+        for (int i = 1; i <= segs + 2; i++) {                   // the last two pieces lie along the surface
+            Vector3 p;
+            if (i <= segs) {
+                float t = (float)i / segs;
+                p = Vector3Add(base, Vector3Add(Vector3Scale(UP, height * t), Vector3Scale(drift, height * 0.12f * t * t)));
+            } else {
+                p = Vector3Add(prev, Vector3Scale(drift, rng.r(1.5f, 2.5f)));
+                p.y = -0.4f;
+            }
+            float wCur = fminf(1.0f, (float)i / segs);
+            Color stalkA = WithSway(ToColor({ 0.42f, 0.34f, 0.12f }), wPrev), stalkB = WithSway(ToColor({ 0.42f, 0.34f, 0.12f }), wCur);
+            Vector3 a0 = Vector3Add(prev, Vector3Scale(side, 0.05f)), a1 = Vector3Subtract(prev, Vector3Scale(side, 0.05f));
+            Vector3 b0 = Vector3Add(p, Vector3Scale(side, 0.05f)),    b1 = Vector3Subtract(p, Vector3Scale(side, 0.05f));
+            mb.tri(a0, a1, b1, stalkA, stalkA, stalkB, drift);
+            mb.tri(a0, b1, b0, stalkA, stalkB, stalkB, drift);
+            // a long golden-brown blade on alternating sides
+            float sg = (i % 2) ? 1.0f : -1.0f;
+            Vector3 bdir = Vector3Normalize(Vector3Add(Vector3Scale(side, sg), Vector3Scale(UP, i <= segs ? 0.6f : 0.0f)));
+            Vector3 tip = Vector3Add(p, Vector3Scale(bdir, rng.r(0.9f, 1.4f)));
+            Vector3 mid = Vector3Lerp(p, tip, 0.4f), wv = Vector3Scale(drift, rng.r(0.12f, 0.2f));
+            Color bl = WithSway(ToColor(Mix3({ 0.62f, 0.50f, 0.16f }, { 0.50f, 0.42f, 0.12f }, rng.f())), wCur);
+            mb.tri(p, Vector3Add(mid, wv), tip, bl, UP);
+            mb.tri(p, tip, Vector3Subtract(mid, wv), Shade(bl, 0.85f), UP);
+            prev = p; wPrev = wCur;
+        }
+    }
+}
+// Tall bushy seaweed (Sargassum) that grows in patches on Great Barrier Reef lagoon floors
+static void AddSargassum(MeshBuilder& mb, Rng& rng, Vector3 base, float h) {
+    int n = rng.i(4, 7);
+    for (int fr = 0; fr < n; fr++) {
+        float ang = rng.r(0, 2.0f * PI);
+        Vector3 lean = { cosf(ang) * rng.r(0.1f, 0.3f), 0, sinf(ang) * rng.r(0.1f, 0.3f) };
+        Vector3 side = Vector3Normalize(Vector3CrossProduct(UP, { cosf(ang), 0, sinf(ang) }));
+        float fh = h * rng.r(0.6f, 1.0f);
+        int segs = std::max(3, (int)(fh / 0.5f));
+        Vector3 prev = base;
+        for (int i = 1; i <= segs; i++) {
+            float t = (float)i / segs, t0 = (float)(i - 1) / segs;
+            Vector3 p = Vector3Add(base, Vector3Add(Vector3Scale(UP, fh * t), Vector3Scale(lean, fh * t * t)));
+            Color c0 = WithSway(ToColor({ 0.40f, 0.36f, 0.14f }), t0), c1 = WithSway(ToColor({ 0.40f, 0.36f, 0.14f }), t);
+            mb.tri(Vector3Add(prev, Vector3Scale(side, 0.025f)), Vector3Subtract(prev, Vector3Scale(side, 0.025f)), p, c0, c0, c1, lean);
+            float sg = (i % 2) ? 1.0f : -1.0f;               // small leaves along the stem
+            Vector3 leafTip = Vector3Add(p, Vector3Add(Vector3Scale(side, sg * 0.22f), Vector3Scale(UP, 0.12f)));
+            Color lc = WithSway(ToColor(Mix3({ 0.58f, 0.52f, 0.18f }, { 0.45f, 0.42f, 0.14f }, rng.f())), t);
+            mb.tri(p, Vector3Add(Vector3Lerp(p, leafTip, 0.5f), { 0, 0.06f, 0 }), leafTip, lc, UP);
+            mb.tri(p, leafTip, Vector3Add(Vector3Lerp(p, leafTip, 0.5f), { 0, -0.06f, 0 }), Shade(lc, 0.85f), UP);
+            prev = p;
+        }
+    }
+}
+
 struct Obstacle { float x, z, r, top; };
+static const float CORAL_SCALE = 5.0f;   // overall coral size (1 = the original size)
 
 // One cluster arranged like the sketch: rounded shapes at the back, the three main shapes in front, fillers around
-static void AddCoralCluster(MeshBuilder& mb, Rng& rng, float cx, float cz, float h0, std::vector<Obstacle>& obs) {
+static void AddCoralCluster(MeshBuilder& mb, Rng& rng, const GroundSampler& gs, float cx, float cz, float h0,
+                            std::vector<Obstacle>& obs) {
     const float maxY = -0.8f;                        // keep every piece under the surface
-    float S = fminf(rng.r(0.7f, 1.7f), (maxY - h0) / 2.6f);
+    float S = fminf(rng.r(0.7f, 1.7f) * CORAL_SCALE, (maxY - h0) / 2.6f);
     if (S < 0.35f) return;
-    auto groundAt = [](float x, float z) { return ReefHeight(x, z) - 0.1f; };
+    auto groundAt = [&gs](float x, float z) { return gs.at(x, z) - 0.15f; };
     float back = rng.r(0, 2.0f * PI);                // which side is the "back" of the cluster
     Vector3 bdir = { cosf(back), 0, sinf(back) };
 
@@ -1333,10 +1479,272 @@ static Mesh BuildBirdWingMesh() {   // right wing, root at x = 0
 // =====================================================================
 //  WORLD STATE (one location loaded at a time)
 // =====================================================================
+
+// =====================================================================
+//  REEF FISH (Great Barrier Reef species)
+//  Each species has a body shape, a colour pattern and a behaviour (school size, speed, how high
+//  above the reef it swims). The smallest fish are drawn a little larger than life so you can see them.
+// =====================================================================
+enum FishShape   { BODY_DISC, BODY_IDOL, BODY_SMALL, BODY_TORPEDO, BODY_LONG, BODY_SHARK, BODY_SQUID, BODY_JELLY };
+enum FishPattern { PAT_GRADIENT, PAT_CLOWN, PAT_EMPEROR, PAT_BLUETANG, PAT_IDOL, PAT_SAILFIN, PAT_TROUT,
+                   PAT_PARROT, PAT_BUTTERFLY, PAT_BARRACUDA, PAT_SHARK, PAT_PICASSO, PAT_REGAL, PAT_WRASSE };
+struct FishSpecies {
+    const char* name;
+    FishShape shape;
+    FishPattern pattern;
+    float lenMin, lenMax;      // body length, metres
+    int schools, perSchool;    // how many groups, fish per group
+    float speed;               // cruising speed, m/s
+    float hMin, hMax;          // how high above the bottom it likes to swim, metres (or depth, see below)
+    Vector3 c1, c2, c3;        // pattern colours (c3 = fins and tail)
+    int loc = 0;               // 0 = Great Barrier Reef, 1 = Monterey Canyon, 2 = Arctic
+    bool fromSurface = false;  // true: hMin/hMax are depths below the surface instead of heights above the bottom
+};
+static const FishSpecies FISH[] = {
+    { "Blue-green chromis",      BODY_SMALL,   PAT_GRADIENT,  0.14f, 0.20f, 5, 30, 0.6f, 1.0f,  4.0f, { 0.35f, 0.80f, 0.80f }, { 0.75f, 0.95f, 0.90f }, { 0.55f, 0.90f, 0.88f } },
+    { "Orange sea goldie",       BODY_SMALL,   PAT_GRADIENT,  0.14f, 0.20f, 4, 25, 0.6f, 1.5f,  5.0f, { 1.00f, 0.50f, 0.30f }, { 1.00f, 0.75f, 0.60f }, { 1.00f, 0.40f, 0.55f } },
+    { "Clownfish",               BODY_SMALL,   PAT_CLOWN,     0.14f, 0.18f, 4,  3, 0.4f, 0.4f,  1.5f, { 1.00f, 0.45f, 0.05f }, { 1.00f, 1.00f, 1.00f }, { 0.10f, 0.08f, 0.06f } },
+    { "Sailfin tang",            BODY_DISC,    PAT_SAILFIN,   0.30f, 0.40f, 3,  2, 0.5f, 0.8f,  3.0f, { 0.95f, 0.82f, 0.35f }, { 0.30f, 0.20f, 0.12f }, { 0.85f, 0.80f, 0.50f } },
+    { "Blue tang",               BODY_DISC,    PAT_BLUETANG,  0.25f, 0.30f, 3,  6, 0.7f, 1.0f,  4.0f, { 0.10f, 0.35f, 0.95f }, { 0.04f, 0.04f, 0.10f }, { 1.00f, 0.85f, 0.10f } },
+    { "Moorish idol",            BODY_IDOL,    PAT_IDOL,      0.22f, 0.28f, 3,  3, 0.5f, 0.8f,  3.0f, { 0.98f, 0.98f, 0.92f }, { 1.00f, 0.85f, 0.20f }, { 0.05f, 0.05f, 0.05f } },
+    { "Threadfin butterflyfish", BODY_DISC,    PAT_BUTTERFLY, 0.20f, 0.25f, 5,  2, 0.5f, 0.6f,  2.5f, { 1.00f, 0.88f, 0.20f }, { 0.96f, 0.96f, 0.92f }, { 1.00f, 0.80f, 0.15f } },
+    { "Emperor angelfish",       BODY_DISC,    PAT_EMPEROR,   0.32f, 0.40f, 3,  1, 0.5f, 0.6f,  2.5f, { 0.12f, 0.25f, 0.75f }, { 1.00f, 0.85f, 0.20f }, { 1.00f, 0.80f, 0.15f } },
+    { "Regal angelfish",         BODY_DISC,    PAT_REGAL,     0.22f, 0.26f, 3,  1, 0.5f, 0.5f,  2.0f, { 1.00f, 0.62f, 0.15f }, { 0.98f, 0.98f, 1.00f }, { 0.20f, 0.30f, 0.80f } },
+    { "Steephead parrotfish",    BODY_TORPEDO, PAT_PARROT,    0.55f, 0.80f, 3,  4, 0.8f, 0.5f,  2.5f, { 0.25f, 0.75f, 0.65f }, { 1.00f, 0.55f, 0.70f }, { 0.35f, 0.80f, 0.95f } },
+    { "Coral trout",             BODY_TORPEDO, PAT_TROUT,     0.55f, 0.75f, 4,  1, 0.6f, 0.5f,  3.0f, { 0.85f, 0.18f, 0.15f }, { 0.40f, 0.75f, 1.00f }, { 0.80f, 0.20f, 0.18f } },
+    { "Moon wrasse",             BODY_TORPEDO, PAT_WRASSE,    0.22f, 0.28f, 4,  2, 0.9f, 0.5f,  2.5f, { 0.30f, 0.80f, 0.45f }, { 0.95f, 0.40f, 0.75f }, { 1.00f, 0.85f, 0.20f } },
+    { "Picasso triggerfish",     BODY_SMALL,   PAT_PICASSO,   0.22f, 0.28f, 3,  1, 0.5f, 0.4f,  1.5f, { 0.90f, 0.85f, 0.70f }, { 0.20f, 0.45f, 0.95f }, { 0.15f, 0.12f, 0.10f } },
+    { "Chevron barracuda",       BODY_LONG,    PAT_BARRACUDA, 0.80f, 1.10f, 1, 25, 0.9f, 5.0f, 11.0f, { 0.75f, 0.78f, 0.82f }, { 0.25f, 0.28f, 0.32f }, { 0.55f, 0.58f, 0.62f } },
+    { "Whitetip reef shark",     BODY_SHARK,   PAT_SHARK,     1.40f, 1.60f, 2,  1, 1.0f, 1.0f,  3.5f, { 0.45f, 0.48f, 0.52f }, { 0.92f, 0.92f, 0.90f }, { 0.95f, 0.95f, 0.95f } },
+    // ---- Sea monsters (real ones) ----
+    // Monterey Canyon: giant squid, 9-12 m, hunting deep in the canyon (dive down to find them)
+    { "Giant squid",             BODY_SQUID,   PAT_SHARK,     9.0f, 12.0f, 3,  1, 0.5f, 150.0f, 600.0f, { 0.72f, 0.20f, 0.14f }, { 0.95f, 0.55f, 0.40f }, { 0.55f, 0.12f, 0.10f }, 1, false },
+    // Arctic: Greenland sharks, 4.5-6.5 m, slow and can live for centuries; lion's mane jellyfish trailing metres of tentacles
+    { "Greenland shark",         BODY_SHARK,   PAT_SHARK,     4.5f,  6.5f, 3,  1, 0.35f, 40.0f, 350.0f, { 0.30f, 0.30f, 0.29f }, { 0.40f, 0.40f, 0.38f }, { 0.32f, 0.32f, 0.30f }, 2, true },
+    { "Lion's mane jellyfish",   BODY_JELLY,   PAT_SHARK,     6.0f,  9.0f, 4,  1, 0.15f, 4.0f,  30.0f, { 0.92f, 0.45f, 0.15f }, { 1.00f, 0.75f, 0.35f }, { 0.95f, 0.70f, 0.45f }, 2, true },
+    // ---- Monterey Bay fish (depths are below the surface; the canyon floor is ~1,000 m down) ----
+    { "Pacific sardine",         BODY_TORPEDO, PAT_GRADIENT,  0.18f, 0.24f, 4, 40, 1.0f,   3.0f,  30.0f, { 0.20f, 0.38f, 0.55f }, { 0.85f, 0.88f, 0.92f }, { 0.55f, 0.62f, 0.70f }, 1, true },
+    { "Northern anchovy",        BODY_LONG,    PAT_GRADIENT,  0.12f, 0.16f, 3, 40, 0.9f,   5.0f,  40.0f, { 0.30f, 0.45f, 0.50f }, { 0.88f, 0.90f, 0.92f }, { 0.60f, 0.66f, 0.70f }, 1, true },
+    { "Pacific chub mackerel",   BODY_TORPEDO, PAT_BARRACUDA, 0.30f, 0.40f, 2, 20, 1.2f,   5.0f,  50.0f, { 0.80f, 0.85f, 0.85f }, { 0.15f, 0.35f, 0.30f }, { 0.45f, 0.55f, 0.55f }, 1, true },
+    { "Chinook salmon",          BODY_TORPEDO, PAT_TROUT,     0.70f, 0.95f, 2,  6, 1.0f,  10.0f,  80.0f, { 0.72f, 0.78f, 0.82f }, { 0.10f, 0.12f, 0.15f }, { 0.45f, 0.55f, 0.65f }, 1, true },
+    { "Blue rockfish",           BODY_SMALL,   PAT_GRADIENT,  0.30f, 0.38f, 3, 10, 0.5f,  20.0f, 120.0f, { 0.25f, 0.32f, 0.45f }, { 0.55f, 0.62f, 0.72f }, { 0.30f, 0.38f, 0.50f }, 1, true },
+    { "Vermilion rockfish",      BODY_SMALL,   PAT_TROUT,     0.45f, 0.60f, 3,  4, 0.4f,  50.0f, 200.0f, { 0.90f, 0.25f, 0.18f }, { 0.70f, 0.70f, 0.70f }, { 0.85f, 0.25f, 0.20f }, 1, true },
+    { "Ocean sunfish",           BODY_DISC,    PAT_GRADIENT,  1.60f, 2.20f, 2,  1, 0.3f,   1.0f,  15.0f, { 0.55f, 0.58f, 0.62f }, { 0.85f, 0.86f, 0.86f }, { 0.50f, 0.52f, 0.55f }, 1, true },
+    { "Blue shark",              BODY_SHARK,   PAT_SHARK,     2.20f, 3.00f, 2,  1, 0.8f,   5.0f, 150.0f, { 0.15f, 0.32f, 0.72f }, { 0.92f, 0.92f, 0.95f }, { 0.20f, 0.35f, 0.70f }, 1, true },
+    { "Humboldt squid",          BODY_SQUID,   PAT_SHARK,     1.20f, 1.50f, 2, 12, 1.0f, 150.0f, 400.0f, { 0.85f, 0.25f, 0.20f }, { 1.00f, 0.60f, 0.50f }, { 0.65f, 0.15f, 0.12f }, 1, true },
+    { "Bluntnose sixgill shark", BODY_SHARK,   PAT_SHARK,     4.00f, 5.00f, 2,  1, 0.3f,   3.0f,  40.0f, { 0.32f, 0.28f, 0.24f }, { 0.50f, 0.46f, 0.40f }, { 0.30f, 0.26f, 0.22f }, 1, false },
+    // ---- Arctic (Disko Bay) fish ----
+    { "Polar cod",               BODY_TORPEDO, PAT_GRADIENT,  0.18f, 0.25f, 4, 35, 0.7f,   5.0f,  60.0f, { 0.45f, 0.42f, 0.35f }, { 0.85f, 0.85f, 0.82f }, { 0.55f, 0.52f, 0.45f }, 2, true },
+    { "Capelin",                 BODY_LONG,    PAT_GRADIENT,  0.14f, 0.20f, 3, 40, 0.8f,  10.0f,  80.0f, { 0.30f, 0.45f, 0.35f }, { 0.88f, 0.90f, 0.90f }, { 0.55f, 0.62f, 0.58f }, 2, true },
+    { "Atlantic cod",            BODY_TORPEDO, PAT_TROUT,     0.60f, 0.90f, 2,  8, 0.6f,  30.0f, 200.0f, { 0.55f, 0.50f, 0.35f }, { 0.35f, 0.30f, 0.20f }, { 0.50f, 0.46f, 0.32f }, 2, true },
+    { "Arctic char",             BODY_TORPEDO, PAT_TROUT,     0.45f, 0.60f, 2,  6, 0.8f,   3.0f,  30.0f, { 0.25f, 0.38f, 0.40f }, { 0.95f, 0.55f, 0.55f }, { 0.90f, 0.45f, 0.30f }, 2, true },
+    { "Lumpsucker",              BODY_SMALL,   PAT_GRADIENT,  0.30f, 0.40f, 3,  2, 0.3f,  10.0f,  40.0f, { 0.35f, 0.50f, 0.30f }, { 0.65f, 0.75f, 0.50f }, { 0.40f, 0.55f, 0.35f }, 2, true },
+    { "Snailfish",               BODY_LONG,    PAT_GRADIENT,  0.20f, 0.30f, 3,  5, 0.3f,   2.0f,  20.0f, { 0.95f, 0.70f, 0.75f }, { 1.00f, 0.85f, 0.88f }, { 0.95f, 0.75f, 0.80f }, 2, false },
+    // ---- Bottom dwellers (heights are above the seafloor) ----
+    { "Pacific grenadier",       BODY_LONG,    PAT_GRADIENT,  0.60f, 0.90f, 3,  4, 0.3f,   0.5f,   4.0f, { 0.45f, 0.42f, 0.40f }, { 0.62f, 0.60f, 0.56f }, { 0.40f, 0.38f, 0.36f }, 1, false },
+    { "Sablefish",               BODY_TORPEDO, PAT_GRADIENT,  0.60f, 0.90f, 2,  6, 0.6f,   1.0f,   8.0f, { 0.16f, 0.16f, 0.18f }, { 0.36f, 0.36f, 0.40f }, { 0.15f, 0.15f, 0.17f }, 1, false },
+    { "Pacific hagfish",         BODY_LONG,    PAT_GRADIENT,  0.40f, 0.50f, 3,  3, 0.25f,  0.2f,   1.0f, { 0.72f, 0.52f, 0.52f }, { 0.85f, 0.68f, 0.66f }, { 0.70f, 0.50f, 0.50f }, 1, false },
+    { "Vampire squid",           BODY_SQUID,   PAT_SHARK,     0.25f, 0.30f, 3,  1, 0.3f,  20.0f, 150.0f, { 0.35f, 0.08f, 0.10f }, { 0.55f, 0.15f, 0.18f }, { 0.20f, 0.04f, 0.06f }, 1, false },
+    { "Roughhead grenadier",     BODY_LONG,    PAT_GRADIENT,  0.60f, 0.80f, 3,  4, 0.3f,   0.5f,   5.0f, { 0.50f, 0.50f, 0.52f }, { 0.66f, 0.66f, 0.68f }, { 0.45f, 0.45f, 0.48f }, 2, false },
+    { "Greenland halibut",       BODY_TORPEDO, PAT_GRADIENT,  0.70f, 1.00f, 2,  3, 0.4f,   0.3f,   3.0f, { 0.28f, 0.24f, 0.20f }, { 0.40f, 0.36f, 0.32f }, { 0.26f, 0.22f, 0.18f }, 2, false },
+    { "Eelpout",                 BODY_LONG,    PAT_GRADIENT,  0.30f, 0.50f, 3,  4, 0.25f,  0.2f,   1.5f, { 0.58f, 0.44f, 0.34f }, { 0.75f, 0.62f, 0.52f }, { 0.55f, 0.42f, 0.32f }, 2, false },
+};
+static const int FISH_SPECIES = sizeof(FISH) / sizeof(FISH[0]);
+static const float FISH_SIZE_SCALE  = 2.5f;   // fish under 1.2 m are drawn this many times bigger (big animals stay life-size)
+static const int   FISH_COUNT_SCALE = 3;      // every species except the monsters gets this many times more schools
+
+// Body colour at u (0 = tail end .. 1 = snout) and v (-1 = belly .. 1 = back); n = 0..1 noise for spots
+static Vector3 FishColor(const FishSpecies& s, float u, float v, float n) {
+    const Vector3 BLACKV = { 0.05f, 0.05f, 0.06f }, WHITEV = { 0.96f, 0.96f, 0.94f };
+    Vector3 c1 = s.c1, c2 = s.c2, c3 = s.c3;
+    switch (s.pattern) {
+    case PAT_GRADIENT: return Mix3(c2, c1, v * 0.5f + 0.5f);
+    case PAT_CLOWN: {
+        const float band[3] = { 0.12f, 0.48f, 0.80f }, half[3] = { 0.05f, 0.07f, 0.05f };
+        for (int i = 0; i < 3; i++) { float d = fabsf(u - band[i]); if (d < half[i]) return c2; if (d < half[i] + 0.03f) return c3; }
+        return c1;
+    }
+    case PAT_EMPEROR:
+        if (u > 0.76f && u < 0.86f && v > -0.3f) return BLACKV;                 // dark mask over the eye
+        return (fmodf((v * 0.5f + 0.5f) * 7.0f + u * 1.5f, 1.0f) < 0.42f) ? c2 : c1;
+    case PAT_BLUETANG: {
+        float d = v - (0.30f + 0.25f * sinf((u - 0.1f) * 3.5f));
+        if (u > 0.1f && u < 0.85f && fabsf(d) < 0.18f) return c2;              // black "palette" marking
+        return Mix3(c1, Vector3Scale(c1, 1.25f), v < -0.5f ? 0.6f : 0.0f);
+    }
+    case PAT_IDOL:
+        if ((u > 0.62f && u < 0.80f) || (u > 0.18f && u < 0.36f)) return BLACKV;
+        if (u > 0.93f) return c2;
+        return u < 0.18f ? c2 : c1;
+    case PAT_SAILFIN:
+        if (u > 0.86f) return (u < 0.92f) ? Vector3Scale(c2, 1.2f) : WHITEV;
+        if (fmodf(u * 4.5f, 1.0f) < 0.42f) return Mix3(c2, c1, 0.25f);
+        return n > 0.72f ? WHITEV : c1;
+    case PAT_TROUT:     return n > 0.78f ? c2 : Mix3(c1, Vector3Scale(c1, 0.75f), v * 0.5f + 0.5f);
+    case PAT_PARROT:    return n > 0.6f ? c2 : (u > 0.78f ? Mix3(c1, c3, 0.5f) : c1);
+    case PAT_BUTTERFLY:
+        if (u > 0.82f && u < 0.89f) return BLACKV;                              // eye band
+        if (u > 0.12f && u < 0.22f && v > 0.25f && v < 0.6f) return BLACKV;     // false eye-spot near the tail
+        return u > 0.45f ? c2 : c1;
+    case PAT_BARRACUDA:
+        if (v > 0.35f) return Mix3(c1, c2, 0.55f);
+        return (v > -0.2f && fmodf(u * 9.0f + fabsf(v) * 0.6f, 1.0f) < 0.25f) ? Mix3(c1, c2, 0.4f) : c1;
+    case PAT_SHARK:     return v > -0.25f ? c1 : c2;
+    case PAT_PICASSO:
+        if (v < -0.4f) return WHITEV;
+        if (u > 0.33f && u < 0.45f) return BLACKV;
+        if (u > 0.7f && fmodf(v * 3.0f + u * 2.0f + 10.0f, 1.0f) < 0.2f) return c2;
+        return c1;
+    case PAT_REGAL: {
+        float f = fmodf(u * 5.0f, 1.0f);
+        return f < 0.16f ? c2 : (f < 0.22f ? c3 : c1);
+    }
+    case PAT_WRASSE: return (fmodf(u * 6.0f + v * 0.8f + 10.0f, 1.0f) < 0.16f || u > 0.84f) ? c2 : c1;
+    }
+    return c1;
+}
+
+// Giant squid, length ~1: pointed mantle first (+z, squid jet backwards), arms and tentacles trailing (-z)
+static Mesh BuildSquidMesh(const FishSpecies& s) {
+    MeshBuilder mb; Rng rng(321);
+    Color body = ToColor(s.c1), light = ToColor(s.c2), dark = ToColor(s.c3);
+    AddTube(mb, { 0, 0, 0.04f }, { 0, 0, 0.50f }, 0.075f, 0.012f, 8, body, Shade(body, 1.1f), body, CAP_NONE);   // mantle
+    for (int sg = -1; sg <= 1; sg += 2) mb.tri({ 0, 0, 0.50f }, { sg * 0.12f, 0, 0.40f }, { 0, 0, 0.30f }, light, UP);   // fins
+    AddBlob(mb, rng, { 0, 0, 0.02f }, { 0.07f, 0.065f, 0.06f }, 3, 8, Shade(body, 0.9f), 0.05f, 0.08f);             // head
+    for (int sg = -1; sg <= 1; sg += 2) {                                                                          // huge eyes
+        AddBlob(mb, rng, { sg * 0.062f, 0.01f, 0.02f }, { 0.024f, 0.028f, 0.028f }, 2, 6, ToColor({ 0.04f, 0.04f, 0.07f }), 0.0f, 0.0f);
+        AddBlob(mb, rng, { sg * 0.082f, 0.02f, 0.028f }, { 0.006f, 0.006f, 0.006f }, 2, 4, WHITE, 0.0f, 0.0f);
+    }
+    for (int i = 0; i < 8; i++) {                                                                                  // eight arms
+        float a = 2.0f * PI * i / 8;
+        Vector3 p0 = { cosf(a) * 0.04f, sinf(a) * 0.04f, -0.02f }, p1 = { cosf(a) * 0.07f, sinf(a) * 0.07f, -0.16f }, p2 = { cosf(a) * 0.06f, sinf(a) * 0.06f, -0.32f };
+        AddTube(mb, p0, p1, 0.013f, 0.009f, 5, body, body, body, CAP_NONE);
+        AddTube(mb, p1, p2, 0.009f, 0.002f, 5, body, Shade(body, 1.15f), body, CAP_NONE);
+    }
+    for (int sg = -1; sg <= 1; sg += 2) {                                                                          // two long tentacles with clubs
+        AddTube(mb, { sg * 0.02f, -0.01f, -0.02f }, { sg * 0.03f, -0.02f, -0.45f }, 0.005f, 0.004f, 4, body, body, body, CAP_NONE);
+        AddTube(mb, { sg * 0.03f, -0.02f, -0.45f }, { sg * 0.035f, -0.02f, -0.56f }, 0.013f, 0.003f, 5, dark, dark, dark, CAP_NONE);
+    }
+    return mb.build();
+}
+// Lion's mane jellyfish: bell at +z, tentacles trailing to -z; drawn pointing up so the tentacles hang down
+static Mesh BuildJellyMesh(const FishSpecies& s) {
+    MeshBuilder mb; Rng rng(555);
+    Color bell = ToColor(s.c1), inner = ToColor(s.c2), tent = ToColor(s.c3);
+    const int R = 4, S = 14;
+    auto bp = [&](int r, int sd) {
+        float th = 0.5f * PI * r / R, ph = 2.0f * PI * sd / S;
+        float rad = 0.13f * sinf(th) * (1.0f + 0.06f * sinf(ph * 7.0f) * (float)r / R);
+        return Vector3{ rad * cosf(ph), rad * sinf(ph), 0.07f * cosf(th) };
+    };
+    for (int r = 0; r < R; r++)                                                                                    // bell
+        for (int sd = 0; sd < S; sd++) {
+            Color c = Shade(bell, 0.85f + 0.2f * r / R);
+            mb.triIn(bp(r, sd), bp(r + 1, sd), bp(r, sd + 1), c, { 0, 0, -0.02f });
+            mb.triIn(bp(r, sd + 1), bp(r + 1, sd), bp(r + 1, sd + 1), c, { 0, 0, -0.02f });
+        }
+    for (int i = 0; i < 4; i++) {                                                                                  // frilly oral arms
+        float a = 2.0f * PI * i / 4 + 0.4f;
+        Vector3 p0 = { cosf(a) * 0.02f, sinf(a) * 0.02f, 0.0f }, p1 = { cosf(a) * 0.05f, sinf(a) * 0.05f, -0.28f };
+        Vector3 w = { -sinf(a) * 0.03f, cosf(a) * 0.03f, 0 };
+        mb.tri(Vector3Add(p0, w), Vector3Subtract(p0, w), p1, inner, { cosf(a), sinf(a), 0 });
+    }
+    for (int i = 0; i < 24; i++) {                                                                                 // long tentacles
+        float a = 2.0f * PI * i / 24, len = rng.r(0.75f, 1.0f);
+        Vector3 prev = { cosf(a) * 0.11f, sinf(a) * 0.11f, 0.0f };
+        for (int k = 1; k <= 5; k++) {
+            float t = k / 5.0f;
+            Vector3 p = { cosf(a) * 0.11f * (1.0f - 0.4f * t) + rng.r(-0.01f, 0.01f), sinf(a) * 0.11f * (1.0f - 0.4f * t), -len * t };
+            AddTube(mb, prev, p, 0.003f, 0.002f, 3, tent, tent, tent, CAP_NONE);
+            prev = p;
+        }
+    }
+    return mb.build();
+}
+
+// Builds one fish of length ~1 (snout at +z), scaled to the real size when drawn
+static Mesh BuildFishMesh(const FishSpecies& s, uint32_t seed) {
+    if (s.shape == BODY_SQUID) return BuildSquidMesh(s);
+    if (s.shape == BODY_JELLY) return BuildJellyMesh(s);
+    MeshBuilder mb;
+    Rng rng(seed);
+    float Hm = 0.26f, Wm = 0.15f, tailH = 0.16f, dorsal = 0.06f, anal = 0.04f;
+    switch (s.shape) {
+        case BODY_DISC:    Hm = 0.55f; Wm = 0.12f; tailH = 0.20f; dorsal = 0.22f; anal = 0.16f; break;
+        case BODY_IDOL:    Hm = 0.60f; Wm = 0.10f; tailH = 0.18f; dorsal = 0.10f; anal = 0.20f; break;
+        case BODY_SMALL:   Hm = 0.36f; Wm = 0.14f; tailH = 0.16f; dorsal = 0.08f; anal = 0.05f; break;
+        case BODY_TORPEDO: break;
+        case BODY_LONG:    Hm = 0.14f; Wm = 0.10f; tailH = 0.12f; dorsal = 0.04f; anal = 0.03f; break;
+        case BODY_SHARK:   Hm = 0.18f; Wm = 0.15f; tailH = 0.20f; dorsal = 0.14f; anal = 0.03f; break;
+        default: break;    // squid and jellyfish have their own builders
+    }
+    const int RINGS = 10, SIDES = 8;
+    const float Z0 = -0.30f, Z1 = 0.50f;   // body runs from the tail root to the snout
+    auto Hf = [&](float t) { return Hm * (0.14f + 0.86f * powf(sinf(PI * 0.95f * t), 0.75f)); };
+    auto Wf = [&](float t) { return Wm * (0.30f + 0.70f * powf(sinf(PI * 0.95f * t), 0.8f)); };
+    auto P = [&](int k, int sd) {
+        float t = (float)k / RINGS, th = 2.0f * PI * sd / SIDES;
+        return Vector3{ 0.5f * Wf(t) * cosf(th), 0.5f * Hf(t) * sinf(th), Lerp(Z0, Z1, t) };
+    };
+    float ns = rng.r(0, 50);
+    for (int k = 0; k < RINGS; k++)
+        for (int sd = 0; sd < SIDES; sd++) {
+            Vector3 a = P(k, sd), b = P(k, sd + 1), c = P(k + 1, sd), d = P(k + 1, sd + 1);
+            float u = (k + 0.5f) / RINGS, v = sinf(2.0f * PI * (sd + 0.5f) / SIDES);
+            Vector3 col = FishColor(s, u, v, Noise2(k * 1.7f + ns, sd * 2.3f + ns));
+            Color tc = ToColor(Vector3Scale(col, 0.92f + 0.1f * rng.f()));
+            Vector3 axisPt = { 0, 0, (a.z + d.z) * 0.5f };
+            mb.triIn(a, c, b, tc, axisPt);
+            mb.triIn(b, c, d, tc, axisPt);
+        }
+    Vector3 snout = { 0, -0.01f, Z1 + 0.04f }, root = { 0, 0, Z0 - 0.01f };
+    for (int sd = 0; sd < SIDES; sd++) {
+        float v = sinf(2.0f * PI * (sd + 0.5f) / SIDES);
+        mb.triIn(P(RINGS, sd), P(RINGS, sd + 1), snout, ToColor(FishColor(s, 1.0f, v, 0.0f)), { 0, 0, Z1 - 0.1f });
+        mb.triIn(P(0, sd), P(0, sd + 1), root, ToColor(FishColor(s, 0.0f, v, 0.0f)), { 0, 0, Z0 + 0.1f });
+    }
+    Color fin = ToColor(s.c3);
+    Vector3 SIDE = { 1, 0, 0 };
+    // tail (sharks have a bigger upper lobe)
+    float tTop = s.shape == BODY_SHARK ? tailH * 1.4f : tailH, tBot = s.shape == BODY_SHARK ? tailH * 0.6f : tailH;
+    Vector3 rt = { 0, 0.04f, Z0 + 0.03f }, rb = { 0, -0.04f, Z0 + 0.03f }, tt = { 0, tTop, -0.53f }, tb = { 0, -tBot, -0.51f }, notch = { 0, 0, -0.43f };
+    mb.tri(rt, tt, notch, fin, SIDE); mb.tri(rb, notch, tb, fin, SIDE); mb.tri(rt, notch, rb, fin, SIDE);
+    // dorsal (back) and anal (belly) fins
+    const int FS = 4;
+    for (int i = 0; i < FS; i++) {
+        float t0 = Lerp(0.15f, 0.72f, (float)i / FS), t1 = Lerp(0.15f, 0.72f, (float)(i + 1) / FS);
+        float h0 = dorsal * sinf(PI * (float)i / FS * 0.9f + 0.15f), h1 = dorsal * sinf(PI * (float)(i + 1) / FS * 0.9f + 0.15f);
+        Vector3 b0 = { 0, 0.5f * Hf(t0) - 0.01f, Lerp(Z0, Z1, t0) }, b1 = { 0, 0.5f * Hf(t1) - 0.01f, Lerp(Z0, Z1, t1) };
+        mb.tri(b0, b1, { 0, b1.y + h1, b1.z - 0.04f }, fin, SIDE);
+        mb.tri(b0, { 0, b1.y + h1, b1.z - 0.04f }, { 0, b0.y + h0, b0.z - 0.04f }, fin, SIDE);
+        if (i < FS - 1) {
+            float a0 = anal * sinf(PI * (float)i / FS * 0.9f + 0.15f), a1 = anal * sinf(PI * (float)(i + 1) / FS * 0.9f + 0.15f);
+            Vector3 c0 = { 0, -0.5f * Hf(t0) + 0.01f, b0.z }, c1 = { 0, -0.5f * Hf(t1) + 0.01f, b1.z };
+            mb.tri(c0, c1, { 0, c1.y - a1, c1.z - 0.04f }, fin, SIDE);
+            mb.tri(c0, { 0, c1.y - a1, c1.z - 0.04f }, { 0, c0.y - a0, c0.z - 0.04f }, fin, SIDE);
+        }
+    }
+    if (s.shape == BODY_IDOL)   // the long white streamer trailing from the back fin
+        mb.tri({ 0, 0.5f * Hf(0.55f), Lerp(Z0, Z1, 0.55f) }, { 0, 0.5f * Hf(0.7f), Lerp(Z0, Z1, 0.7f) }, { 0, 0.5f * Hm + 0.5f, -0.45f }, ToColor({ 0.95f, 0.95f, 0.9f }), SIDE);
+    // pectoral (side) fins and eyes
+    float pect = s.shape == BODY_SHARK ? 0.25f : 0.10f;
+    for (int sg = -1; sg <= 1; sg += 2) {
+        float x0 = sg * 0.5f * Wf(0.62f);
+        mb.tri({ x0, -0.03f, 0.22f }, { x0, -0.08f, 0.14f }, { x0 + sg * pect, -0.10f - pect * 0.3f, 0.06f }, fin, { 0, 1, 0 });
+        AddBlob(mb, rng, { sg * 0.45f * Wf(0.85f), 0.12f * Hm, Lerp(Z0, Z1, 0.86f) }, { 0.03f, 0.03f, 0.03f }, 2, 5, ToColor({ 0.03f, 0.03f, 0.04f }), 0.0f, 0.0f);
+    }
+    return mb.build();
+}
+
+struct FishSchool { int sp; Vector3 pos, vel, target; float speed; std::vector<int> members; };
+struct Fish { int school; Vector3 pos, vel, offset; float len, phase, yaw, pitch; };
+struct SeaTurtle { Vector3 pos, vel, target; float yaw, pitch, seed; };
+struct Walker { Vector3 pos; float heading, speed, seed; };   // crabs walking along the deep seafloor
+
 struct Particle { Vector3 p, v; float life, maxLife, size, seed; };
 struct Floe { float x, z, scale, rot; };
 struct CoralChunk { int cx, cz; Mesh mesh; std::vector<Obstacle> obs; };
-struct Bird { Vector3 c; float R, alt, speed, a0, seed; };
+struct Bird { Vector3 c; float R, alt, speed, a0, seed; bool follow; };   // follow = gull that drifts along with you
 struct Critter { Vector3 base; Vector3 seaward; float seed; };
 
 static const float CHUNK = 40.0f;          // coral is built in 40 m squares around you
@@ -1433,6 +1841,16 @@ struct World {
     float sprayAcc = 0;
     RippleSim ripple;
     float bobVel = 0;            // vertical speed while floating (buoyancy)
+    GroundSampler ground;        // the terrain as it is drawn
+    std::vector<Mesh> fishMesh;  // one per species
+    std::vector<FishSchool> schools;
+    std::vector<Fish> fish;
+    std::vector<SeaTurtle> swimmers;
+    std::vector<Walker> walkers;
+    float fov = 70.0f, fovTarget = 70.0f;   // mouse-wheel zoom
+    float clock = 0;             // seconds since you arrived (for the time of day)
+    float year = 2026.0f;        // timeline year (N / B). Kept when you switch location.
+    float yearHold = 0;          // how long N or B has been held
     float breath = 2.0f;         // seconds until you breathe out bubbles
     // player
     Vector3 pos = { 0, 3, 0 };
@@ -1449,7 +1867,7 @@ static float RandRange(float a, float b) { return a + (b - a) * Rand01(); }
 
 static void UnloadMeshes(std::vector<Mesh>& v) { for (Mesh& m : v) UnloadMesh(m); v.clear(); }
 static void UnloadWorld(World& w) {
-    UnloadMeshes(w.terrain); UnloadMeshes(w.islandPatches); UnloadMeshes(w.vegetation); UnloadMeshes(w.bergs);
+    UnloadMeshes(w.terrain); UnloadMeshes(w.islandPatches); UnloadMeshes(w.vegetation); UnloadMeshes(w.bergs); UnloadMeshes(w.fishMesh);
     for (CoralChunk& c : w.chunks) if (c.mesh.vertexCount > 0) UnloadMesh(c.mesh);
     Mesh* ms[] = { &w.floeMesh, &w.turtleMesh, &w.crabMesh, &w.birdBody, &w.birdWing };
     for (Mesh* m : ms) if (m->vertexCount > 0) UnloadMesh(*m);
@@ -1458,44 +1876,231 @@ static void UnloadWorld(World& w) {
 }
 
 // ---------------- Coral chunks ----------------
-static CoralChunk BuildCoralChunk(int cx, int cz) {
+
+// =====================================================================
+//  DEEP-SEA GARDENS (Monterey canyon floor ~1,000 m, Arctic bottom ~1,250 m)
+//  No sunlight reaches these depths, so nothing here is a plant: the "forests" are animals -
+//  cold-water corals, glass sponges, sea pens and anemones - with sea stars, brittle stars,
+//  urchins and sea cucumbers on the mud. All of these really live in these places.
+// =====================================================================
+// Bubblegum coral (Paragorgia): a pink tree with knobbly tips, fanned out across the current
+static void AddBubblegumCoral(MeshBuilder& mb, Rng& rng, Vector3 base, float h) {
+    Color c = ToColor(Mix3({ 0.95f, 0.42f, 0.52f }, { 0.85f, 0.25f, 0.30f }, rng.f()));
+    float plane = rng.r(0, 2.0f * PI);
+    Vector3 d0 = Vector3Normalize({ cosf(plane) * 0.15f, 1.0f, sinf(plane) * 0.15f });
+    AddBranch(mb, rng, base, d0, h * 0.4f, 0.05f * h, 2, c, Shade(c, 1.35f), -5.0f);
+}
+// Bamboo coral: tall, thin and white, like a branching whip
+static void AddBambooCoral(MeshBuilder& mb, Rng& rng, Vector3 base, float h) {
+    Color c = ToColor(Mix3({ 0.93f, 0.90f, 0.82f }, { 0.85f, 0.80f, 0.68f }, rng.f()));
+    AddBranch(mb, rng, base, Vector3Normalize({ rng.r(-0.1f, 0.1f), 1.0f, rng.r(-0.1f, 0.1f) }), h * 0.5f, 0.02f * h, 2, c, ToColor({ 1.0f, 0.95f, 0.85f }), -5.0f);
+}
+// Glass sponge: a pale barrel or vase
+static void AddSponge(MeshBuilder& mb, Rng& rng, Vector3 base, float h) {
+    Color c = ToColor(Mix3({ 0.92f, 0.88f, 0.72f }, { 0.95f, 0.80f, 0.55f }, rng.f()));
+    if (rng.f() < 0.5f) AddTube(mb, Vector3Subtract(base, Vector3Scale(UP, 0.1f)), Vector3Add(base, Vector3Scale(UP, h)), 0.25f * h, 0.33f * h, 9, Shade(c, 0.85f), c, Shade(c, 1.1f), CAP_HOLLOW);
+    else AddVaseCoral(mb, rng, base, 0.45f * h, h, c);
+}
+// Plumose anemone (Metridium): a white or orange column topped with a fluffy crown of tentacles
+static void AddAnemone(MeshBuilder& mb, Rng& rng, Vector3 base, float h) {
+    Color c = rng.f() < 0.6f ? ToColor({ 0.95f, 0.94f, 0.90f }) : ToColor({ 1.0f, 0.60f, 0.35f });
+    AddTube(mb, Vector3Subtract(base, Vector3Scale(UP, 0.05f)), Vector3Add(base, Vector3Scale(UP, h)), 0.22f * h, 0.28f * h, 7, Shade(c, 0.85f), c, c, CAP_NONE);
+    AddBlob(mb, rng, Vector3Add(base, Vector3Scale(UP, h * 1.1f)), { 0.42f * h, 0.2f * h, 0.42f * h }, 2, 8, Shade(c, 1.05f), 0.45f, 0.15f, false, false, 0.15f);
+}
+// Soft coral ("sea strawberry", Gersemia): knobbly pink-red lumps on short stalks
+static void AddSoftCoral(MeshBuilder& mb, Rng& rng, Vector3 base, float h) {
+    Color c = ToColor(Mix3({ 0.92f, 0.35f, 0.38f }, { 1.0f, 0.55f, 0.55f }, rng.f()));
+    int n = rng.i(3, 6);
+    for (int i = 0; i < n; i++) {
+        float a = rng.r(0, 2.0f * PI), off = rng.r(0.0f, 0.3f) * h, hh = h * rng.r(0.5f, 1.0f);
+        Vector3 b = { base.x + cosf(a) * off, base.y, base.z + sinf(a) * off };
+        AddTube(mb, Vector3Subtract(b, Vector3Scale(UP, 0.05f)), Vector3Add(b, Vector3Scale(UP, hh * 0.6f)), 0.08f * h, 0.06f * h, 5, Shade(c, 0.8f), c, c, CAP_NONE);
+        AddBlob(mb, rng, Vector3Add(b, Vector3Scale(UP, hh * 0.75f)), { 0.2f * h, 0.25f * h, 0.2f * h }, 3, 6, c, 0.35f, 0.15f, false, false, 0.05f);
+    }
+}
+// Sea pen: a feather standing on soft mud
+static void AddSeaPen(MeshBuilder& mb, Rng& rng, Vector3 base, float h) {
+    static const Vector3 pal[3] = { { 1.0f, 0.55f, 0.25f }, { 0.95f, 0.92f, 0.85f }, { 0.62f, 0.38f, 0.72f } };
+    Color c = ToColor(pal[rng.i(0, 2)]);
+    AddTube(mb, Vector3Subtract(base, Vector3Scale(UP, 0.1f)), Vector3Add(base, Vector3Scale(UP, h)), 0.03f * h, 0.015f * h, 4, Shade(c, 0.8f), c, c, CAP_NONE);
+    float face = rng.r(0, 2.0f * PI);
+    Vector3 side = { cosf(face), 0, sinf(face) }, front = { -sinf(face), 0, cosf(face) };
+    for (int i = 0; i < 8; i++) {
+        float t = i / 7.0f, y = h * (0.35f + 0.6f * t), wl = h * 0.18f * (1.0f - 0.6f * t);
+        Vector3 s0 = Vector3Add(base, Vector3Scale(UP, y)), s1 = Vector3Add(s0, Vector3Scale(UP, 0.06f * h));
+        Color lc = WithSway(c, 0.15f + 0.25f * t);
+        for (int sg = -1; sg <= 1; sg += 2) mb.tri(s0, s1, Vector3Add(s0, Vector3Add(Vector3Scale(side, sg * wl), Vector3Scale(UP, 0.08f * h))), lc, front);
+    }
+}
+// Sea star lying on the bottom
+static void AddSeaStar(MeshBuilder& mb, Rng& rng, Vector3 c, float r, Color col, int arms = 5, float armWidth = 0.32f) {
+    float rot = rng.r(0, 2.0f * PI);
+    Vector3 top = Vector3Add(c, Vector3Scale(UP, 0.25f * r * armWidth / 0.32f));
+    for (int a = 0; a < arms; a++) {
+        float ang = rot + 2.0f * PI * a / arms;
+        Vector3 tip = { c.x + cosf(ang) * r * rng.r(0.85f, 1.1f), c.y + 0.02f, c.z + sinf(ang) * r * rng.r(0.85f, 1.1f) };
+        Vector3 l = { c.x + cosf(ang - 0.6f) * r * armWidth, c.y + 0.02f, c.z + sinf(ang - 0.6f) * r * armWidth };
+        Vector3 rr = { c.x + cosf(ang + 0.6f) * r * armWidth, c.y + 0.02f, c.z + sinf(ang + 0.6f) * r * armWidth };
+        mb.tri(top, l, tip, col, UP);
+        mb.tri(top, tip, rr, Shade(col, 0.88f), UP);
+    }
+}
+// Sea urchin: a dark spiny ball
+static void AddUrchin(MeshBuilder& mb, Rng& rng, Vector3 c, float r) {
+    Color body = ToColor(Mix3({ 0.35f, 0.12f, 0.35f }, { 0.55f, 0.20f, 0.25f }, rng.f()));
+    AddBlob(mb, rng, Vector3Add(c, Vector3Scale(UP, r * 0.5f)), { r, r * 0.7f, r }, 3, 6, body, 0.1f, 0.15f);
+    for (int i = 0; i < 12; i++) {
+        float a = rng.r(0, 2.0f * PI), e = rng.r(0.1f, 1.4f);
+        Vector3 d = { cosf(a) * cosf(e), sinf(e), sinf(a) * cosf(e) };
+        Vector3 p0 = Vector3Add(Vector3Add(c, Vector3Scale(UP, r * 0.5f)), Vector3Scale(d, r * 0.7f));
+        AddTube(mb, p0, Vector3Add(p0, Vector3Scale(d, r * 0.9f)), r * 0.08f, 0.002f, 3, body, Shade(body, 1.3f), body, CAP_NONE);
+    }
+}
+// Sea cucumber - in Monterey the pink "sea pig" (Scotoplanes) that walks the mud on little legs
+static void AddSeaCucumber(MeshBuilder& mb, Rng& rng, Vector3 c, float len, Color col) {
+    float a = rng.r(0, 2.0f * PI);
+    Vector3 dir = { cosf(a), 0, sinf(a) };
+    AddBlob(mb, rng, Vector3Add(c, Vector3Scale(UP, len * 0.18f)), { len * 0.5f * fabsf(dir.x) + len * 0.18f, len * 0.18f, len * 0.5f * fabsf(dir.z) + len * 0.18f }, 3, 7, col, 0.15f, 0.1f);
+    for (int i = 0; i < 6; i++) {
+        float t = (i / 2) / 2.0f - 0.5f, sg = (i % 2) ? 1.0f : -1.0f;
+        Vector3 side = { -dir.z, 0, dir.x };
+        Vector3 p = Vector3Add(c, Vector3Add(Vector3Scale(dir, t * len * 0.7f), Vector3Scale(side, sg * len * 0.2f)));
+        AddBlob(mb, rng, Vector3Add(p, Vector3Scale(UP, len * 0.05f)), { len * 0.05f, len * 0.07f, len * 0.05f }, 2, 4, Shade(col, 1.1f), 0.0f, 0.1f);
+    }
+}
+
+// Fills one 40 x 40 m chunk of deep seafloor (anything deeper than 40 m)
+static void AddDeepGarden(MeshBuilder& mb, Rng& rng, int loc, const GroundSampler& gs, float x0, float z0, std::vector<Obstacle>& obs) {
+    const float MIN_DEPTH = 40.0f;
+    const int CELLS = 6;
+    const float CELL = CHUNK / CELLS;
+    for (int j = 0; j < CELLS; j++)                       // corals, sponges and anemones grow in patchy "gardens"
+        for (int i = 0; i < CELLS; i++) {
+            float x = x0 + (i + rng.r(0.15f, 0.85f)) * CELL, z = z0 + (j + rng.r(0.15f, 0.85f)) * CELL;
+            float h = gs.at(x, z) - 0.05f;
+            float garden = SmoothStepF(0.45f, 0.62f, Fbm2(x * 0.02f + 13.0f, z * 0.02f + 71.0f, 3));
+            float t = rng.f(), roll = rng.f();
+            if (-h < MIN_DEPTH || roll > 0.15f + 0.75f * garden) continue;
+            Vector3 b = { x, h, z };
+            float size;
+            if (loc == 1) {      // Monterey canyon
+                if (t < 0.25f)      { size = rng.r(1.5f, 3.5f); AddBubblegumCoral(mb, rng, b, size); }
+                else if (t < 0.45f) { size = rng.r(1.5f, 3.0f); AddBambooCoral(mb, rng, b, size); }
+                else if (t < 0.65f) { size = rng.r(0.6f, 1.6f); AddSponge(mb, rng, b, size); }
+                else if (t < 0.85f) { size = rng.r(0.3f, 0.8f); AddAnemone(mb, rng, b, size); }
+                else                { size = rng.r(0.4f, 0.9f); AddSoftCoral(mb, rng, b, size); }
+            } else {             // Arctic
+                if (t < 0.30f)      { size = rng.r(0.4f, 0.9f); AddSoftCoral(mb, rng, b, size); }
+                else if (t < 0.55f) { size = rng.r(0.6f, 1.6f); AddSponge(mb, rng, b, size); }
+                else if (t < 0.75f) { size = rng.r(0.3f, 0.8f); AddAnemone(mb, rng, b, size); }
+                else if (t < 0.92f) { size = rng.r(1.5f, 3.0f); AddBubblegumCoral(mb, rng, b, size); }
+                else                { size = rng.r(1.2f, 2.5f); AddBambooCoral(mb, rng, b, size); }
+            }
+            if (size > 1.0f) obs.push_back({ x, z, size * 0.5f, h + size });
+        }
+    for (int k = 0; k < 25; k++) {                        // sea pens on the soft mud between the gardens
+        float x = x0 + rng.f() * CHUNK, z = z0 + rng.f() * CHUNK;
+        float m = SmoothStepF(0.48f, 0.6f, Fbm2(x * 0.03f + 5.0f, z * 0.03f + 44.0f, 3));
+        float roll = rng.f(), h = gs.at(x, z) - 0.05f;
+        if (-h < MIN_DEPTH || roll > m) continue;
+        AddSeaPen(mb, rng, { x, h, z }, rng.r(0.6f, 2.0f));
+    }
+    for (int k = 0; k < 45; k++) {                        // things lying on the bottom
+        float x = x0 + rng.f() * CHUNK, z = z0 + rng.f() * CHUNK;
+        float h = gs.at(x, z), t = rng.f();
+        if (-h < MIN_DEPTH) continue;
+        Vector3 c = { x, h, z };
+        if (t < 0.25f) {                                  // sea stars
+            static const Vector3 starCol[4] = { { 1.0f, 0.45f, 0.15f }, { 0.85f, 0.20f, 0.20f }, { 0.60f, 0.30f, 0.65f }, { 0.95f, 0.70f, 0.30f } };
+            AddSeaStar(mb, rng, c, rng.r(0.15f, 0.35f), ToColor(starCol[rng.i(0, 3)]));
+        } else if (t < (loc == 2 ? 0.60f : 0.40f)) {      // brittle stars (they carpet the Arctic bottom)
+            AddSeaStar(mb, rng, c, rng.r(0.15f, 0.3f), ToColor(Mix3({ 0.62f, 0.58f, 0.52f }, { 0.75f, 0.60f, 0.55f }, rng.f())), 5, 0.08f);
+        } else if (t < 0.72f) {
+            AddUrchin(mb, rng, c, rng.r(0.08f, 0.15f));
+        } else if (t < 0.88f) {
+            AddSeaCucumber(mb, rng, c, rng.r(0.3f, 0.55f), loc == 1 ? ToColor({ 0.95f, 0.70f, 0.75f }) : ToColor({ 0.80f, 0.50f, 0.30f }));
+        } else {                                          // rocks (in the Arctic: stones dropped by melting icebergs)
+            AddBlob(mb, rng, c, { rng.r(0.3f, 0.9f), rng.r(0.2f, 0.5f), rng.r(0.3f, 0.9f) }, 3, 6, ToColor(Mix3({ 0.42f, 0.40f, 0.38f }, { 0.30f, 0.30f, 0.32f }, rng.f())), 0.3f, 0.15f);
+        }
+    }
+}
+
+static CoralChunk BuildSeabedChunk(int loc, const GroundSampler& gs, int cx, int cz) {
     CoralChunk ch = {};
     ch.cx = cx; ch.cz = cz;
     Rng rng(HashCell(cx, cz));
     MeshBuilder mb;
     float x0 = cx * CHUNK, z0 = cz * CHUNK;
 
-    const float CELL = 5.0f;   // coral clusters on a jittered 5 m grid
-    for (int j = 0; j < (int)(CHUNK / CELL); j++)
-        for (int i = 0; i < (int)(CHUNK / CELL); i++) {
-            float x = x0 + (i + rng.r(0.15f, 0.85f)) * CELL, z = z0 + (j + rng.r(0.15f, 0.85f)) * CELL;
-            float h = ReefHeight(x, z);
+    if (loc == 1) {   // Monterey: kelp forests. Kelp needs sunlight, so it only grows on the shallow shelf (4-35 m)
+        const int CELLS = 8;
+        const float CELL = CHUNK / CELLS;
+        for (int j = 0; j < CELLS; j++)
+            for (int i = 0; i < CELLS; i++) {
+                float x = x0 + (i + rng.r(0.15f, 0.85f)) * CELL, z = z0 + (j + rng.r(0.15f, 0.85f)) * CELL;
+                float h = gs.at(x, z);
+                float m = SmoothStepF(0.40f, 0.55f, Fbm2(x * 0.008f + 7.0f, z * 0.008f - 3.0f, 3));
+                if (-h < 4.0f || -h > 35.0f || rng.f() > 0.75f * m) continue;
+                AddKelp(mb, rng, { x, h - 0.05f, z });
+            }
+    }
+    if (loc == 1 || loc == 2) {   // deep-sea gardens on the canyon floor / Arctic bottom
+        AddDeepGarden(mb, rng, loc, gs, x0, z0, ch.obs);
+        if (!mb.empty()) ch.mesh = mb.build();
+        return ch;
+    }
+
+    const int CELLS = 3;                         // big coral clusters on a jittered ~13 m grid
+    const float CELL = CHUNK / CELLS;
+    for (int j = 0; j < CELLS; j++)
+        for (int i = 0; i < CELLS; i++) {
+            float x = x0 + (i + rng.r(0.2f, 0.8f)) * CELL, z = z0 + (j + rng.r(0.2f, 0.8f)) * CELL;
+            float h = gs.at(x, z);
             if (h > -2.2f) { rng.f(); continue; }
-            if (rng.f() > 0.7f * ReefCoralDensity(x, z)) continue;
-            AddCoralCluster(mb, rng, x, z, h, ch.obs);
+            if (rng.f() > 0.85f * ReefCoralDensity(x, z)) continue;
+            AddCoralCluster(mb, rng, gs, x, z, h, ch.obs);
         }
-    for (int k = 0; k < 40; k++) {   // single small corals scattered over the sand
-        float x = x0 + rng.f() * CHUNK, z = z0 + rng.f() * CHUNK, h = ReefHeight(x, z);
-        if (h > -1.6f || rng.f() > 0.15f + 0.5f * ReefCoralDensity(x, z)) continue;
+    for (int k = 0; k < 14; k++) {   // single corals scattered over the sand
+        float x = x0 + rng.f() * CHUNK, z = z0 + rng.f() * CHUNK, h = gs.at(x, z) - 0.1f;
+        if (h > -2.0f || rng.f() > 0.15f + 0.5f * ReefCoralDensity(x, z)) continue;
         Color c = CoralColor(rng);
-        float t = rng.f();
-        if (t < 0.45f)      AddDomeCoral(mb, rng, { x, h, z }, rng.r(0.2f, 0.45f), c);
-        else if (t < 0.75f) AddBranch(mb, rng, { x, h - 0.05f, z }, UP, rng.r(0.25f, 0.4f), 0.06f, 2, c, Shade(c, 1.25f), -0.8f);
-        else                AddTubeCoral(mb, rng, { x, h, z }, rng.r(0.4f, 0.7f), c, -0.8f);
+        float t = rng.f(), room = -0.8f - h;
+        if (t < 0.45f) {
+            float r = fminf(rng.r(0.2f, 0.45f) * CORAL_SCALE, room);
+            AddDomeCoral(mb, rng, { x, h, z }, r, c);
+            ch.obs.push_back({ x, z, r, h + 0.8f * r });
+        } else if (t < 0.75f) {
+            float len = fminf(rng.r(0.25f, 0.4f) * CORAL_SCALE, room / 2.5f);
+            AddBranch(mb, rng, { x, h - 0.05f, z }, UP, len, 0.06f * CORAL_SCALE, 2, c, Shade(c, 1.25f), -0.8f);
+            ch.obs.push_back({ x, z, len * 1.2f, fminf(h + 2.5f * len, -0.8f) });
+        } else {
+            float S = fminf(rng.r(0.4f, 0.7f) * CORAL_SCALE, room);
+            AddTubeCoral(mb, rng, { x, h, z }, S, c, -0.8f);
+            ch.obs.push_back({ x, z, 0.5f * S, h + S });
+        }
     }
     for (int k = 0; k < 700; k++) {  // seagrass meadows
         float x = x0 + rng.f() * CHUNK, z = z0 + rng.f() * CHUNK;
         float g = ReefSeagrassMask(x, z) * (1.0f - 0.8f * ReefCoralDensity(x, z));
         if (rng.f() > g) continue;
-        float h = ReefHeight(x, z);
+        float h = gs.at(x, z);
         if (h > -1.0f) continue;
         Color col = ToColor(Mix3({ 0.25f, 0.55f, 0.22f }, { 0.45f, 0.70f, 0.30f }, rng.f()));
         int n = rng.i(3, 6);
         for (int b = 0; b < n; b++) {
             float a = rng.r(0, 2.0f * PI);
-            Vector3 base = { x + rng.r(-0.3f, 0.3f), h - 0.05f, z + rng.r(-0.3f, 0.3f) };
+            float bx = x + rng.r(-0.3f, 0.3f), bz = z + rng.r(-0.3f, 0.3f);
+            Vector3 base = { bx, gs.at(bx, bz) - 0.05f, bz };
             AddBlade(mb, base, fminf(rng.r(0.4f, 1.1f), -h - 0.5f), rng.r(0.03f, 0.06f), { cosf(a), 0, sinf(a) }, col);
         }
+    }
+    for (int k = 0; k < 30; k++) {   // patches of tall seaweed on the sandy lagoon floor
+        float x = x0 + rng.f() * CHUNK, z = z0 + rng.f() * CHUNK;
+        float m = SmoothStepF(0.52f, 0.64f, Fbm2(x * 0.015f + 90.0f, z * 0.015f + 11.0f, 3)) * (1.0f - ReefCoralDensity(x, z));
+        if (rng.f() > m) continue;
+        float h = gs.at(x, z);
+        if (h > -2.5f) continue;
+        AddSargassum(mb, rng, { x, h - 0.05f, z }, fminf(rng.r(1.5f, 4.0f), -h - 1.0f));
     }
     if (!mb.empty()) ch.mesh = mb.build();
     return ch;
@@ -1506,7 +2111,7 @@ static bool HasChunk(const World& w, int cx, int cz) {
 }
 // Builds the nearest missing chunks (up to maxBuild per call) and drops far ones
 static void UpdateCoralChunks(World& w, int maxBuild) {
-    if (w.loc != 0) return;
+    // reef: coral + seaweed; Monterey: kelp on the shelf + deep-sea gardens; Arctic: deep-sea gardens
     int ccx = (int)floorf(w.pos.x / CHUNK), ccz = (int)floorf(w.pos.z / CHUNK);
     for (size_t i = 0; i < w.chunks.size();) {
         CoralChunk& c = w.chunks[i];
@@ -1526,7 +2131,7 @@ static void UpdateCoralChunks(World& w, int maxBuild) {
                 best = d2; bx = ccx + dx; bz = ccz + dz;
             }
         if (best > 1e8f) break;
-        w.chunks.push_back(BuildCoralChunk(bx, bz));
+        w.chunks.push_back(BuildSeabedChunk(w.loc, w.ground, bx, bz));
     }
 }
 
@@ -1560,12 +2165,14 @@ static void BuildReefIslands(World& w) {
                 float gzh = (ReefHeight(x, z + 1.0f) - ReefHeight(x, z - 1.0f)) * 0.5f;
                 float slope = sqrtf(gxh * gxh + gzh * gzh);
                 Vector3 downhill = slope > 1e-4f ? Vector3{ -gxh / slope, 0, -gzh / slope } : Vector3{ 1, 0, 0 };
-                Vector3 p = { x, h - 0.2f, z };
+                float gy = w.ground.at(x, z);                 // the ground as drawn (can differ from the exact shape)
+                if (gy < 0.4f) continue;
+                Vector3 p = { x, gy - 0.25f, z };
                 float forest = Fbm2(x * 0.01f + k * 7.0f, z * 0.01f, 3);
                 if (h < 3.2f) {                                                    // beach
                     if (r < (I.cay ? 0.22f : 0.10f)) AddPalm(mb, rng, p, downhill, rng.r(6.0f, 11.0f));
                     else if (close && r < 0.27f) AddFern(mb, rng, p, rng.r(0.6f, 1.2f));
-                    else if (close && r < 0.30f) AddBlob(mb, rng, { x, h, z }, { 0.5f, 0.3f, 0.4f }, 2, 5, ToColor({ 0.55f, 0.52f, 0.5f }), 0.25f, 0.2f);
+                    else if (close && r < 0.30f) AddBlob(mb, rng, { x, gy, z }, { 0.5f, 0.3f, 0.4f }, 2, 5, ToColor({ 0.55f, 0.52f, 0.5f }), 0.25f, 0.2f);
                 } else if (slope < 1.1f) {
                     if (I.cay || h < 10.0f) {                                      // low island / coastal strip
                         if (r < 0.30f)      AddPalm(mb, rng, p, downhill, rng.r(7.0f, 12.0f));
@@ -1585,8 +2192,8 @@ static void BuildReefIslands(World& w) {
         if (!mb.empty()) w.vegetation.push_back(mb.build());
 
         // Animals: turtles + crabs on the beach, seabirds circling overhead
-        int nT = I.cay ? 5 : 2, nC = close ? 16 : I.cay ? 8 : 4, nB = 4 + (int)(I.r / 120.0f);
-        for (int i = 0; i < nT * 4 && (int)w.turtles.size() < 64; i++) {
+        int nT = I.cay ? 10 : 4, nC = close ? 16 : I.cay ? 8 : 4, nB = 8 + (int)(I.r / 50.0f);
+        for (int i = 0; i < nT * 4 && (int)w.turtles.size() < 100; i++) {
             Vector3 p, s;
             if (FindBeachSpot(I, rng.r(0, 2.0f * PI), 0.4f, 1.6f, &p, &s)) { w.turtles.push_back({ p, s, rng.r(0, 100) }); if (--nT <= 0) break; }
         }
@@ -1630,8 +2237,200 @@ static Texture2D BuildShoreMap() {
     return t;
 }
 
+
+// ---------------- Fish behaviour ----------------
+static float ObstacleTop(const World& w, float x, float z) {   // top of any coral under (x, z), or -1000
+    int cx = (int)floorf(x / CHUNK), cz = (int)floorf(z / CHUNK);
+    float top = -1000.0f;
+    for (const CoralChunk& c : w.chunks) {
+        if (abs(c.cx - cx) > 1 || abs(c.cz - cz) > 1) continue;
+        for (const Obstacle& o : c.obs) {
+            float dx = x - o.x, dz = z - o.z;
+            if (dx * dx + dz * dz < o.r * o.r * 0.7f) top = fmaxf(top, o.top);
+        }
+    }
+    return top;
+}
+// A spot in the water around 'around', at the height this species likes
+static Vector3 PickSpot(const World& w, Vector3 around, float rMin, float rMax, float hMin, float hMax, bool fromSurface = false) {
+    Vector3 p = around;
+    for (int tries = 0; tries < 12; tries++) {
+        float a = RandRange(0, 2 * PI), d = RandRange(rMin, rMax);
+        p = { around.x + cosf(a) * d, 0, around.z + sinf(a) * d };
+        float g = w.ground.at(p.x, p.z);
+        if (g > -2.5f) continue;                                    // too shallow / land
+        float floorY = fmaxf(g, ObstacleTop(w, p.x, p.z));
+        if (fromSurface) {
+            p.y = fmaxf(-RandRange(hMin, hMax), floorY + 2.0f);
+            if (p.y < -1.2f) return p;
+            continue;
+        }
+        p.y = fminf(floorY + RandRange(hMin, hMax), -1.2f);
+        if (p.y > floorY + 0.3f && p.y - floorY >= hMin * 0.5f) return p;   // e.g. no giant squid in the shallows
+    }
+    p.y = fminf(w.ground.at(p.x, p.z) + hMax, -1.2f);
+    return p;
+}
+static float WrapPi(float a) { while (a > PI) a -= 2 * PI; while (a < -PI) a += 2 * PI; return a; }
+
+static void SpawnLife(World& w) {
+    for (int sp = 0; sp < FISH_SPECIES; sp++) w.fishMesh.push_back(BuildFishMesh(FISH[sp], 900 + sp));
+    for (int sp = 0; sp < FISH_SPECIES; sp++) {
+        const FishSpecies& S = FISH[sp];
+        if (S.loc != w.loc) continue;
+        float sizeScale = S.lenMax < 1.2f ? FISH_SIZE_SCALE : 1.0f;
+        int schools = S.lenMax < 3.0f ? S.schools * FISH_COUNT_SCALE : S.schools;
+        for (int k = 0; k < schools; k++) {
+            FishSchool sc = {};
+            sc.sp = sp;
+            sc.pos = PickSpot(w, w.pos, 8.0f, 90.0f, S.hMin, S.hMax, S.fromSurface);
+            sc.target = sc.pos;
+            sc.speed = S.speed * RandRange(0.6f, 1.0f);
+            float avgLen = 0.5f * (S.lenMin + S.lenMax) * sizeScale;
+            float radius = 0.6f + 0.35f * cbrtf((float)S.perSchool) * avgLen * 3.0f;
+            for (int i = 0; i < S.perSchool; i++) {
+                Fish f = {};
+                f.school = (int)w.schools.size();
+                f.offset = { RandRange(-radius, radius), RandRange(-radius, radius) * 0.5f, RandRange(-radius, radius) };
+                f.pos = Vector3Add(sc.pos, f.offset);
+                f.len = RandRange(S.lenMin, S.lenMax) * sizeScale;
+                f.phase = RandRange(0, 2 * PI);
+                f.yaw = RandRange(-PI, PI);
+                sc.members.push_back((int)w.fish.size());
+                w.fish.push_back(f);
+            }
+            w.schools.push_back(sc);
+        }
+    }
+    if (w.loc == 1 || w.loc == 2) {  // crabs on the deep bottom: Tanner/box crabs in Monterey, snow crabs in the Arctic
+        if (w.crabMesh.vertexCount == 0) w.crabMesh = BuildCrabMesh();
+        for (int i = 0; i < 40; i++) {
+            float a = RandRange(0, 2 * PI), d = RandRange(5.0f, 90.0f);
+            Vector3 p = { w.pos.x + cosf(a) * d, 0, w.pos.z + sinf(a) * d };
+            p.y = w.ground.at(p.x, p.z);
+            if (p.y > -40.0f) continue;
+            w.walkers.push_back({ p, RandRange(-PI, PI), RandRange(0.1f, 0.3f), RandRange(0, 100) });
+        }
+    }
+    if (w.loc != 0) return;
+    for (int i = 0; i < 8; i++) {   // green sea turtles cruising over the reef
+        SeaTurtle t = {};
+        t.pos = PickSpot(w, w.pos, 10.0f, 90.0f, 1.5f, 6.0f);
+        t.target = t.pos; t.yaw = RandRange(-PI, PI); t.seed = RandRange(0, 100);
+        w.swimmers.push_back(t);
+    }
+    for (int i = 0; i < 24; i++) {  // gulls wheeling over the open water around you
+        Bird b = { { RandRange(-60, 60), 0, RandRange(-60, 60) }, RandRange(15.0f, 70.0f), RandRange(12.0f, 45.0f),
+                   RandRange(8.0f, 13.0f) * (Rand01() < 0.5f ? -1.0f : 1.0f), RandRange(0, 2 * PI), RandRange(0, 100), true };
+        w.birds.push_back(b);
+    }
+}
+
+static void UpdateLife(World& w, float dt) {
+    // Schools wander from spot to spot around you. One that drifts too far away is moved back, out of sight.
+    for (size_t si = 0; si < w.schools.size(); si++) {
+        FishSchool& sc = w.schools[si];
+        const FishSpecies& S = FISH[sc.sp];
+        if (hypotf(sc.pos.x - w.pos.x, sc.pos.z - w.pos.z) > 140.0f) {
+            Vector3 np = PickSpot(w, w.pos, 70.0f, 110.0f, S.hMin, S.hMax, S.fromSurface), shift = Vector3Subtract(np, sc.pos);
+            sc.pos = np; sc.target = np;
+            for (int m : sc.members) w.fish[m].pos = Vector3Add(w.fish[m].pos, shift);
+        }
+        Vector3 to = Vector3Subtract(sc.target, sc.pos);
+        float d = Vector3Length(to);
+        if (d < 2.0f) {
+            Vector3 around = hypotf(sc.pos.x - w.pos.x, sc.pos.z - w.pos.z) > 100.0f ? w.pos : sc.pos;
+            sc.target = PickSpot(w, around, 8.0f, 35.0f, S.hMin, S.hMax, S.fromSurface);
+        } else {
+            sc.vel = Vector3Lerp(sc.vel, Vector3Scale(to, sc.speed / d), 1.0f - expf(-dt * 0.8f));
+        }
+        sc.pos = Vector3Add(sc.pos, Vector3Scale(sc.vel, dt));
+    }
+    // Each fish keeps its place in the school, avoids its neighbours, the reef, the surface - and you
+    for (FishSchool& sc : w.schools) {
+        const FishSpecies& S = FISH[sc.sp];
+        for (int idx : sc.members) {
+            Fish& f = w.fish[idx];
+            Vector3 wobble = { sinf(w.time * 0.7f + f.phase * 0.1f), 0.3f * sinf(w.time * 0.5f + f.phase), cosf(w.time * 0.6f + f.phase * 0.13f) };
+            Vector3 target = Vector3Add(Vector3Add(sc.pos, f.offset), Vector3Scale(wobble, 0.5f));
+            Vector3 acc = Vector3Add(Vector3Scale(Vector3Subtract(target, f.pos), 1.5f), Vector3Scale(Vector3Subtract(sc.vel, f.vel), 1.2f));
+            for (int o : sc.members) {
+                if (o == idx) continue;
+                Vector3 away = Vector3Subtract(f.pos, w.fish[o].pos);
+                float dd = Vector3Length(away), minD = (f.len + w.fish[o].len) * 0.9f;
+                if (dd > 1e-4f && dd < minD) acc = Vector3Add(acc, Vector3Scale(away, 4.0f * (minD - dd) / dd));
+            }
+            bool fleeing = false;
+            if (w.under && f.len < 3.0f) {    // small fish dart away from you; monsters don't
+                Vector3 away = Vector3Subtract(f.pos, w.pos);
+                float dd = Vector3Length(away);
+                if (dd < 3.5f && dd > 1e-3f) { acc = Vector3Add(acc, Vector3Scale(away, 6.0f * (3.5f - dd) / dd)); fleeing = true; }
+            }
+            f.vel = Vector3Add(f.vel, Vector3Scale(acc, dt));
+            float sp = Vector3Length(f.vel), maxSp = S.speed * (fleeing ? 4.0f : 2.2f);
+            if (sp > maxSp) f.vel = Vector3Scale(f.vel, maxSp / sp);
+            f.pos = Vector3Add(f.pos, Vector3Scale(f.vel, dt));
+            float floorY = fmaxf(w.ground.at(f.pos.x, f.pos.z), ObstacleTop(w, f.pos.x, f.pos.z)) + 0.3f + 0.3f * f.len;
+            if (f.pos.y < floorY) { f.pos.y = floorY; if (f.vel.y < 0) f.vel.y *= -0.3f; }
+            if (f.pos.y > -0.7f)  { f.pos.y = -0.7f;  if (f.vel.y > 0) f.vel.y = 0; }
+            sp = Vector3Length(f.vel);
+            if (S.shape == BODY_JELLY) {          // jellyfish stay upright and turn slowly
+                f.pitch = 0.5f * PI; f.yaw += dt * 0.05f;
+            } else if (sp > 0.02f) {
+                float k = 1.0f - expf(-dt * (f.len > 3.0f ? 1.5f : 6.0f));   // big animals turn slowly
+                f.yaw  += WrapPi(atan2f(f.vel.x, f.vel.z) - f.yaw) * k;
+                f.pitch = Lerp(f.pitch, asinf(Clamp(f.vel.y / sp, -0.6f, 0.6f)), k);
+            }
+            if (S.shape == BODY_SQUID || S.shape == BODY_JELLY) f.phase += dt * 1.3f;   // slow, flowing arms / tentacles
+            else f.phase += dt * Clamp(4.0f + 2.5f * sp / fmaxf(f.len, 0.1f), 4.0f, 16.0f);   // faster swimming = faster tail beat
+        }
+    }
+    // Turtles glide slowly from place to place
+    for (SeaTurtle& t : w.swimmers) {
+        if (hypotf(t.pos.x - w.pos.x, t.pos.z - w.pos.z) > 140.0f) { t.pos = PickSpot(w, w.pos, 70.0f, 110.0f, 1.5f, 6.0f); t.target = t.pos; }
+        Vector3 to = Vector3Subtract(t.target, t.pos);
+        float d = Vector3Length(to);
+        if (d < 3.0f) t.target = PickSpot(w, hypotf(t.pos.x - w.pos.x, t.pos.z - w.pos.z) > 100.0f ? w.pos : t.pos, 15.0f, 45.0f, 1.5f, 6.0f);
+        else t.vel = Vector3Lerp(t.vel, Vector3Scale(to, 0.45f / d), 1.0f - expf(-dt * 0.5f));
+        t.pos = Vector3Add(t.pos, Vector3Scale(t.vel, dt));
+        float floorY = fmaxf(w.ground.at(t.pos.x, t.pos.z), ObstacleTop(w, t.pos.x, t.pos.z)) + 0.8f;
+        if (t.pos.y < floorY) t.pos.y = floorY;
+        if (t.pos.y > -0.8f) t.pos.y = -0.8f;
+        float sp = Vector3Length(t.vel);
+        if (sp > 0.02f) {
+            t.yaw  += WrapPi(atan2f(t.vel.x, t.vel.z) - t.yaw) * (1.0f - expf(-dt * 1.5f));
+            t.pitch = Lerp(t.pitch, asinf(Clamp(t.vel.y / sp, -0.4f, 0.4f)), 1.0f - expf(-dt * 1.5f));
+        }
+    }
+    // Crabs wander slowly over the bottom; ones that end up far away reappear somewhere around you
+    for (Walker& c : w.walkers) {
+        if (hypotf(c.pos.x - w.pos.x, c.pos.z - w.pos.z) > 140.0f) {
+            for (int tries = 0; tries < 8; tries++) {
+                float a = RandRange(0, 2 * PI), d = RandRange(70.0f, 110.0f);
+                Vector3 p = { w.pos.x + cosf(a) * d, 0, w.pos.z + sinf(a) * d };
+                p.y = w.ground.at(p.x, p.z);
+                if (p.y < -40.0f) { c.pos = p; break; }
+            }
+        }
+        c.heading += sinf(w.time * 0.3f + c.seed) * 0.4f * dt;
+        Vector3 sideways = { cosf(c.heading), 0, -sinf(c.heading) };    // crabs walk sideways
+        float step = c.speed * dt * (sinf(w.time * 0.7f + c.seed) > -0.3f ? 1.0f : 0.0f);   // walk, pause, walk
+        float nx = c.pos.x + sideways.x * step, nz = c.pos.z + sideways.z * step;
+        float ny = w.ground.at(nx, nz);
+        if (ny < -40.0f) { c.pos = { nx, ny, nz }; } else c.heading += PI * 0.5f;   // turn back from the shallows
+    }
+    // Open-water gulls slowly follow you around
+    for (Bird& b : w.birds) {
+        if (!b.follow) continue;
+        float k = 1.0f - expf(-dt * 0.08f);
+        b.c.x += (w.pos.x - b.c.x) * k; b.c.z += (w.pos.z - b.c.z) * k;
+    }
+}
+
 static void BuildWorld(World& w, int loc) {
+    float keepYear = w.year;
     UnloadWorld(w);
+    w.year = keepYear;
     const OceanEnv& e = ENVS[loc];
     w.loc = loc;
     SetRandomSeed(1234 + loc);
@@ -1639,7 +2438,8 @@ static void BuildWorld(World& w, int loc) {
     std::vector<float> ax = WarpedAxis(400, TERRAIN_R, 0.06f);
     BuildTiledGrid(w.terrain, ax, ax,
                    [loc](float x, float z) { return TerrainMeshHeight(loc, x, z); },
-                   [loc](float x, float z, float h, float ny) { return TerrainColor(loc, x, z, h, ny); }, false);
+                   [loc](float x, float z, float h, float ny) { return TerrainColor(loc, x, z, h, ny); }, false, &w.ground.global.H);
+    w.ground.global.ax = ax; w.ground.global.az = ax;
     MakeWaves(e, w.waves, &w.waveAmp);
 
     if (loc == 0) {   // Great Barrier Reef: detailed islands, plants, animals, coral
@@ -1648,9 +2448,12 @@ static void BuildWorld(World& w, int loc) {
             float half = I.r * ISLAND_PATCH;
             int cells = (k == 0) ? 252 : 180;   // finest patch on the island next to you
             std::vector<float> px = UniformAxis(I.x - half, I.x + half, cells), pz = UniformAxis(I.z - half, I.z + half, cells);
+            TerrainGrid grid;
             BuildTiledGrid(w.islandPatches, px, pz,
                            [](float x, float z) { return LocationHeight(0, x, z); },
-                           [](float x, float z, float h, float ny) { return TerrainColor(0, x, z, h, ny); }, true);
+                           [](float x, float z, float h, float ny) { return TerrainColor(0, x, z, h, ny); }, true, &grid.H);
+            grid.ax = px; grid.az = pz;
+            w.ground.patches.push_back(grid);
         }
         BuildReefIslands(w);
         w.shoreTex = BuildShoreMap();
@@ -1720,6 +2523,7 @@ static void BuildWorld(World& w, int loc) {
     w.ripple.reset(0, 0);
     w.lookSkip = 3;
     UpdateCoralChunks(w, 1000);
+    SpawnLife(w);
 }
 
 static float WrapAxis(float p, float c, float half) {
@@ -1779,7 +2583,19 @@ static void UpdateOcean(World& w, Camera3D& cam, float dt) {
     // ---- Look around ----
     Vector2 md = GetMouseDelta();
     if (w.lookSkip > 0) { w.lookSkip--; md = { 0, 0 }; }
-    const float sens = 0.0025f;
+    // mouse wheel zooms in (narrower field of view); turning slows down while zoomed so you can aim
+    w.fovTarget = Clamp(w.fovTarget - GetMouseWheelMove() * 6.0f, 15.0f, 75.0f);
+    w.fov = Lerp(w.fov, w.fovTarget, 1.0f - expf(-dt * 10.0f));
+    cam.fovy = w.fov;
+    w.clock += dt;
+    // timeline: tap N / B for one year, hold to travel faster (it doesn't change the world yet)
+    float tdir = (IsKeyDown(KEY_N) ? 1.0f : 0.0f) - (IsKeyDown(KEY_B) ? 1.0f : 0.0f);
+    if (IsKeyPressed(KEY_N)) w.year += 1.0f;
+    if (IsKeyPressed(KEY_B)) w.year -= 1.0f;
+    if (tdir != 0.0f) { w.yearHold += dt; if (w.yearHold > 0.4f) w.year += tdir * 15.0f * dt; }
+    else { w.yearHold = 0.0f; w.year = roundf(w.year); }
+    w.year = Clamp(w.year, 1950.0f, 2100.0f);
+    const float sens = 0.0025f * (w.fov / 70.0f);
     w.yaw   -= md.x * sens;
     w.pitch  = Clamp(w.pitch - md.y * sens, -1.5f, 1.5f);
     Vector3 look = { sinf(w.yaw) * cosf(w.pitch), sinf(w.pitch), cosf(w.yaw) * cosf(w.pitch) };
@@ -1814,7 +2630,7 @@ static void UpdateOcean(World& w, Camera3D& cam, float dt) {
     float surf = Gerstner(w.waves, w.pos.x, w.pos.z, w.time, &wn).y + w.ripple.heightAt(w.pos.x, w.pos.z);
     float bob  = expf(-w.dive / 2.0f);
     float eye  = surf * bob + EYE - w.dive;
-    float ground = LocationHeight(w.loc, w.pos.x, w.pos.z) + 1.0f;
+    float ground = w.ground.at(w.pos.x, w.pos.z) + 1.0f;
     if (eye < ground) {                              // don't sink into the seabed
         w.dive = fmaxf(0.0f, w.dive - (ground - eye));
         eye = surf * expf(-w.dive / 2.0f) + EYE - w.dive;
@@ -1869,6 +2685,7 @@ static void UpdateOcean(World& w, Camera3D& cam, float dt) {
     cam.up       = w.up;
 
     UpdateCoralChunks(w, 1);
+    UpdateLife(w, dt);
 
     // ---- Particles ----
     float top = -(w.waveAmp + 0.6f);
@@ -1968,8 +2785,8 @@ static void BeginMode3DFar(Camera3D cam, float nearP, float farP, float aspect) 
 }
 
 struct OceanGfx {
-    Shader sky, world, water;
-    Material skyMat, worldMat, waterMat;
+    Shader sky, world, water, fish;
+    Material skyMat, worldMat, waterMat, fishMat;
     Mesh skyMesh;
     std::vector<Mesh> waterMesh;
     Texture2D dot, ray, whiteTex, rippleTex;
@@ -1990,6 +2807,7 @@ static void SetEnvUniforms(Shader s, const World& w, Vector3 camPos) {
     SetU3(s, "waterSurface", e.waterSurface);
     SetU3(s, "absorb", Vector3Scale(e.absorbRatio, 1.0f / e.clarity));
     SetU1(s, "camUnder", w.under ? 1.0f : 0.0f);
+    SetU3(s, "fishWag", { 0, 0, 0 });
     SetU1(s, "waveAmp", w.waveAmp);
     SetU1(s, "foamAmount", e.foam);
     SetU1(s, "surfaceAlpha", 0.3f);
@@ -2002,6 +2820,84 @@ static void SetEnvUniforms(Shader s, const World& w, Vector3 camPos) {
     }
     int loc = GetShaderLocation(s, "waves");
     if (loc >= 0) SetShaderValueV(s, loc, wv, SHADER_UNIFORM_VEC4, WAVE_COUNT);
+}
+
+// Approximate water temperature at a depth (metres) for each location
+static float WaterTemperature(int loc, float depth) {
+    if (loc == 0) return 27.4f - 0.035f * depth;                                     // warm, well-mixed tropical water
+    if (loc == 1) return 4.0f + 10.0f * expf(-depth / 120.0f);                       // ~14 °C at the top, ~4 °C down in the canyon
+    return -0.6f - 1.0f * expf(-depth / 60.0f) + 1.4f * expf(-powf((depth - 400.0f) / 250.0f, 2.0f));   // near-freezing, warmer Atlantic layer ~400 m
+}
+static const float AIR_TEMP[3]   = { 29.0f, 16.0f, -9.0f };    // °C, typical late-November air
+static const float FACING[3]     = { 0.0f, 270.0f, 180.0f };   // compass direction you face on arrival (0 = north)
+static const float START_HOUR[3] = { 12.0f, 12.0f, 12.0f };    // clock time when you arrive: noon everywhere
+
+// Triangle helper: raylib wants a fixed winding order, so fix it here
+static void Tri2(Vector2 a, Vector2 b, Vector2 c, Color col) {
+    if ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) > 0) std::swap(b, c);
+    DrawTriangle(a, b, c, col);
+}
+// Compass rose (north always up) with an arrow showing which way you are looking. heading: 0 = N, 90 = E
+static void DrawCompass(float cx, float cy, float r, float heading, int fontSize) {
+    Vector2 c = { cx, cy };
+    auto at = [&](float deg, float rad) {      // screen point at a compass bearing, 'rad' px from the centre
+        float a = deg * DEG2RAD;
+        return Vector2{ cx + sinf(a) * rad, cy - cosf(a) * rad };
+    };
+    DrawCircleV(c, r, Fade(BLACK, 0.35f));
+    DrawRing(c, r - 2.0f, r, 0.0f, 360.0f, 64, Fade(WHITE, 0.85f));
+    DrawRing(c, r * 0.62f, r * 0.62f + 1.0f, 0.0f, 360.0f, 48, Fade(WHITE, 0.35f));
+    for (int d = 0; d < 360; d += 15) {         // tick marks, longer at the 8 main directions
+        float len = (d % 90 == 0) ? 0.22f : (d % 45 == 0) ? 0.15f : 0.08f;
+        DrawLineEx(at((float)d, r - 2.0f), at((float)d, r * (1.0f - len)), d % 45 == 0 ? 2.0f : 1.0f, Fade(WHITE, 0.7f));
+    }
+    for (int d = 0; d < 360; d += 45) {         // faint star: long points N/E/S/W, short diagonals
+        float len = (d % 90 == 0) ? 0.78f : 0.48f;
+        Color sc = Fade(WHITE, d % 90 == 0 ? 0.22f : 0.14f);
+        Tri2(c, at(d - 9.0f, r * 0.16f), at((float)d, r * len), sc);
+        Tri2(c, at((float)d, r * len), at(d + 9.0f, r * 0.16f), Fade(sc, 0.6f));
+    }
+    const char* lbl[4] = { "N", "E", "S", "W" };
+    for (int i = 0; i < 4; i++) {               // letters just outside the ring
+        Vector2 p = at(i * 90.0f, r + fontSize * 0.75f);
+        int tw = MeasureText(lbl[i], fontSize);
+        DrawText(lbl[i], (int)(p.x - tw / 2.0f), (int)(p.y - fontSize / 2.0f), fontSize,
+                 i == 0 ? Color{ 255, 110, 90, 255 } : WHITE);
+    }
+    // the arrow: which way you're facing
+    Color arrow = { 150, 255, 250, 255 };
+    Vector2 tip = at(heading, r * 0.86f), tail = at(heading + 180.0f, r * 0.32f);
+    Vector2 l = at(heading - 90.0f, r * 0.13f), rr = at(heading + 90.0f, r * 0.13f);
+    Tri2(tip, l, c, arrow);
+    Tri2(tip, c, rr, Shade(arrow, 0.75f));
+    Tri2(c, l, tail, Fade(arrow, 0.45f));
+    Tri2(c, tail, rr, Fade(arrow, 0.35f));
+    DrawCircleV(c, r * 0.07f, WHITE);
+    const char* deg = TextFormat("%d°", (int)roundf(fmodf(fmodf(heading, 360.0f) + 360.0f, 360.0f)) % 360);
+    int dw = MeasureText(deg, fontSize);
+    DrawText(deg, (int)(cx - dw / 2.0f), (int)(cy + r + fontSize * 1.3f), fontSize, Fade(WHITE, 0.85f));
+}
+
+// Timeline from 1950 to 2100 with a red marker at the current year (N = forward, B = back). Display only for now.
+static void DrawTimeline(float cx, float y, float width, float year, int fs) {
+    const float Y0 = 1950.0f, Y1 = 2100.0f;
+    float x0 = cx - width / 2.0f, x1 = cx + width / 2.0f;
+    int lab = std::max(10, (int)(fs * 0.8f));
+    DrawRectangleRounded({ x0 - 14, y - fs - 10, width + 28, fs + lab + 30.0f }, 0.3f, 8, Fade(BLACK, 0.35f));
+    DrawLineEx({ x0, y }, { x1, y }, 2.0f, Fade(WHITE, 0.85f));
+    for (int yr = 1950; yr <= 2100; yr += 10) {
+        float x = Lerp(x0, x1, (yr - Y0) / (Y1 - Y0));
+        bool major = (yr % 50 == 0);
+        DrawLineEx({ x, y - (major ? 6.0f : 3.0f) }, { x, y + (major ? 6.0f : 3.0f) }, major ? 2.0f : 1.0f, Fade(WHITE, major ? 0.9f : 0.5f));
+        if (major) {
+            const char* t = TextFormat("%d", yr);
+            DrawText(t, (int)(x - MeasureText(t, lab) / 2.0f), (int)(y + 10), lab, Fade(WHITE, 0.8f));
+        }
+    }
+    float xr = Lerp(x0, x1, (Clamp(year, Y0, Y1) - Y0) / (Y1 - Y0));
+    DrawLineEx({ xr, y - 9 }, { xr, y + 9 }, 3.0f, RED);
+    const char* yt = TextFormat("%d", (int)floorf(year + 0.001f));
+    DrawText(yt, (int)(xr - MeasureText(yt, fs) / 2.0f), (int)(y - fs - 8), fs, RED);
 }
 
 static const char* FormatMetres(float m) {
@@ -2024,7 +2920,7 @@ static void DrawAnimals(const World& w, Camera3D cam, OceanGfx& g) {
         float x = c.base.x + c.seaward.x * s, z = c.base.z + c.seaward.z * s;
         float yaw = atan2f(c.seaward.x, c.seaward.z) + (ds < 0 ? PI : 0.0f);
         Matrix m = MatrixMultiply(MatrixMultiply(MatrixScale(1.1f, 1.1f, 1.1f), MatrixRotateY(yaw)),
-                                  MatrixTranslate(x, ReefHeight(x, z) - 0.05f, z));
+                                  MatrixTranslate(x, w.ground.at(x, z) - 0.05f, z));
         DrawMesh(w.turtleMesh, g.worldMat, m);
     }
     for (const Critter& c : w.crabs) {          // scuttle sideways along the waterline
@@ -2033,7 +2929,41 @@ static void DrawAnimals(const World& w, Camera3D cam, OceanGfx& g) {
         float s = sinf(t * 0.9f + c.seed) * 1.8f + sinf(t * 2.7f + c.seed * 3.0f) * 0.3f;
         float x = c.base.x + along.x * s, z = c.base.z + along.z * s;
         Matrix m = MatrixMultiply(MatrixMultiply(MatrixScale(1.6f, 1.6f, 1.6f), MatrixRotateY(atan2f(c.seaward.x, c.seaward.z))),
-                                  MatrixTranslate(x, ReefHeight(x, z), z));
+                                  MatrixTranslate(x, w.ground.at(x, z), z));
+        DrawMesh(w.crabMesh, g.worldMat, m);
+    }
+    for (const SeaTurtle& t : w.swimmers) {     // turtles swimming over the reef
+        if (Vector3Distance(t.pos, cam.position) > 120.0f) continue;
+        float roll = 0.08f * sinf(w.time * 0.8f + t.seed);
+        Matrix m = MatrixMultiply(MatrixMultiply(MatrixScale(1.3f, 1.3f, 1.3f),
+                                  MatrixMultiply(MatrixMultiply(MatrixRotateZ(roll), MatrixRotateX(-t.pitch)), MatrixRotateY(t.yaw))),
+                                  MatrixTranslate(t.pos.x, t.pos.y, t.pos.z));
+        DrawMesh(w.turtleMesh, g.worldMat, m);
+    }
+    // Fish: every fish of one species is drawn in a single (instanced) call
+    static std::vector<Matrix> batch[64];
+    Vector3 fwd = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
+    for (int sp = 0; sp < FISH_SPECIES; sp++) batch[sp].clear();
+    for (const Fish& f : w.fish) {
+        Vector3 to = Vector3Subtract(f.pos, cam.position);
+        float dist = Vector3Length(to);
+        if (dist > 110.0f + f.len * 15.0f) continue;                        // big animals can be seen from further away
+        if (Vector3DotProduct(to, fwd) < -f.len * 2.0f) continue;          // behind you
+        int sp = w.schools[f.school].sp;
+        FishShape sh = FISH[sp].shape;
+        Matrix m = MatrixMultiply(MatrixMultiply(MatrixScale(f.len, f.len, f.len),
+                                  MatrixMultiply(MatrixRotateX(-f.pitch), MatrixRotateY(f.yaw))),
+                                  MatrixTranslate(f.pos.x, f.pos.y, f.pos.z));
+        m.m3 = f.phase;                                                     // tail beat, read by WORLD_VS_INSTANCED
+        m.m7 = sh == BODY_SHARK ? 0.07f : sh == BODY_SQUID ? 0.10f : sh == BODY_JELLY ? 0.06f : 0.11f;
+        batch[sp].push_back(m);
+    }
+    for (int sp = 0; sp < FISH_SPECIES; sp++)
+        if (!batch[sp].empty()) DrawMeshInstanced(w.fishMesh[sp], g.fishMat, batch[sp].data(), (int)batch[sp].size());
+    for (const Walker& c : w.walkers) {         // crabs on the deep seafloor
+        if (Vector3Distance(c.pos, cam.position) > 110.0f) continue;
+        Matrix m = MatrixMultiply(MatrixMultiply(MatrixScale(2.2f, 2.2f, 2.2f), MatrixRotateY(c.heading)),
+                                  MatrixTranslate(c.pos.x, c.pos.y, c.pos.z));
         DrawMesh(w.crabMesh, g.worldMat, m);
     }
     for (const Bird& b : w.birds) {             // seabirds circling the islands
@@ -2058,6 +2988,7 @@ static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh)
 
     SetEnvUniforms(g.sky, w, cam.position);
     SetEnvUniforms(g.world, w, cam.position);
+    SetEnvUniforms(g.fish, w, cam.position);
     SetEnvUniforms(g.water, w, cam.position);
     g.waterMat.maps[MATERIAL_MAP_DIFFUSE].texture  = w.shoreTex.id > 0 ? w.shoreTex : g.whiteTex;
     UpdateTexture(g.rippleTex, w.ripple.cur.data());
@@ -2087,7 +3018,7 @@ static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh)
         rlDisableBackfaceCulling();
         for (const Mesh& m : w.vegetation) DrawMesh(m, g.worldMat, MatrixIdentity());
         for (const CoralChunk& c : w.chunks) if (c.mesh.vertexCount > 0) DrawMesh(c.mesh, g.worldMat, MatrixIdentity());
-        if (w.loc == 0) DrawAnimals(w, cam, g);
+        DrawAnimals(w, cam, g);
         for (size_t i = 0; i < w.bergs.size(); i++)
             DrawMesh(w.bergs[i], g.worldMat, MatrixTranslate(w.bergPos[i].x, 0, w.bergPos[i].z));
         for (const Floe& f : w.floes) {
@@ -2175,8 +3106,21 @@ static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh)
         ? TextFormat("Depth: %s    Seafloor: %s below you", FormatMetres(-w.pos.y), FormatMetres(fmaxf(w.pos.y - seabed, 0.0f)))
         : TextFormat("Seafloor: %s below the surface", FormatMetres(fmaxf(-seabed, 0.0f)));
     DrawText(depthTxt, 24, 24 + big + 8, small, Fade(WHITE, 0.9f));
-    const char* help = "Mouse: look    WASD: swim    Shift: faster    Ctrl: dive    Space: rise    Esc: back";
+    // Conditions panel (all locations)
+    float depthNow = w.under ? fmaxf(-w.pos.y, 0.0f) : 0.0f;
+    float hours = fmodf(START_HOUR[w.loc] + w.clock / 3600.0f, 24.0f);
+    int hh = (int)hours, mm = (int)((hours - hh) * 60.0f);
+    const char* info[3] = {
+        TextFormat("Temperature: water %.1f°C   air %.0f°C", WaterTemperature(w.loc, depthNow), AIR_TEMP[w.loc]),
+        TextFormat("Time of day: %02d:%02d", hh, mm),
+        TextFormat("Active fish: %d", (int)w.fish.size()),
+    };
+    for (int i = 0; i < 3; i++) DrawText(info[i], 24, 24 + big + 8 + (small + 6) * (i + 1), small, Fade(WHITE, 0.9f));
+    const char* help = "Mouse: look    Wheel: zoom    WASD: swim    Shift: faster    Ctrl: dive    Space: rise    N / B: time travel    Esc: back";
     DrawText(help, (sw - MeasureText(help, small)) / 2, sh - small - 20, small, Fade(WHITE, 0.8f));
+    float cr = sh / 22.0f, cy = cr + small * 1.7f + 10.0f;                 // leave room above for the "N"
+    DrawCompass(sw / 2.0f, cy, cr, FACING[w.loc] - w.yaw * RAD2DEG, small);
+    DrawTimeline(sw / 2.0f, cy + cr + small * 2.3f + small + 18.0f, sh * 0.45f, w.year, small);
     DrawFPS(sw - 100, 10);
 }
 
@@ -2241,6 +3185,13 @@ int main() {
                                 { GLSL_COMMON, GLSL_GERSTNER, GLSL_SHORE, GLSL_RIPPLE, WATER_FS }, "Water");
     gfx.skyMat   = LoadMaterialDefault(); gfx.skyMat.shader   = gfx.sky;
     gfx.worldMat = LoadMaterialDefault(); gfx.worldMat.shader = gfx.world;
+    gfx.fish     = LoadShaderParts({ WORLD_VS_INSTANCED }, { GLSL_COMMON, WORLD_FS }, "Fish");
+#if RAYLIB_VERSION_MAJOR >= 6     // raylib 6 moved where the per-instance matrix is hooked up
+    gfx.fish.locs[SHADER_LOC_VERTEX_INSTANCETRANSFORM] = GetShaderLocationAttrib(gfx.fish, "instanceTransform");
+#else
+    gfx.fish.locs[SHADER_LOC_MATRIX_MODEL] = GetShaderLocationAttrib(gfx.fish, "instanceTransform");
+#endif
+    gfx.fishMat  = LoadMaterialDefault(); gfx.fishMat.shader  = gfx.fish;
     gfx.waterMat = LoadMaterialDefault(); gfx.waterMat.shader = gfx.water;
     gfx.whiteTex = gfx.waterMat.maps[MATERIAL_MAP_DIFFUSE].texture;
     gfx.skyMesh  = GenMeshSphere(1.0f, 24, 32);
@@ -2252,6 +3203,7 @@ int main() {
     gfx.ray = MakeRayTexture();
     gfx.scene     = LoadRenderTexture(screenWidth, screenHeight);
     gfx.sceneCopy = LoadRenderTexture(screenWidth, screenHeight);
+    SetTextureFilter(gfx.sceneCopy.texture, TEXTURE_FILTER_BILINEAR);   // smooth refraction instead of pixel jumps
     Image rippleImg = { MemAlloc(RippleSim::N * RippleSim::N * sizeof(float)), RippleSim::N, RippleSim::N, 1, PIXELFORMAT_UNCOMPRESSED_R32 };
     gfx.rippleTex = LoadTextureFromImage(rippleImg);
     UnloadImage(rippleImg);
@@ -2491,6 +3443,8 @@ int main() {
     UnloadShader(gfx.sky);
     UnloadShader(gfx.world);
     UnloadShader(gfx.water);
+    UnloadShader(gfx.fish);
+    MemFree(gfx.fishMat.maps);
     MemFree(gfx.skyMat.maps);
     MemFree(gfx.worldMat.maps);
     MemFree(gfx.waterMat.maps);
