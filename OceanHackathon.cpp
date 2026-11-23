@@ -7,6 +7,8 @@
 #include <vector>
 #include <functional>
 #include <algorithm>
+#include <unordered_set>
+#include <unordered_map>
 #include "raylib.h"
 #include "raymath.h"
 #include "rlgl.h"
@@ -340,6 +342,11 @@ static Color Shade(Color c, float k) {
 }
 // Vertex alpha is used as "how much this vertex sways" (0 = rigid). See WORLD_VS.
 static Color WithSway(Color c, float sway) { c.a = (unsigned char)(255.0f * (1.0f - Clamp(sway, 0.0f, 1.0f))); return c; }
+// Sway for tall seaweed: t = 0 at the bottom .. 1 at the top. Uses the "big sway" band so the top swings metres.
+static Color WithTallSway(Color c, float t) {
+    t = Clamp(t, 0.0f, 1.0f);
+    return WithSway(c, t < 0.1f ? t * 9.5f : 0.9605f + 0.0395f * (t - 0.1f) / 0.9f);   // 0.9605 = first step of the big-sway band, so there is no kink
+}
 
 static Color TerrainColor(int loc, float x, float z, float h, float ny) {
     float n  = Fbm2(x * 0.02f + 11.0f, z * 0.02f + 5.0f, 3);   // small patches
@@ -593,7 +600,9 @@ void main() {
     if (sway > 0.001) {
         vec3 w0 = (matModel * vec4(p, 1.0)).xyz;
         float ph = w0.x*0.31 + w0.z*0.23;
-        p += vec3(sin(time*1.4 + ph) + 0.5*sin(time*2.3 + ph*1.7), 0.0, cos(time*1.1 + ph*1.3)) * sway * 0.3;
+        // 0 .. 0.95 = normal sway (up to 0.3 m); 0.96 .. 1 = tall seaweed, swinging up to ~3.5 m at the top
+        float amp = 0.3 * sway + 80.0 * max(sway - 0.96, 0.0);
+        p += vec3(sin(time*1.4 + ph) + 0.5*sin(time*2.3 + ph*1.7), 0.0, cos(time*1.1 + ph*1.3)) * amp;
     }
     vPos    = (matModel * vec4(p, 1.0)).xyz;
     vNormal = normalize((matNormal * vec4(vertexNormal, 0.0)).xyz);
@@ -1191,40 +1200,48 @@ static void AddDomeCoral(MeshBuilder& mb, Rng& rng, Vector3 base, float r, Color
     AddBlob(mb, rng, Vector3Subtract(base, Vector3Scale(UP, 0.05f * r)), { r, r * rng.r(0.6f, 0.9f), r }, 3, 8, col, 0.12f, 0.08f, true, true);
 }
 
-// Giant kelp (Monterey): stalks rise from a holdfast on the bottom to the surface and spread out as a floating canopy
-static void AddKelp(MeshBuilder& mb, Rng& rng, Vector3 base) {
-    float height = -0.4f - base.y;               // reach just under the surface
+// Giant kelp (Monterey): stalks rise from a holdfast on the bottom. If they reach the surface they spread out
+// as a floating canopy. maxHeight lets them stop short - the deep-canyon kelp is 100-500 m tall (fantasy-sized:
+// real giant kelp tops out around 45-60 m).
+static void AddKelp(MeshBuilder& mb, Rng& rng, Vector3 base, float maxHeight = 1e9f) {
+    float water = -0.4f - base.y;                // distance up to just under the surface
+    float height = fminf(water, maxHeight);
     if (height < 3.0f) return;
-    AddBlob(mb, rng, base, { 0.35f, 0.2f, 0.35f }, 2, 5, ToColor({ 0.32f, 0.26f, 0.12f }), 0.3f, 0.2f, true);   // holdfast
+    bool canopy = height >= water - 0.01f;
+    float segLen = fmaxf(2.5f, height / 40.0f);  // very tall kelp is built from longer pieces...
+    float k = segLen / 2.5f;                     // ...with bigger blades and thicker stalks
+    float sw = 0.05f * powf(k, 0.7f);
+    AddBlob(mb, rng, base, Vector3Scale({ 0.35f, 0.2f, 0.35f }, sqrtf(k)), 2, 5, ToColor({ 0.32f, 0.26f, 0.12f }), 0.3f, 0.2f, true);   // holdfast
     int n = rng.i(2, 4);
     for (int st = 0; st < n; st++) {
         float ang = rng.r(0, 2.0f * PI);
         Vector3 drift = { cosf(ang), 0, sinf(ang) };           // the current bends it a little
         Vector3 side = Vector3Normalize(Vector3CrossProduct(UP, drift));
-        int segs = std::max(3, (int)(height / 2.5f));
+        float lean = fminf(height * 0.12f, 25.0f);
+        int segs = std::max(3, (int)(height / segLen));
         Vector3 prev = Vector3Add(base, { rng.r(-0.2f, 0.2f), 0.1f, rng.r(-0.2f, 0.2f) });
         float wPrev = 0.0f;
-        for (int i = 1; i <= segs + 2; i++) {                   // the last two pieces lie along the surface
+        for (int i = 1; i <= segs + (canopy ? 2 : 0); i++) {   // the last two pieces lie along the surface
             Vector3 p;
             if (i <= segs) {
                 float t = (float)i / segs;
-                p = Vector3Add(base, Vector3Add(Vector3Scale(UP, height * t), Vector3Scale(drift, height * 0.12f * t * t)));
+                p = Vector3Add(base, Vector3Add(Vector3Scale(UP, height * t), Vector3Scale(drift, lean * t * t)));
             } else {
-                p = Vector3Add(prev, Vector3Scale(drift, rng.r(1.5f, 2.5f)));
+                p = Vector3Add(prev, Vector3Scale(drift, rng.r(1.5f, 2.5f) * k));
                 p.y = -0.4f;
             }
             float wCur = fminf(1.0f, (float)i / segs);
-            Color stalkA = WithSway(ToColor({ 0.42f, 0.34f, 0.12f }), wPrev), stalkB = WithSway(ToColor({ 0.42f, 0.34f, 0.12f }), wCur);
-            Vector3 a0 = Vector3Add(prev, Vector3Scale(side, 0.05f)), a1 = Vector3Subtract(prev, Vector3Scale(side, 0.05f));
-            Vector3 b0 = Vector3Add(p, Vector3Scale(side, 0.05f)),    b1 = Vector3Subtract(p, Vector3Scale(side, 0.05f));
+            Color stalkA = WithTallSway(ToColor({ 0.42f, 0.34f, 0.12f }), wPrev), stalkB = WithTallSway(ToColor({ 0.42f, 0.34f, 0.12f }), wCur);
+            Vector3 a0 = Vector3Add(prev, Vector3Scale(side, sw)), a1 = Vector3Subtract(prev, Vector3Scale(side, sw));
+            Vector3 b0 = Vector3Add(p, Vector3Scale(side, sw)),    b1 = Vector3Subtract(p, Vector3Scale(side, sw));
             mb.tri(a0, a1, b1, stalkA, stalkA, stalkB, drift);
             mb.tri(a0, b1, b0, stalkA, stalkB, stalkB, drift);
             // a long golden-brown blade on alternating sides
             float sg = (i % 2) ? 1.0f : -1.0f;
             Vector3 bdir = Vector3Normalize(Vector3Add(Vector3Scale(side, sg), Vector3Scale(UP, i <= segs ? 0.6f : 0.0f)));
-            Vector3 tip = Vector3Add(p, Vector3Scale(bdir, rng.r(0.9f, 1.4f)));
-            Vector3 mid = Vector3Lerp(p, tip, 0.4f), wv = Vector3Scale(drift, rng.r(0.12f, 0.2f));
-            Color bl = WithSway(ToColor(Mix3({ 0.62f, 0.50f, 0.16f }, { 0.50f, 0.42f, 0.12f }, rng.f())), wCur);
+            Vector3 tip = Vector3Add(p, Vector3Scale(bdir, rng.r(0.9f, 1.4f) * k));
+            Vector3 mid = Vector3Lerp(p, tip, 0.4f), wv = Vector3Scale(drift, rng.r(0.12f, 0.2f) * k);
+            Color bl = WithTallSway(ToColor(Mix3({ 0.62f, 0.50f, 0.16f }, { 0.50f, 0.42f, 0.12f }, rng.f())), wCur);
             mb.tri(p, Vector3Add(mid, wv), tip, bl, UP);
             mb.tri(p, tip, Vector3Subtract(mid, wv), Shade(bl, 0.85f), UP);
             prev = p; wPrev = wCur;
@@ -1239,18 +1256,20 @@ static void AddSargassum(MeshBuilder& mb, Rng& rng, Vector3 base, float h) {
         Vector3 lean = { cosf(ang) * rng.r(0.1f, 0.3f), 0, sinf(ang) * rng.r(0.1f, 0.3f) };
         Vector3 side = Vector3Normalize(Vector3CrossProduct(UP, { cosf(ang), 0, sinf(ang) }));
         float fh = h * rng.r(0.6f, 1.0f);
-        int segs = std::max(3, (int)(fh / 0.5f));
+        float segLen = fmaxf(0.5f, fh / 30.0f), leaf = sqrtf(segLen / 0.5f);   // tall fronds use longer pieces and bigger leaves
+        int segs = std::max(3, (int)(fh / segLen));
         Vector3 prev = base;
         for (int i = 1; i <= segs; i++) {
             float t = (float)i / segs, t0 = (float)(i - 1) / segs;
             Vector3 p = Vector3Add(base, Vector3Add(Vector3Scale(UP, fh * t), Vector3Scale(lean, fh * t * t)));
-            Color c0 = WithSway(ToColor({ 0.40f, 0.36f, 0.14f }), t0), c1 = WithSway(ToColor({ 0.40f, 0.36f, 0.14f }), t);
-            mb.tri(Vector3Add(prev, Vector3Scale(side, 0.025f)), Vector3Subtract(prev, Vector3Scale(side, 0.025f)), p, c0, c0, c1, lean);
-            float sg = (i % 2) ? 1.0f : -1.0f;               // small leaves along the stem
-            Vector3 leafTip = Vector3Add(p, Vector3Add(Vector3Scale(side, sg * 0.22f), Vector3Scale(UP, 0.12f)));
-            Color lc = WithSway(ToColor(Mix3({ 0.58f, 0.52f, 0.18f }, { 0.45f, 0.42f, 0.14f }, rng.f())), t);
-            mb.tri(p, Vector3Add(Vector3Lerp(p, leafTip, 0.5f), { 0, 0.06f, 0 }), leafTip, lc, UP);
-            mb.tri(p, leafTip, Vector3Add(Vector3Lerp(p, leafTip, 0.5f), { 0, -0.06f, 0 }), Shade(lc, 0.85f), UP);
+            Color c0 = WithTallSway(ToColor({ 0.40f, 0.36f, 0.14f }), t0), c1 = WithTallSway(ToColor({ 0.40f, 0.36f, 0.14f }), t);
+            float stem = 0.025f * leaf;
+            mb.tri(Vector3Add(prev, Vector3Scale(side, stem)), Vector3Subtract(prev, Vector3Scale(side, stem)), p, c0, c0, c1, lean);
+            float sg = (i % 2) ? 1.0f : -1.0f;               // leaves along the stem
+            Vector3 leafTip = Vector3Add(p, Vector3Add(Vector3Scale(side, sg * 0.22f * leaf), Vector3Scale(UP, 0.12f * leaf)));
+            Color lc = WithTallSway(ToColor(Mix3({ 0.58f, 0.52f, 0.18f }, { 0.45f, 0.42f, 0.14f }, rng.f())), t);
+            mb.tri(p, Vector3Add(Vector3Lerp(p, leafTip, 0.5f), { 0, 0.06f * leaf, 0 }), leafTip, lc, UP);
+            mb.tri(p, leafTip, Vector3Add(Vector3Lerp(p, leafTip, 0.5f), { 0, -0.06f * leaf, 0 }), Shade(lc, 0.85f), UP);
             prev = p;
         }
     }
@@ -1260,11 +1279,10 @@ struct Obstacle { float x, z, r, top; };
 static const float CORAL_SCALE = 5.0f;   // overall coral size (1 = the original size)
 
 // One cluster arranged like the sketch: rounded shapes at the back, the three main shapes in front, fillers around
-static void AddCoralCluster(MeshBuilder& mb, Rng& rng, const GroundSampler& gs, float cx, float cz, float h0,
-                            std::vector<Obstacle>& obs) {
+// S (its size) is picked by the caller, so the far, low-detail version can be the same size in the same place.
+static void AddCoralCluster(MeshBuilder& mb, Rng& rng, const GroundSampler& gs, float cx, float cz, float h0, float S,
+                            std::vector<Obstacle>* obs) {
     const float maxY = -0.8f;                        // keep every piece under the surface
-    float S = fminf(rng.r(0.7f, 1.7f) * CORAL_SCALE, (maxY - h0) / 2.6f);
-    if (S < 0.35f) return;
     auto groundAt = [&gs](float x, float z) { return gs.at(x, z) - 0.15f; };
     float back = rng.r(0, 2.0f * PI);                // which side is the "back" of the cluster
     Vector3 bdir = { cosf(back), 0, sinf(back) };
@@ -1303,7 +1321,7 @@ static void AddCoralCluster(MeshBuilder& mb, Rng& rng, const GroundSampler& gs, 
         float bx = cx + cosf(a) * off, bz = cz + sinf(a) * off;
         AddDomeCoral(mb, rng, { bx, groundAt(bx, bz), bz }, rng.r(0.15f, 0.35f) * S, CoralColor(rng));
     }
-    obs.push_back({ cx, cz, 1.25f * S, topY });
+    if (obs) obs->push_back({ cx, cz, 1.25f * S, topY });
 }
 
 // ---------------- ISLAND PLANTS ----------------
@@ -1744,11 +1762,25 @@ struct Walker { Vector3 pos; float heading, speed, seed; };   // crabs walking a
 struct Particle { Vector3 p, v; float life, maxLife, size, seed; };
 struct Floe { float x, z, scale, rot; };
 struct CoralChunk { int cx, cz; Mesh mesh; std::vector<Obstacle> obs; };
+struct FarTile {                   // low-detail seabed life for a 200 x 200 m square (see UpdateFarTiles)
+    int tx, tz;
+    Mesh merged;                   // the whole tile in one mesh
+    std::vector<Mesh> sub;         // the same split into its 25 chunks (only for tiles close to you)
+    bool split;
+    int level;                     // 0 = everything, 1 / 2 = only things bigger than 1 m / 2 m (for far-away tiles)
+    Vector3 centre; float radius;  // bounding sphere, to skip tiles that are off screen
+};
 struct Bird { Vector3 c; float R, alt, speed, a0, seed; bool follow; };   // follow = gull that drifts along with you
 struct Critter { Vector3 base; Vector3 seaward; float seed; };
 
 static const float CHUNK = 40.0f;          // coral is built in 40 m squares around you
 static const int   CHUNK_RANGE = 3;        // ... this many squares in every direction
+static int ChunkRange(int loc) { return loc == 1 ? 5 : CHUNK_RANGE; }   // Monterey: further, for the giant kelp
+static const int   TILE_CHUNKS = 5;        // far seabed tiles are 5 x 5 chunks = 200 x 200 m
+static const float TILE = CHUNK * TILE_CHUNKS;
+static const float VIEW_DIST = 2000.0f;    // everything is drawn out to 2 km
+static const float FAR_MIN_SIZE[3] = { 0.0f, 1.0f, 2.0f };   // far tiles: smallest object kept at each level...
+static const float FAR_LEVEL_DIST[2] = { 600.0f, 1200.0f };  // ...and where the levels start (each about 1.5 pixels)
 static const float SHORE_EXTENT = 5000.0f; // shore map covers -5000..5000 m
 static const float EYE = 2.2f;             // eye height above the waves when floating
 
@@ -1826,6 +1858,8 @@ struct World {
     int loc = -1;
     std::vector<Mesh> terrain, islandPatches, vegetation;
     std::vector<CoralChunk> chunks;
+    std::vector<FarTile> tiles;                   // low-detail seabed life out to 2 km
+    std::unordered_set<long long> tileKeys;
     Texture2D shoreTex = {};
     std::vector<Mesh> bergs;
     std::vector<Vector3> bergPos;
@@ -1866,9 +1900,11 @@ static float Rand01() { return GetRandomValue(0, 100000) / 100000.0f; }
 static float RandRange(float a, float b) { return a + (b - a) * Rand01(); }
 
 static void UnloadMeshes(std::vector<Mesh>& v) { for (Mesh& m : v) UnloadMesh(m); v.clear(); }
+static void UnloadFarTile(FarTile& t);
 static void UnloadWorld(World& w) {
     UnloadMeshes(w.terrain); UnloadMeshes(w.islandPatches); UnloadMeshes(w.vegetation); UnloadMeshes(w.bergs); UnloadMeshes(w.fishMesh);
     for (CoralChunk& c : w.chunks) if (c.mesh.vertexCount > 0) UnloadMesh(c.mesh);
+    for (FarTile& t : w.tiles) UnloadFarTile(t);
     Mesh* ms[] = { &w.floeMesh, &w.turtleMesh, &w.crabMesh, &w.birdBody, &w.birdWing };
     for (Mesh* m : ms) if (m->vertexCount > 0) UnloadMesh(*m);
     if (w.shoreTex.id > 0) UnloadTexture(w.shoreTex);
@@ -1969,139 +2005,317 @@ static void AddSeaCucumber(MeshBuilder& mb, Rng& rng, Vector3 c, float len, Colo
     }
 }
 
-// Fills one 40 x 40 m chunk of deep seafloor (anything deeper than 40 m)
-static void AddDeepGarden(MeshBuilder& mb, Rng& rng, int loc, const GroundSampler& gs, float x0, float z0, std::vector<Obstacle>& obs) {
-    const float MIN_DEPTH = 40.0f;
+// ---------------- Far, low-detail versions (seen from about 200 m out to 2 km) ----------------
+// Each is a handful of big triangles with the same place, size and colours as the full-detail object.
+static void FarSpire(MeshBuilder& mb, Vector3 base, float h, float r, Color col, float maxY = -0.8f) {   // 3-sided cone
+    float top = fminf(base.y + h, maxY);
+    if (top - base.y < 0.2f) return;
+    Vector3 tip = { base.x, top, base.z };
+    Color c0 = Shade(col, 0.75f);
+    for (int k = 0; k < 3; k++) {
+        float a0 = 2.0944f * k, a1 = 2.0944f * (k + 1);
+        Vector3 p0 = { base.x + cosf(a0) * r, base.y - 0.1f, base.z + sinf(a0) * r };
+        Vector3 p1 = { base.x + cosf(a1) * r, base.y - 0.1f, base.z + sinf(a1) * r };
+        mb.tri(p0, p1, tip, c0, c0, col, Vector3Subtract(Vector3Lerp(p0, p1, 0.5f), base));
+    }
+}
+static void FarLump(MeshBuilder& mb, Vector3 c, float r, float h, Color col, float maxY = -0.8f) {    // rounded mound
+    h = fminf(h, maxY - c.y);
+    if (h < 0.1f) return;
+    const int SIDES = 5;
+    Vector3 top = { c.x, c.y + h, c.z }, ring[SIDES];
+    for (int k = 0; k < SIDES; k++) {
+        float a = 2.0f * PI * k / SIDES;
+        ring[k] = { c.x + cosf(a) * r, c.y + h * 0.45f, c.z + sinf(a) * r };
+    }
+    for (int k = 0; k < SIDES; k++) {
+        Vector3 a = ring[k], b = ring[(k + 1) % SIDES];
+        Vector3 a0 = { c.x + (a.x - c.x) * 0.85f, c.y - 0.15f, c.z + (a.z - c.z) * 0.85f };
+        Vector3 b0 = { c.x + (b.x - c.x) * 0.85f, c.y - 0.15f, c.z + (b.z - c.z) * 0.85f };
+        mb.triIn(a, b, top, col, c);                      // cap
+        mb.triIn(a0, b0, b, Shade(col, 0.85f), { c.x, c.y + h * 0.3f, c.z });   // skirt down to the ground
+        mb.triIn(a0, b, a, Shade(col, 0.85f), { c.x, c.y + h * 0.3f, c.z });
+    }
+}
+// Kelp: two crossed ribbons that follow the same curve and sway the same way as the real stalks
+static void FarKelp(MeshBuilder& mb, Rng& rng, Vector3 base, float maxHeight) {
+    float water = -0.4f - base.y, height = fminf(water, maxHeight);
+    if (height < 3.0f) return;
+    bool canopy = height >= water - 0.01f;
+    float k = fmaxf(2.5f, height / 40.0f) / 2.5f;
+    float ang = rng.r(0, 2.0f * PI), lean = fminf(height * 0.12f, 25.0f), wd = 0.9f * sqrtf(k) + 0.4f;
+    Vector3 drift = { cosf(ang), 0, sinf(ang) };
+    Color col = ToColor(Mix3({ 0.58f, 0.47f, 0.15f }, { 0.48f, 0.40f, 0.12f }, rng.f()));
+    int segs = height > 60.0f ? 8 : 4;
+    for (int rib = 0; rib < 2; rib++) {
+        Vector3 side = rib == 0 ? Vector3{ -drift.z, 0, drift.x } : drift;
+        for (int i = 0; i < segs; i++) {
+            float t0 = (float)i / segs, t1 = (float)(i + 1) / segs;
+            Vector3 p0 = Vector3Add(base, Vector3Add(Vector3Scale(UP, height * t0), Vector3Scale(drift, lean * t0 * t0)));
+            Vector3 p1 = Vector3Add(base, Vector3Add(Vector3Scale(UP, height * t1), Vector3Scale(drift, lean * t1 * t1)));
+            float w0 = wd * (i == 0 ? 0.4f : 1.0f);
+            Color c0 = WithTallSway(Shade(col, 0.8f + 0.2f * t0), t0), c1 = WithTallSway(Shade(col, 0.8f + 0.2f * t1), t1);
+            Vector3 a0 = Vector3Add(p0, Vector3Scale(side, w0)), a1 = Vector3Subtract(p0, Vector3Scale(side, w0));
+            Vector3 b0 = Vector3Add(p1, Vector3Scale(side, wd)), b1 = Vector3Subtract(p1, Vector3Scale(side, wd));
+            Vector3 n = Vector3CrossProduct(side, UP);
+            mb.tri(a0, a1, b1, c0, c0, c1, n);
+            mb.tri(a0, b1, b0, c0, c1, c1, n);
+        }
+    }
+    if (canopy) {                                         // the mat of fronds floating at the surface
+        Vector3 top = Vector3Add(base, Vector3Add(Vector3Scale(UP, height), Vector3Scale(drift, lean)));
+        top.y = -0.4f;
+        Vector3 side = { -drift.z, 0, drift.x }, far = Vector3Add(top, Vector3Scale(drift, 4.5f * k));
+        Color cc = WithTallSway(col, 1.0f);
+        mb.tri(Vector3Add(top, Vector3Scale(side, 1.2f * k)), Vector3Subtract(top, Vector3Scale(side, 1.2f * k)), far, cc, UP);
+    }
+}
+// Sargassum: three fronds, each a bent strip
+static void FarSargassum(MeshBuilder& mb, Rng& rng, Vector3 base, float h) {
+    Color col = ToColor({ 0.50f, 0.45f, 0.16f });
+    for (int fr = 0; fr < 3; fr++) {
+        float ang = rng.r(0, 2.0f * PI), fh = h * rng.r(0.7f, 1.0f);
+        Vector3 lean = { cosf(ang) * 0.2f, 0, sinf(ang) * 0.2f }, side = { -sinf(ang) * 0.45f, 0, cosf(ang) * 0.45f };
+        Vector3 mid = Vector3Add(base, Vector3Add(Vector3Scale(UP, fh * 0.5f), Vector3Scale(lean, fh * 0.25f)));
+        Vector3 tip = Vector3Add(base, Vector3Add(Vector3Scale(UP, fh), Vector3Scale(lean, fh)));
+        Color c0 = WithTallSway(Shade(col, 0.8f), 0.0f), c1 = WithTallSway(col, 0.5f), c2 = WithTallSway(Shade(col, 1.1f), 1.0f);
+        Vector3 n = { cosf(ang), 0, sinf(ang) };
+        mb.tri(Vector3Add(base, side), Vector3Subtract(base, side), Vector3Subtract(mid, side), c0, c0, c1, n);
+        mb.tri(Vector3Add(base, side), Vector3Subtract(mid, side), Vector3Add(mid, side), c0, c1, c1, n);
+        mb.tri(Vector3Add(mid, side), Vector3Subtract(mid, side), tip, c1, c1, c2, n);
+    }
+}
+static void FarCoralCluster(MeshBuilder& mb, Rng& rng, const GroundSampler& gs, float cx, float cz, float S) {
+    float back = rng.r(0, 2.0f * PI);
+    Vector3 bdir = { cosf(back), 0, sinf(back) };
+    FarLump(mb, { cx + bdir.x * 0.4f * S, gs.at(cx + bdir.x * 0.4f * S, cz + bdir.z * 0.4f * S), cz + bdir.z * 0.4f * S },
+            0.9f * S, 0.9f * S, PastelColor(rng));
+    for (int i = 0; i < 2; i++) {                        // the vase / branching corals standing up out of it
+        float a = back + (i == 0 ? 0.7f : -0.7f), off = 0.5f * S;
+        float bx = cx + cosf(a) * off, bz = cz + sinf(a) * off;
+        FarSpire(mb, { bx, gs.at(bx, bz), bz }, 1.4f * S, 0.35f * S, CoralColor(rng));
+    }
+    float bx = cx - bdir.x * 0.6f * S, bz = cz - bdir.z * 0.6f * S;   // tube coral in front
+    FarLump(mb, { bx, gs.at(bx, bz), bz }, 0.4f * S, 0.9f * S, CoralColor(rng));
+}
+
+// ---------------- One 40 x 40 m chunk of seabed life ----------------
+// Every object's place and size come from a random stream of its own kind, and its shape from its own seed.
+// So the full-detail chunk (near you) and the low-detail far version put the same things in the same places.
+// far = build the low-detail version (small things like seagrass and sea stars are left out).
+// minSize (far only) = also leave out anything smaller than this many metres: from far enough away it would be
+// smaller than a pixel and just flicker.
+enum DeepKind { DK_BUBBLEGUM, DK_BAMBOO, DK_SPONGE, DK_ANEMONE, DK_SOFT };
+static void AddDeepGarden(MeshBuilder& mb, int loc, const GroundSampler& gs, int cx, int cz, bool far, float minSize, std::vector<Obstacle>* obs) {
+    const float MIN_DEPTH = 40.0f;                        // anything deeper than 40 m
     const int CELLS = 6;
     const float CELL = CHUNK / CELLS;
+    float x0 = cx * CHUNK, z0 = cz * CHUNK;
+    Rng rng(HashCell(cx, cz) ^ 0x2A11u);
     for (int j = 0; j < CELLS; j++)                       // corals, sponges and anemones grow in patchy "gardens"
         for (int i = 0; i < CELLS; i++) {
             float x = x0 + (i + rng.r(0.15f, 0.85f)) * CELL, z = z0 + (j + rng.r(0.15f, 0.85f)) * CELL;
+            float t = rng.f(), roll = rng.f(), u = rng.f();
+            uint32_t seed = rng.next();
             float h = gs.at(x, z) - 0.05f;
             float garden = SmoothStepF(0.45f, 0.62f, Fbm2(x * 0.02f + 13.0f, z * 0.02f + 71.0f, 3));
-            float t = rng.f(), roll = rng.f();
             if (-h < MIN_DEPTH || roll > 0.15f + 0.75f * garden) continue;
-            Vector3 b = { x, h, z };
+            DeepKind kind;
             float size;
             if (loc == 1) {      // Monterey canyon
-                if (t < 0.25f)      { size = rng.r(1.5f, 3.5f); AddBubblegumCoral(mb, rng, b, size); }
-                else if (t < 0.45f) { size = rng.r(1.5f, 3.0f); AddBambooCoral(mb, rng, b, size); }
-                else if (t < 0.65f) { size = rng.r(0.6f, 1.6f); AddSponge(mb, rng, b, size); }
-                else if (t < 0.85f) { size = rng.r(0.3f, 0.8f); AddAnemone(mb, rng, b, size); }
-                else                { size = rng.r(0.4f, 0.9f); AddSoftCoral(mb, rng, b, size); }
+                if (t < 0.25f)      { kind = DK_BUBBLEGUM; size = Lerp(1.5f, 3.5f, u); }
+                else if (t < 0.45f) { kind = DK_BAMBOO;    size = Lerp(1.5f, 3.0f, u); }
+                else if (t < 0.65f) { kind = DK_SPONGE;    size = Lerp(0.6f, 1.6f, u); }
+                else if (t < 0.85f) { kind = DK_ANEMONE;   size = Lerp(0.3f, 0.8f, u); }
+                else                { kind = DK_SOFT;      size = Lerp(0.4f, 0.9f, u); }
             } else {             // Arctic
-                if (t < 0.30f)      { size = rng.r(0.4f, 0.9f); AddSoftCoral(mb, rng, b, size); }
-                else if (t < 0.55f) { size = rng.r(0.6f, 1.6f); AddSponge(mb, rng, b, size); }
-                else if (t < 0.75f) { size = rng.r(0.3f, 0.8f); AddAnemone(mb, rng, b, size); }
-                else if (t < 0.92f) { size = rng.r(1.5f, 3.0f); AddBubblegumCoral(mb, rng, b, size); }
-                else                { size = rng.r(1.2f, 2.5f); AddBambooCoral(mb, rng, b, size); }
+                if (t < 0.30f)      { kind = DK_SOFT;      size = Lerp(0.4f, 0.9f, u); }
+                else if (t < 0.55f) { kind = DK_SPONGE;    size = Lerp(0.6f, 1.6f, u); }
+                else if (t < 0.75f) { kind = DK_ANEMONE;   size = Lerp(0.3f, 0.8f, u); }
+                else if (t < 0.92f) { kind = DK_BUBBLEGUM; size = Lerp(1.5f, 3.0f, u); }
+                else                { kind = DK_BAMBOO;    size = Lerp(1.2f, 2.5f, u); }
             }
-            if (size > 1.0f) obs.push_back({ x, z, size * 0.5f, h + size });
+            if (far && size * (kind == DK_ANEMONE ? 1.3f : 1.0f) < minSize) continue;
+            Vector3 b = { x, h, z };
+            Rng ir(seed);
+            if (!far) {
+                switch (kind) {
+                    case DK_BUBBLEGUM: AddBubblegumCoral(mb, ir, b, size); break;
+                    case DK_BAMBOO:    AddBambooCoral(mb, ir, b, size); break;
+                    case DK_SPONGE:    AddSponge(mb, ir, b, size); break;
+                    case DK_ANEMONE:   AddAnemone(mb, ir, b, size); break;
+                    case DK_SOFT:      AddSoftCoral(mb, ir, b, size); break;
+                }
+            } else {             // the first random number of each builder is its colour, so the colours match
+                switch (kind) {
+                    case DK_BUBBLEGUM: FarSpire(mb, b, size * 1.1f, size * 0.45f, ToColor(Mix3({ 0.95f, 0.42f, 0.52f }, { 0.85f, 0.25f, 0.30f }, ir.f())), -5.0f); break;
+                    case DK_BAMBOO:    FarSpire(mb, b, size * 1.2f, size * 0.25f, ToColor(Mix3({ 0.93f, 0.90f, 0.82f }, { 0.85f, 0.80f, 0.68f }, ir.f())), -5.0f); break;
+                    case DK_SPONGE:    FarLump(mb, b, size * 0.32f, size, ToColor(Mix3({ 0.92f, 0.88f, 0.72f }, { 0.95f, 0.80f, 0.55f }, ir.f())), -5.0f); break;
+                    case DK_ANEMONE:   FarLump(mb, b, size * 0.4f, size * 1.3f, ir.f() < 0.6f ? ToColor({ 0.95f, 0.94f, 0.90f }) : ToColor({ 1.0f, 0.60f, 0.35f }), -5.0f); break;
+                    case DK_SOFT:      FarLump(mb, b, size * 0.4f, size, ToColor(Mix3({ 0.92f, 0.35f, 0.38f }, { 1.0f, 0.55f, 0.55f }, ir.f())), -5.0f); break;
+                }
+            }
+            if (obs && size > 1.0f) obs->push_back({ x, z, size * 0.5f, h + size });
         }
+    Rng pr(HashCell(cx, cz) ^ 0x3B22u);
     for (int k = 0; k < 25; k++) {                        // sea pens on the soft mud between the gardens
-        float x = x0 + rng.f() * CHUNK, z = z0 + rng.f() * CHUNK;
+        float x = x0 + pr.f() * CHUNK, z = z0 + pr.f() * CHUNK;
+        float roll = pr.f(), size = pr.r(0.6f, 2.0f);
+        uint32_t seed = pr.next();
         float m = SmoothStepF(0.48f, 0.6f, Fbm2(x * 0.03f + 5.0f, z * 0.03f + 44.0f, 3));
-        float roll = rng.f(), h = gs.at(x, z) - 0.05f;
+        float h = gs.at(x, z) - 0.05f;
         if (-h < MIN_DEPTH || roll > m) continue;
-        AddSeaPen(mb, rng, { x, h, z }, rng.r(0.6f, 2.0f));
+        Rng ir(seed);
+        if (!far) AddSeaPen(mb, ir, { x, h, z }, size);
+        else if (size > fmaxf(1.0f, minSize)) {
+            static const Vector3 pal[3] = { { 1.0f, 0.55f, 0.25f }, { 0.95f, 0.92f, 0.85f }, { 0.62f, 0.38f, 0.72f } };
+            FarSpire(mb, { x, h, z }, size, size * 0.15f, ToColor(pal[ir.i(0, 2)]), -5.0f);
+        }
     }
+    Rng br(HashCell(cx, cz) ^ 0x4C33u);
     for (int k = 0; k < 45; k++) {                        // things lying on the bottom
-        float x = x0 + rng.f() * CHUNK, z = z0 + rng.f() * CHUNK;
-        float h = gs.at(x, z), t = rng.f();
+        float x = x0 + br.f() * CHUNK, z = z0 + br.f() * CHUNK, t = br.f();
+        uint32_t seed = br.next();
+        float h = gs.at(x, z);
         if (-h < MIN_DEPTH) continue;
         Vector3 c = { x, h, z };
+        Rng ir(seed);
         if (t < 0.25f) {                                  // sea stars
+            if (far) continue;
             static const Vector3 starCol[4] = { { 1.0f, 0.45f, 0.15f }, { 0.85f, 0.20f, 0.20f }, { 0.60f, 0.30f, 0.65f }, { 0.95f, 0.70f, 0.30f } };
-            AddSeaStar(mb, rng, c, rng.r(0.15f, 0.35f), ToColor(starCol[rng.i(0, 3)]));
+            float r = ir.r(0.15f, 0.35f);
+            Color col = ToColor(starCol[ir.i(0, 3)]);
+            AddSeaStar(mb, ir, c, r, col);
         } else if (t < (loc == 2 ? 0.60f : 0.40f)) {      // brittle stars (they carpet the Arctic bottom)
-            AddSeaStar(mb, rng, c, rng.r(0.15f, 0.3f), ToColor(Mix3({ 0.62f, 0.58f, 0.52f }, { 0.75f, 0.60f, 0.55f }, rng.f())), 5, 0.08f);
+            if (far) continue;
+            float r = ir.r(0.15f, 0.3f);
+            Color col = ToColor(Mix3({ 0.62f, 0.58f, 0.52f }, { 0.75f, 0.60f, 0.55f }, ir.f()));
+            AddSeaStar(mb, ir, c, r, col, 5, 0.08f);
         } else if (t < 0.72f) {
-            AddUrchin(mb, rng, c, rng.r(0.08f, 0.15f));
+            if (far) continue;
+            AddUrchin(mb, ir, c, ir.r(0.08f, 0.15f));
         } else if (t < 0.88f) {
-            AddSeaCucumber(mb, rng, c, rng.r(0.3f, 0.55f), loc == 1 ? ToColor({ 0.95f, 0.70f, 0.75f }) : ToColor({ 0.80f, 0.50f, 0.30f }));
+            if (far) continue;
+            float len = ir.r(0.3f, 0.55f);
+            AddSeaCucumber(mb, ir, c, len, loc == 1 ? ToColor({ 0.95f, 0.70f, 0.75f }) : ToColor({ 0.80f, 0.50f, 0.30f }));
         } else {                                          // rocks (in the Arctic: stones dropped by melting icebergs)
-            AddBlob(mb, rng, c, { rng.r(0.3f, 0.9f), rng.r(0.2f, 0.5f), rng.r(0.3f, 0.9f) }, 3, 6, ToColor(Mix3({ 0.42f, 0.40f, 0.38f }, { 0.30f, 0.30f, 0.32f }, rng.f())), 0.3f, 0.15f);
+            Vector3 rad = { ir.r(0.3f, 0.9f), ir.r(0.2f, 0.5f), ir.r(0.3f, 0.9f) };
+            Color col = ToColor(Mix3({ 0.42f, 0.40f, 0.38f }, { 0.30f, 0.30f, 0.32f }, ir.f()));
+            if (!far) AddBlob(mb, ir, c, rad, 3, 6, col, 0.3f, 0.15f);
+            else if (rad.x + rad.z >= minSize) FarLump(mb, c, 0.5f * (rad.x + rad.z), rad.y, col, -5.0f);
         }
     }
 }
 
-static CoralChunk BuildSeabedChunk(int loc, const GroundSampler& gs, int cx, int cz) {
-    CoralChunk ch = {};
-    ch.cx = cx; ch.cz = cz;
-    Rng rng(HashCell(cx, cz));
-    MeshBuilder mb;
+static void FillSeabedChunk(MeshBuilder& mb, int loc, const GroundSampler& gs, int cx, int cz, bool far, float minSize, std::vector<Obstacle>* obs) {
     float x0 = cx * CHUNK, z0 = cz * CHUNK;
-
     if (loc == 1) {   // Monterey: kelp forests. Kelp needs sunlight, so it only grows on the shallow shelf (4-35 m)
         const int CELLS = 8;
         const float CELL = CHUNK / CELLS;
+        Rng rng(HashCell(cx, cz) ^ 0x1D44u);
         for (int j = 0; j < CELLS; j++)
             for (int i = 0; i < CELLS; i++) {
                 float x = x0 + (i + rng.r(0.15f, 0.85f)) * CELL, z = z0 + (j + rng.r(0.15f, 0.85f)) * CELL;
+                float roll = rng.f(), tall = rng.r(100.0f, 500.0f);
+                uint32_t seed = rng.next();
                 float h = gs.at(x, z);
                 float m = SmoothStepF(0.40f, 0.55f, Fbm2(x * 0.008f + 7.0f, z * 0.008f - 3.0f, 3));
-                if (-h < 4.0f || -h > 35.0f || rng.f() > 0.75f * m) continue;
-                AddKelp(mb, rng, { x, h - 0.05f, z });
+                if (-h < 4.0f) continue;
+                float maxH;
+                if (-h <= 35.0f) { if (roll >= 0.75f * m) continue; maxH = 1e9f; }   // shelf: up to the surface
+                else             { if (roll >= 0.12f * m) continue; maxH = tall; }   // deep: 100-500 m giants
+                Rng ir(seed);
+                if (far) FarKelp(mb, ir, { x, h - 0.05f, z }, maxH);
+                else     AddKelp(mb, ir, { x, h - 0.05f, z }, maxH);
             }
     }
     if (loc == 1 || loc == 2) {   // deep-sea gardens on the canyon floor / Arctic bottom
-        AddDeepGarden(mb, rng, loc, gs, x0, z0, ch.obs);
-        if (!mb.empty()) ch.mesh = mb.build();
-        return ch;
+        AddDeepGarden(mb, loc, gs, cx, cz, far, minSize, obs);
+        return;
     }
 
     const int CELLS = 3;                         // big coral clusters on a jittered ~13 m grid
     const float CELL = CHUNK / CELLS;
+    Rng cr(HashCell(cx, cz) ^ 0x5E55u);
     for (int j = 0; j < CELLS; j++)
         for (int i = 0; i < CELLS; i++) {
-            float x = x0 + (i + rng.r(0.2f, 0.8f)) * CELL, z = z0 + (j + rng.r(0.2f, 0.8f)) * CELL;
+            float x = x0 + (i + cr.r(0.2f, 0.8f)) * CELL, z = z0 + (j + cr.r(0.2f, 0.8f)) * CELL;
+            float roll = cr.f(), sz = cr.r(0.7f, 1.7f);
+            uint32_t seed = cr.next();
             float h = gs.at(x, z);
-            if (h > -2.2f) { rng.f(); continue; }
-            if (rng.f() > 0.85f * ReefCoralDensity(x, z)) continue;
-            AddCoralCluster(mb, rng, gs, x, z, h, ch.obs);
+            if (h > -2.2f || roll > 0.85f * ReefCoralDensity(x, z)) continue;
+            float S = fminf(sz * CORAL_SCALE, (-0.8f - h) / 2.6f);
+            if (S < 0.35f || (far && 2.5f * S < minSize)) continue;
+            Rng ir(seed);
+            if (far) FarCoralCluster(mb, ir, gs, x, z, S);
+            else     AddCoralCluster(mb, ir, gs, x, z, h, S, obs);
         }
+    Rng sr(HashCell(cx, cz) ^ 0x6F66u);
     for (int k = 0; k < 14; k++) {   // single corals scattered over the sand
-        float x = x0 + rng.f() * CHUNK, z = z0 + rng.f() * CHUNK, h = gs.at(x, z) - 0.1f;
-        if (h > -2.0f || rng.f() > 0.15f + 0.5f * ReefCoralDensity(x, z)) continue;
-        Color c = CoralColor(rng);
-        float t = rng.f(), room = -0.8f - h;
+        float x = x0 + sr.f() * CHUNK, z = z0 + sr.f() * CHUNK;
+        float roll = sr.f(), t = sr.f(), sz = sr.f();
+        uint32_t seed = sr.next();
+        float h = gs.at(x, z) - 0.1f;
+        if (h > -2.0f || roll > 0.15f + 0.5f * ReefCoralDensity(x, z)) continue;
+        Rng ir(seed);
+        Color c = CoralColor(ir);
+        float room = -0.8f - h;
         if (t < 0.45f) {
-            float r = fminf(rng.r(0.2f, 0.45f) * CORAL_SCALE, room);
-            AddDomeCoral(mb, rng, { x, h, z }, r, c);
-            ch.obs.push_back({ x, z, r, h + 0.8f * r });
+            float r = fminf(Lerp(0.2f, 0.45f, sz) * CORAL_SCALE, room);
+            if (far) { if (2.0f * r >= minSize) FarLump(mb, { x, h, z }, r, 0.8f * r, c); }
+            else { AddDomeCoral(mb, ir, { x, h, z }, r, c); if (obs) obs->push_back({ x, z, r, h + 0.8f * r }); }
         } else if (t < 0.75f) {
-            float len = fminf(rng.r(0.25f, 0.4f) * CORAL_SCALE, room / 2.5f);
-            AddBranch(mb, rng, { x, h - 0.05f, z }, UP, len, 0.06f * CORAL_SCALE, 2, c, Shade(c, 1.25f), -0.8f);
-            ch.obs.push_back({ x, z, len * 1.2f, fminf(h + 2.5f * len, -0.8f) });
+            float len = fminf(Lerp(0.25f, 0.4f, sz) * CORAL_SCALE, room / 2.5f);
+            if (far) { if (2.5f * len >= minSize) FarSpire(mb, { x, h, z }, 2.5f * len, 0.7f * len, c); }
+            else {
+                AddBranch(mb, ir, { x, h - 0.05f, z }, UP, len, 0.06f * CORAL_SCALE, 2, c, Shade(c, 1.25f), -0.8f);
+                if (obs) obs->push_back({ x, z, len * 1.2f, fminf(h + 2.5f * len, -0.8f) });
+            }
         } else {
-            float S = fminf(rng.r(0.4f, 0.7f) * CORAL_SCALE, room);
-            AddTubeCoral(mb, rng, { x, h, z }, S, c, -0.8f);
-            ch.obs.push_back({ x, z, 0.5f * S, h + S });
+            float S = fminf(Lerp(0.4f, 0.7f, sz) * CORAL_SCALE, room);
+            if (far) { if (S >= minSize) FarLump(mb, { x, h, z }, 0.5f * S, S, c); }
+            else { AddTubeCoral(mb, ir, { x, h, z }, S, c, -0.8f); if (obs) obs->push_back({ x, z, 0.5f * S, h + S }); }
         }
     }
-    for (int k = 0; k < 700; k++) {  // seagrass meadows
-        float x = x0 + rng.f() * CHUNK, z = z0 + rng.f() * CHUNK;
-        float g = ReefSeagrassMask(x, z) * (1.0f - 0.8f * ReefCoralDensity(x, z));
-        if (rng.f() > g) continue;
-        float h = gs.at(x, z);
-        if (h > -1.0f) continue;
-        Color col = ToColor(Mix3({ 0.25f, 0.55f, 0.22f }, { 0.45f, 0.70f, 0.30f }, rng.f()));
-        int n = rng.i(3, 6);
-        for (int b = 0; b < n; b++) {
-            float a = rng.r(0, 2.0f * PI);
-            float bx = x + rng.r(-0.3f, 0.3f), bz = z + rng.r(-0.3f, 0.3f);
-            Vector3 base = { bx, gs.at(bx, bz) - 0.05f, bz };
-            AddBlade(mb, base, fminf(rng.r(0.4f, 1.1f), -h - 0.5f), rng.r(0.03f, 0.06f), { cosf(a), 0, sinf(a) }, col);
+    if (!far) {                      // seagrass meadows (too fine to see from far away; the sand there is tinted green)
+        Rng gr(HashCell(cx, cz) ^ 0x7A77u);
+        for (int k = 0; k < 700; k++) {
+            float x = x0 + gr.f() * CHUNK, z = z0 + gr.f() * CHUNK;
+            float g = ReefSeagrassMask(x, z) * (1.0f - 0.8f * ReefCoralDensity(x, z));
+            if (gr.f() > g) continue;
+            float h = gs.at(x, z);
+            if (h > -1.0f) continue;
+            Color col = ToColor(Mix3({ 0.25f, 0.55f, 0.22f }, { 0.45f, 0.70f, 0.30f }, gr.f()));
+            int n = gr.i(3, 6);
+            for (int b = 0; b < n; b++) {
+                float a = gr.r(0, 2.0f * PI);
+                float bx = x + gr.r(-0.3f, 0.3f), bz = z + gr.r(-0.3f, 0.3f);
+                Vector3 base = { bx, gs.at(bx, bz) - 0.05f, bz };
+                AddBlade(mb, base, fminf(gr.r(0.4f, 1.1f), -h - 0.5f), gr.r(0.03f, 0.06f), { cosf(a), 0, sinf(a) }, col);
+            }
         }
     }
+    Rng qr(HashCell(cx, cz) ^ 0x8B88u);
     for (int k = 0; k < 30; k++) {   // patches of tall seaweed on the sandy lagoon floor
-        float x = x0 + rng.f() * CHUNK, z = z0 + rng.f() * CHUNK;
+        float x = x0 + qr.f() * CHUNK, z = z0 + qr.f() * CHUNK;
+        float roll = qr.f(), hh = qr.r(6.0f, 25.0f);
+        uint32_t seed = qr.next();
         float m = SmoothStepF(0.52f, 0.64f, Fbm2(x * 0.015f + 90.0f, z * 0.015f + 11.0f, 3)) * (1.0f - ReefCoralDensity(x, z));
-        if (rng.f() > m) continue;
+        if (roll > m) continue;
         float h = gs.at(x, z);
         if (h > -2.5f) continue;
-        AddSargassum(mb, rng, { x, h - 0.05f, z }, fminf(rng.r(1.5f, 4.0f), -h - 1.0f));
+        Rng ir(seed);
+        Vector3 base = { x, h - 0.05f, z };
+        float height = fminf(hh, -h - 0.8f);                // up to just under the surface
+        if (far) FarSargassum(mb, ir, base, height);
+        else     AddSargassum(mb, ir, base, height);
     }
+}
+static CoralChunk BuildSeabedChunk(int loc, const GroundSampler& gs, int cx, int cz) {
+    CoralChunk ch = {};
+    ch.cx = cx; ch.cz = cz;
+    MeshBuilder mb;
+    FillSeabedChunk(mb, loc, gs, cx, cz, false, 0.0f, &ch.obs);
     if (!mb.empty()) ch.mesh = mb.build();
     return ch;
 }
@@ -2115,17 +2329,18 @@ static void UpdateCoralChunks(World& w, int maxBuild) {
     int ccx = (int)floorf(w.pos.x / CHUNK), ccz = (int)floorf(w.pos.z / CHUNK);
     for (size_t i = 0; i < w.chunks.size();) {
         CoralChunk& c = w.chunks[i];
-        if (abs(c.cx - ccx) > CHUNK_RANGE + 1 || abs(c.cz - ccz) > CHUNK_RANGE + 1) {
+        if (abs(c.cx - ccx) > ChunkRange(w.loc) + 1 || abs(c.cz - ccz) > ChunkRange(w.loc) + 1) {
             if (c.mesh.vertexCount > 0) UnloadMesh(c.mesh);
             w.chunks[i] = w.chunks.back();
             w.chunks.pop_back();
         } else i++;
     }
-    float lim = (CHUNK_RANGE + 0.5f) * (CHUNK_RANGE + 0.5f);
+    int R = ChunkRange(w.loc);
+    float lim = (R + 0.5f) * (R + 0.5f);
     for (int built = 0; built < maxBuild; built++) {
         int bx = 0, bz = 0; float best = 1e9f;
-        for (int dz = -CHUNK_RANGE; dz <= CHUNK_RANGE; dz++)
-            for (int dx = -CHUNK_RANGE; dx <= CHUNK_RANGE; dx++) {
+        for (int dz = -R; dz <= R; dz++)
+            for (int dx = -R; dx <= R; dx++) {
                 float d2 = (float)(dx * dx + dz * dz);
                 if (d2 > lim || d2 >= best || HasChunk(w, ccx + dx, ccz + dz)) continue;
                 best = d2; bx = ccx + dx; bz = ccz + dz;
@@ -2135,6 +2350,101 @@ static void UpdateCoralChunks(World& w, int maxBuild) {
     }
 }
 
+// ---------------- Far seabed: 200 m tiles, out to 2 km ----------------
+// Out past the full-detail chunks, the seabed life is drawn from 200 x 200 m tiles of low-detail objects,
+// one draw call per tile. A tile close to you is also kept as 25 separate chunk meshes, so each 40 m square
+// can switch to full detail on its own once its full-detail chunk is built - nothing ever blinks out.
+static long long CellKey(int x, int z) { return ((long long)x << 32) ^ (long long)(uint32_t)z; }
+static int FloorDiv(int a, int b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
+static float TileDist(const World& w, int tx, int tz) {    // flat distance from you to the nearest point of a tile
+    float x0 = tx * TILE, z0 = tz * TILE;
+    float dx = fmaxf(fmaxf(x0 - w.pos.x, w.pos.x - (x0 + TILE)), 0.0f);
+    float dz = fmaxf(fmaxf(z0 - w.pos.z, w.pos.z - (z0 + TILE)), 0.0f);
+    return hypotf(dx, dz);
+}
+static float SplitDist(int loc) { return (ChunkRange(loc) + 0.5f) * CHUNK + 30.0f; }   // just past the full-detail chunks
+static void SplitFarTile(int loc, const GroundSampler& gs, FarTile& t) {
+    t.split = true;
+    if (t.merged.vertexCount == 0) return;               // nothing in it
+    t.sub.assign(TILE_CHUNKS * TILE_CHUNKS, Mesh{});
+    for (int j = 0; j < TILE_CHUNKS; j++)
+        for (int i = 0; i < TILE_CHUNKS; i++) {
+            MeshBuilder mb;
+            FillSeabedChunk(mb, loc, gs, t.tx * TILE_CHUNKS + i, t.tz * TILE_CHUNKS + j, true, 0.0f, nullptr);
+            if (!mb.empty()) t.sub[j * TILE_CHUNKS + i] = mb.build();
+        }
+}
+static void UnsplitFarTile(FarTile& t) {
+    for (Mesh& m : t.sub) if (m.vertexCount > 0) UnloadMesh(m);
+    t.sub.clear();
+    t.split = false;
+}
+static int FarLevel(float d) { return d < FAR_LEVEL_DIST[0] ? 0 : d < FAR_LEVEL_DIST[1] ? 1 : 2; }
+static FarTile BuildFarTile(int loc, const GroundSampler& gs, int tx, int tz, int level) {
+    FarTile t = {};
+    t.tx = tx; t.tz = tz; t.level = level;
+    MeshBuilder mb;
+    for (int j = 0; j < TILE_CHUNKS; j++)
+        for (int i = 0; i < TILE_CHUNKS; i++) FillSeabedChunk(mb, loc, gs, tx * TILE_CHUNKS + i, tz * TILE_CHUNKS + j, true, FAR_MIN_SIZE[level], nullptr);
+    if (!mb.empty()) {
+        Vector3 lo = mb.P[0], hi = mb.P[0];
+        for (const Vector3& p : mb.P) { lo = Vector3Min(lo, p); hi = Vector3Max(hi, p); }
+        t.centre = Vector3Scale(Vector3Add(lo, hi), 0.5f);
+        t.radius = 0.5f * Vector3Distance(lo, hi) + 4.0f;   // + room for the sway
+        t.merged = mb.build();
+    }
+    return t;
+}
+static void UnloadFarTile(FarTile& t) {
+    UnsplitFarTile(t);
+    if (t.merged.vertexCount > 0) UnloadMesh(t.merged);
+    t.merged = Mesh{};
+}
+// Builds the nearest missing tiles (up to maxBuild per call), drops ones out past 2 km
+static void UpdateFarTiles(World& w, int maxBuild) {
+    float splitIn = SplitDist(w.loc), splitOut = splitIn + 60.0f;
+    int rebuilt = 0;
+    for (size_t i = 0; i < w.tiles.size();) {
+        FarTile& t = w.tiles[i];
+        float d = TileDist(w, t.tx, t.tz);
+        if (d > VIEW_DIST + 250.0f) {
+            w.tileKeys.erase(CellKey(t.tx, t.tz));
+            UnloadFarTile(t);
+            w.tiles[i] = w.tiles.back();
+            w.tiles.pop_back();
+            continue;
+        }
+        int want = FarLevel(d), wantAway = FarLevel(d - 100.0f);      // 100 m of slack so tiles don't flip back and forth
+        if (want < t.level || wantAway > t.level) {                   // rebuild with more (or less) detail
+            if (rebuilt < maxBuild) {
+                bool wasSplit = t.split;
+                UnloadFarTile(t);
+                t = BuildFarTile(w.loc, w.ground, t.tx, t.tz, want);
+                if (wasSplit) SplitFarTile(w.loc, w.ground, t);
+                rebuilt++;
+            }
+        }
+        if (!t.split && d < splitIn) SplitFarTile(w.loc, w.ground, t);
+        else if (t.split && d > splitOut) UnsplitFarTile(t);
+        i++;
+    }
+    int ptx = (int)floorf(w.pos.x / TILE), ptz = (int)floorf(w.pos.z / TILE);
+    int R = (int)ceilf(VIEW_DIST / TILE) + 1;
+    for (int built = 0; built < maxBuild; built++) {
+        int bx = 0, bz = 0; float best = 1e9f;
+        for (int dz = -R; dz <= R; dz++)
+            for (int dx = -R; dx <= R; dx++) {
+                float d = TileDist(w, ptx + dx, ptz + dz);
+                if (d > VIEW_DIST || d >= best || w.tileKeys.count(CellKey(ptx + dx, ptz + dz))) continue;
+                best = d; bx = ptx + dx; bz = ptz + dz;
+            }
+        if (best > 1e8f) break;
+        FarTile t = BuildFarTile(w.loc, w.ground, bx, bz, FarLevel(best));
+        if (best < splitIn) SplitFarTile(w.loc, w.ground, t);
+        w.tiles.push_back(t);
+        w.tileKeys.insert(CellKey(bx, bz));
+    }
+}
 // ---------------- Islands: plants + animals ----------------
 // Walks out from the island centre along angle 'a' to the first point at beach height
 static bool FindBeachSpot(const ReefIsland& I, float a, float lo, float hi, Vector3* out, Vector3* seaward) {
@@ -2272,6 +2582,19 @@ static Vector3 PickSpot(const World& w, Vector3 around, float rMin, float rMax, 
     return p;
 }
 static float WrapPi(float a) { while (a > PI) a -= 2 * PI; while (a < -PI) a += 2 * PI; return a; }
+// How far from you an animal of this length lives (and is drawn): about 200 m for small fish, 2 km for monsters.
+// Past that it would be smaller than a pixel anyway.
+static float LifeRange(float len) { return Clamp(140.0f + 150.0f * len, 140.0f, VIEW_DIST); }
+static float SpeciesRange(const FishSpecies& S) { return LifeRange(S.lenMax * (S.lenMax < 1.2f ? FISH_SIZE_SCALE : 1.0f)); }
+// A spot near the edge of an animal's range, roughly ahead of where you're going - so a fish that drifted
+// too far away comes back from the distance and swims into view, instead of appearing next to you.
+static Vector3 AheadSpot(const World& w, float R, float hMin, float hMax, bool fromSurface) {
+    Vector3 dir = { w.vel.x, 0, w.vel.z };
+    if (Vector3Length(dir) < 0.5f) dir = { sinf(w.yaw), 0, cosf(w.yaw) };
+    float a = atan2f(dir.z, dir.x) + RandRange(-1.2f, 1.2f), d = RandRange(0.75f, 0.9f) * R;
+    return PickSpot(w, { w.pos.x + cosf(a) * d, 0, w.pos.z + sinf(a) * d }, 0.0f, 0.08f * R, hMin, hMax, fromSurface);
+}
+static const float TURTLE_RANGE = 300.0f, WALKER_RANGE = 250.0f;
 
 static void SpawnLife(World& w) {
     for (int sp = 0; sp < FISH_SPECIES; sp++) w.fishMesh.push_back(BuildFishMesh(FISH[sp], 900 + sp));
@@ -2280,10 +2603,12 @@ static void SpawnLife(World& w) {
         if (S.loc != w.loc) continue;
         float sizeScale = S.lenMax < 1.2f ? FISH_SIZE_SCALE : 1.0f;
         int schools = S.lenMax < 3.0f ? S.schools * FISH_COUNT_SCALE : S.schools;
+        float range = SpeciesRange(S);
+        schools *= (int)Clamp(roundf(range / 250.0f), 1.0f, 4.0f);   // big animals roam a bigger area, so there are more of them
         for (int k = 0; k < schools; k++) {
             FishSchool sc = {};
             sc.sp = sp;
-            sc.pos = PickSpot(w, w.pos, 8.0f, 90.0f, S.hMin, S.hMax, S.fromSurface);
+            sc.pos = PickSpot(w, w.pos, 8.0f, range < 400.0f ? 90.0f : 0.9f * range, S.hMin, S.hMax, S.fromSurface);
             sc.target = sc.pos;
             sc.speed = S.speed * RandRange(0.6f, 1.0f);
             float avgLen = 0.5f * (S.lenMin + S.lenMax) * sizeScale;
@@ -2304,8 +2629,8 @@ static void SpawnLife(World& w) {
     }
     if (w.loc == 1 || w.loc == 2) {  // crabs on the deep bottom: Tanner/box crabs in Monterey, snow crabs in the Arctic
         if (w.crabMesh.vertexCount == 0) w.crabMesh = BuildCrabMesh();
-        for (int i = 0; i < 40; i++) {
-            float a = RandRange(0, 2 * PI), d = RandRange(5.0f, 90.0f);
+        for (int i = 0; i < 80; i++) {
+            float a = RandRange(0, 2 * PI), d = RandRange(5.0f, i < 40 ? 90.0f : 0.9f * WALKER_RANGE);
             Vector3 p = { w.pos.x + cosf(a) * d, 0, w.pos.z + sinf(a) * d };
             p.y = w.ground.at(p.x, p.z);
             if (p.y > -40.0f) continue;
@@ -2313,9 +2638,9 @@ static void SpawnLife(World& w) {
         }
     }
     if (w.loc != 0) return;
-    for (int i = 0; i < 8; i++) {   // green sea turtles cruising over the reef
+    for (int i = 0; i < 16; i++) {  // green sea turtles cruising over the reef
         SeaTurtle t = {};
-        t.pos = PickSpot(w, w.pos, 10.0f, 90.0f, 1.5f, 6.0f);
+        t.pos = PickSpot(w, w.pos, 10.0f, i < 8 ? 90.0f : 0.9f * TURTLE_RANGE, 1.5f, 6.0f);
         t.target = t.pos; t.yaw = RandRange(-PI, PI); t.seed = RandRange(0, 100);
         w.swimmers.push_back(t);
     }
@@ -2331,15 +2656,18 @@ static void UpdateLife(World& w, float dt) {
     for (size_t si = 0; si < w.schools.size(); si++) {
         FishSchool& sc = w.schools[si];
         const FishSpecies& S = FISH[sc.sp];
-        if (hypotf(sc.pos.x - w.pos.x, sc.pos.z - w.pos.z) > 140.0f) {
-            Vector3 np = PickSpot(w, w.pos, 70.0f, 110.0f, S.hMin, S.hMax, S.fromSurface), shift = Vector3Subtract(np, sc.pos);
+        float range = SpeciesRange(S);
+        if (hypotf(sc.pos.x - w.pos.x, sc.pos.z - w.pos.z) > range) {
+            Vector3 np = AheadSpot(w, range, S.hMin, S.hMax, S.fromSurface), shift = Vector3Subtract(np, sc.pos);
             sc.pos = np; sc.target = np;
             for (int m : sc.members) w.fish[m].pos = Vector3Add(w.fish[m].pos, shift);
         }
         Vector3 to = Vector3Subtract(sc.target, sc.pos);
         float d = Vector3Length(to);
         if (d < 2.0f) {
-            Vector3 around = hypotf(sc.pos.x - w.pos.x, sc.pos.z - w.pos.z) > 100.0f ? w.pos : sc.pos;
+            // small fish stay gathered around you (within ~100 m); big animals roam their whole range
+            float pull = range < 400.0f ? 100.0f : 0.7f * range;
+            Vector3 around = hypotf(sc.pos.x - w.pos.x, sc.pos.z - w.pos.z) > pull ? w.pos : sc.pos;
             sc.target = PickSpot(w, around, 8.0f, 35.0f, S.hMin, S.hMax, S.fromSurface);
         } else {
             sc.vel = Vector3Lerp(sc.vel, Vector3Scale(to, sc.speed / d), 1.0f - expf(-dt * 0.8f));
@@ -2387,7 +2715,7 @@ static void UpdateLife(World& w, float dt) {
     }
     // Turtles glide slowly from place to place
     for (SeaTurtle& t : w.swimmers) {
-        if (hypotf(t.pos.x - w.pos.x, t.pos.z - w.pos.z) > 140.0f) { t.pos = PickSpot(w, w.pos, 70.0f, 110.0f, 1.5f, 6.0f); t.target = t.pos; }
+        if (hypotf(t.pos.x - w.pos.x, t.pos.z - w.pos.z) > TURTLE_RANGE) { t.pos = AheadSpot(w, TURTLE_RANGE, 1.5f, 6.0f, false); t.target = t.pos; }
         Vector3 to = Vector3Subtract(t.target, t.pos);
         float d = Vector3Length(to);
         if (d < 3.0f) t.target = PickSpot(w, hypotf(t.pos.x - w.pos.x, t.pos.z - w.pos.z) > 100.0f ? w.pos : t.pos, 15.0f, 45.0f, 1.5f, 6.0f);
@@ -2404,9 +2732,11 @@ static void UpdateLife(World& w, float dt) {
     }
     // Crabs wander slowly over the bottom; ones that end up far away reappear somewhere around you
     for (Walker& c : w.walkers) {
-        if (hypotf(c.pos.x - w.pos.x, c.pos.z - w.pos.z) > 140.0f) {
+        if (hypotf(c.pos.x - w.pos.x, c.pos.z - w.pos.z) > WALKER_RANGE) {
+            Vector3 dir = { w.vel.x, 0, w.vel.z };
+            if (Vector3Length(dir) < 0.5f) dir = { sinf(w.yaw), 0, cosf(w.yaw) };
             for (int tries = 0; tries < 8; tries++) {
-                float a = RandRange(0, 2 * PI), d = RandRange(70.0f, 110.0f);
+                float a = atan2f(dir.z, dir.x) + RandRange(-1.2f, 1.2f), d = RandRange(0.75f, 0.9f) * WALKER_RANGE;
                 Vector3 p = { w.pos.x + cosf(a) * d, 0, w.pos.z + sinf(a) * d };
                 p.y = w.ground.at(p.x, p.z);
                 if (p.y < -40.0f) { c.pos = p; break; }
@@ -2523,6 +2853,7 @@ static void BuildWorld(World& w, int loc) {
     w.ripple.reset(0, 0);
     w.lookSkip = 3;
     UpdateCoralChunks(w, 1000);
+    UpdateFarTiles(w, 100000);
     SpawnLife(w);
 }
 
@@ -2685,6 +3016,7 @@ static void UpdateOcean(World& w, Camera3D& cam, float dt) {
     cam.up       = w.up;
 
     UpdateCoralChunks(w, 1);
+    UpdateFarTiles(w, 1);
     UpdateLife(w, dt);
 
     // ---- Particles ----
@@ -2726,7 +3058,7 @@ static void UpdateOcean(World& w, Camera3D& cam, float dt) {
             w.breath = RandRange(3.0f, 4.5f);
             SpawnBubbles(w, Vector3Add(w.pos, Vector3Add(Vector3Scale(look, 0.4f), { 0, -0.25f, 0 })), GetRandomValue(8, 14), 0.12f);
         }
-        if (speedH > 6.0f && GetRandomValue(0, 2) == 0) SpawnBubbles(w, Vector3Subtract(w.pos, Vector3Scale(look, 0.6f)), 2, 0.4f);
+        if (speedH > 6.0f && Rand01() < 20.0f * dt) SpawnBubbles(w, Vector3Subtract(w.pos, Vector3Scale(look, 0.6f)), 2, 0.4f);
     }
     for (size_t i = 0; i < w.bubbles.size();) {
         Particle& p = w.bubbles[i];
@@ -2912,10 +3244,42 @@ static Vector3 RefractV(Vector3 I, Vector3 N, float eta) {
     return Vector3Subtract(Vector3Scale(I, eta), Vector3Scale(N, eta * d + sqrtf(k)));
 }
 
+// Draws the seabed life: full-detail chunks near you, low-detail tiles out to 2 km
+static void DrawSeabed(const World& w, Camera3D cam, float aspect, OceanGfx& g) {
+    static std::unordered_set<long long> nearKeys;
+    static std::unordered_map<long long, bool> tileSplit;
+    nearKeys.clear(); tileSplit.clear();
+    for (const CoralChunk& c : w.chunks) nearKeys.insert(CellKey(c.cx, c.cz));
+    for (const FarTile& t : w.tiles) tileSplit[CellKey(t.tx, t.tz)] = t.split;
+
+    Vector3 fwd = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
+    float halfDiag = atanf(tanf(cam.fovy * 0.5f * DEG2RAD) * sqrtf(1.0f + aspect * aspect));
+    for (const FarTile& t : w.tiles) {
+        if (t.merged.vertexCount == 0) continue;
+        Vector3 to = Vector3Subtract(t.centre, cam.position);
+        float dist = Vector3Length(to);
+        if (dist > t.radius) {                           // skip tiles that are completely off screen
+            float ang = acosf(Clamp(Vector3DotProduct(to, fwd) / dist, -1.0f, 1.0f));
+            if (ang > halfDiag + asinf(t.radius / dist)) continue;
+        }
+        if (!t.split) { DrawMesh(t.merged, g.worldMat, MatrixIdentity()); continue; }
+        for (int k = 0; k < (int)t.sub.size(); k++) {
+            int cx = t.tx * TILE_CHUNKS + k % TILE_CHUNKS, cz = t.tz * TILE_CHUNKS + k / TILE_CHUNKS;
+            if (t.sub[k].vertexCount > 0 && !nearKeys.count(CellKey(cx, cz))) DrawMesh(t.sub[k], g.worldMat, MatrixIdentity());
+        }
+    }
+    for (const CoralChunk& c : w.chunks) {               // full detail, where its tile has switched over
+        if (c.mesh.vertexCount == 0) continue;
+        auto it = tileSplit.find(CellKey(FloorDiv(c.cx, TILE_CHUNKS), FloorDiv(c.cz, TILE_CHUNKS)));
+        if (it != tileSplit.end() && !it->second) continue;
+        DrawMesh(c.mesh, g.worldMat, MatrixIdentity());
+    }
+}
+
 static void DrawAnimals(const World& w, Camera3D cam, OceanGfx& g) {
     float t = w.time;
     for (const Critter& c : w.turtles) {        // crawl slowly up and down the beach
-        if (Vector3Distance(c.base, cam.position) > 700.0f) continue;
+        if (Vector3Distance(c.base, cam.position) > VIEW_DIST) continue;
         float s = sinf(t * 0.12f + c.seed) * 2.5f, ds = cosf(t * 0.12f + c.seed);
         float x = c.base.x + c.seaward.x * s, z = c.base.z + c.seaward.z * s;
         float yaw = atan2f(c.seaward.x, c.seaward.z) + (ds < 0 ? PI : 0.0f);
@@ -2924,7 +3288,7 @@ static void DrawAnimals(const World& w, Camera3D cam, OceanGfx& g) {
         DrawMesh(w.turtleMesh, g.worldMat, m);
     }
     for (const Critter& c : w.crabs) {          // scuttle sideways along the waterline
-        if (Vector3Distance(c.base, cam.position) > 250.0f) continue;
+        if (Vector3Distance(c.base, cam.position) > 600.0f) continue;
         Vector3 along = { -c.seaward.z, 0, c.seaward.x };
         float s = sinf(t * 0.9f + c.seed) * 1.8f + sinf(t * 2.7f + c.seed * 3.0f) * 0.3f;
         float x = c.base.x + along.x * s, z = c.base.z + along.z * s;
@@ -2933,7 +3297,7 @@ static void DrawAnimals(const World& w, Camera3D cam, OceanGfx& g) {
         DrawMesh(w.crabMesh, g.worldMat, m);
     }
     for (const SeaTurtle& t : w.swimmers) {     // turtles swimming over the reef
-        if (Vector3Distance(t.pos, cam.position) > 120.0f) continue;
+        if (Vector3Distance(t.pos, cam.position) > TURTLE_RANGE) continue;
         float roll = 0.08f * sinf(w.time * 0.8f + t.seed);
         Matrix m = MatrixMultiply(MatrixMultiply(MatrixScale(1.3f, 1.3f, 1.3f),
                                   MatrixMultiply(MatrixMultiply(MatrixRotateZ(roll), MatrixRotateX(-t.pitch)), MatrixRotateY(t.yaw))),
@@ -2947,7 +3311,7 @@ static void DrawAnimals(const World& w, Camera3D cam, OceanGfx& g) {
     for (const Fish& f : w.fish) {
         Vector3 to = Vector3Subtract(f.pos, cam.position);
         float dist = Vector3Length(to);
-        if (dist > 110.0f + f.len * 15.0f) continue;                        // big animals can be seen from further away
+        if (dist > LifeRange(f.len) + 20.0f) continue;                      // big animals can be seen from further away
         if (Vector3DotProduct(to, fwd) < -f.len * 2.0f) continue;          // behind you
         int sp = w.schools[f.school].sp;
         FishShape sh = FISH[sp].shape;
@@ -2961,7 +3325,7 @@ static void DrawAnimals(const World& w, Camera3D cam, OceanGfx& g) {
     for (int sp = 0; sp < FISH_SPECIES; sp++)
         if (!batch[sp].empty()) DrawMeshInstanced(w.fishMesh[sp], g.fishMat, batch[sp].data(), (int)batch[sp].size());
     for (const Walker& c : w.walkers) {         // crabs on the deep seafloor
-        if (Vector3Distance(c.pos, cam.position) > 110.0f) continue;
+        if (Vector3Distance(c.pos, cam.position) > WALKER_RANGE) continue;
         Matrix m = MatrixMultiply(MatrixMultiply(MatrixScale(2.2f, 2.2f, 2.2f), MatrixRotateY(c.heading)),
                                   MatrixTranslate(c.pos.x, c.pos.y, c.pos.z));
         DrawMesh(w.crabMesh, g.worldMat, m);
@@ -3017,7 +3381,7 @@ static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh)
         // Plants, coral, animals, ice (two-sided)
         rlDisableBackfaceCulling();
         for (const Mesh& m : w.vegetation) DrawMesh(m, g.worldMat, MatrixIdentity());
-        for (const CoralChunk& c : w.chunks) if (c.mesh.vertexCount > 0) DrawMesh(c.mesh, g.worldMat, MatrixIdentity());
+        DrawSeabed(w, cam, aspect, g);
         DrawAnimals(w, cam, g);
         for (size_t i = 0; i < w.bergs.size(); i++)
             DrawMesh(w.bergs[i], g.worldMat, MatrixTranslate(w.bergPos[i].x, 0, w.bergPos[i].z));
@@ -3100,12 +3464,18 @@ static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh)
     if (w.under) DrawRectangle(0, 0, sw, sh, Fade(ToColor(Vector3Scale(e.waterDeep, 0.6f)), 0.12f));
     int big = sh / 26, small = sh / 48;
     float seabed = LocationHeight(w.loc, w.pos.x, w.pos.z);
-    DrawText(e.name, 24 + 2, 24 + 2, big, Fade(BLACK, 0.4f));
-    DrawText(e.name, 24, 24, big, WHITE);
+    int fps = GetFPS();                                                     // frame-rate counter, top left
+    Color fpsCol = fps >= 60 ? LIME : fps >= 30 ? YELLOW : RED;
+    const char* fpsTxt = TextFormat("FPS: %d", fps);
+    DrawText(fpsTxt, 24 + 1, 14 + 1, small, Fade(BLACK, 0.5f));
+    DrawText(fpsTxt, 24, 14, small, fpsCol);
+    int top = 14 + small + 10;                                              // everything else starts below it
+    DrawText(e.name, 24 + 2, top + 2, big, Fade(BLACK, 0.4f));
+    DrawText(e.name, 24, top, big, WHITE);
     const char* depthTxt = w.under
         ? TextFormat("Depth: %s    Seafloor: %s below you", FormatMetres(-w.pos.y), FormatMetres(fmaxf(w.pos.y - seabed, 0.0f)))
         : TextFormat("Seafloor: %s below the surface", FormatMetres(fmaxf(-seabed, 0.0f)));
-    DrawText(depthTxt, 24, 24 + big + 8, small, Fade(WHITE, 0.9f));
+    DrawText(depthTxt, 24, top + big + 8, small, Fade(WHITE, 0.9f));
     // Conditions panel (all locations)
     float depthNow = w.under ? fmaxf(-w.pos.y, 0.0f) : 0.0f;
     float hours = fmodf(START_HOUR[w.loc] + w.clock / 3600.0f, 24.0f);
@@ -3115,13 +3485,12 @@ static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh)
         TextFormat("Time of day: %02d:%02d", hh, mm),
         TextFormat("Active fish: %d", (int)w.fish.size()),
     };
-    for (int i = 0; i < 3; i++) DrawText(info[i], 24, 24 + big + 8 + (small + 6) * (i + 1), small, Fade(WHITE, 0.9f));
+    for (int i = 0; i < 3; i++) DrawText(info[i], 24, top + big + 8 + (small + 6) * (i + 1), small, Fade(WHITE, 0.9f));
     const char* help = "Mouse: look    Wheel: zoom    WASD: swim    Shift: faster    Ctrl: dive    Space: rise    N / B: time travel    Esc: back";
     DrawText(help, (sw - MeasureText(help, small)) / 2, sh - small - 20, small, Fade(WHITE, 0.8f));
     float cr = sh / 22.0f, cy = cr + small * 1.7f + 10.0f;                 // leave room above for the "N"
     DrawCompass(sw / 2.0f, cy, cr, FACING[w.loc] - w.yaw * RAD2DEG, small);
     DrawTimeline(sw / 2.0f, cy + cr + small * 2.3f + small + 18.0f, sh * 0.45f, w.year, small);
-    DrawFPS(sw - 100, 10);
 }
 
 // Soft vertical streak used for the underwater light shafts
@@ -3295,7 +3664,7 @@ int main() {
     Screen screen = SCREEN_START;
     bool quit = false;
 
-    SetTargetFPS(60);
+    SetTargetFPS(0);                 // no frame-rate cap
     while (!WindowShouldClose() && !quit) {
         // ---- Input ----
         Vector2 mouse = GetMousePosition();
