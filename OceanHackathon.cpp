@@ -3481,6 +3481,7 @@ static const float FAR_MIN_SIZE[3] = { 0.0f, 1.0f, 2.0f };   // far tiles: small
 static const float FAR_LEVEL_DIST[2] = { 600.0f, 1200.0f };  // ...and where the levels start (each about 1.5 pixels)
 static const float SHORE_EXTENT = 5000.0f; // shore map covers -5000..5000 m
 static const float EYE = 2.2f;             // eye height above the waves when floating
+static const float MAX_ALTITUDE = 200.0f;  // how high above the sea you can fly (hold Space)
 
 // =====================================================================
 //  INTERACTIVE WATER: a 64 x 64 m patch around you that follows the wave equation.
@@ -5126,7 +5127,7 @@ static void UpdateOcean(World& w, Camera3D& cam, float dt) {
     // ---- Swim: W/S follow the camera once you're under water (or looking steeply down at the surface) ----
     Vector3 fwdH  = { sinf(w.yaw), 0, cosf(w.yaw) };
     Vector3 right = { -cosf(w.yaw), 0, sinf(w.yaw) };
-    Vector3 fwd   = (w.dive > 1.5f || w.pitch < -0.45f) ? look : fwdH;
+    Vector3 fwd   = (w.dive > 1.5f || w.dive < -1.5f || w.pitch < -0.45f) ? look : fwdH;   // diving or flying: go where you look
     Vector3 wish  = { 0, 0, 0 };
     if (IsKeyDown(KEY_W)) wish = Vector3Add(wish, fwd);
     if (IsKeyDown(KEY_S)) wish = Vector3Subtract(wish, fwd);
@@ -5134,18 +5135,20 @@ static void UpdateOcean(World& w, Camera3D& cam, float dt) {
     if (IsKeyDown(KEY_A)) wish = Vector3Subtract(wish, right);
     if (IsKeyDown(KEY_SPACE))        wish.y += 1.0f;
     if (IsKeyDown(KEY_LEFT_CONTROL)) wish.y -= 1.0f;
-    float speed = IsKeyDown(KEY_LEFT_SHIFT) ? 22.0f : 5.0f;
+    float speed = IsKeyDown(KEY_LEFT_SHIFT) ? 200.0f : 5.0f;
     if (Vector3Length(wish) > 0) wish = Vector3Scale(Vector3Normalize(wish), speed);
     w.vel = Vector3Lerp(w.vel, wish, 1.0f - expf(-dt * 3.5f));      // a little drag, like water
 
     w.pos.x += w.vel.x * dt;
     w.pos.z += w.vel.z * dt;
     w.dive  -= w.vel.y * dt;
-    if (w.dive < 0) { w.dive = 0; if (w.vel.y > 0) w.vel.y = 0; }    // can't rise above where you started
+    const float minDive = -(MAX_ALTITUDE - EYE);                     // dive < 0 = flying above the water
+    if (w.dive < minDive) { w.dive = minDive; if (w.vel.y > 0) w.vel.y = 0; }
     float r = sqrtf(w.pos.x * w.pos.x + w.pos.z * w.pos.z);
     if (r > 5500.0f) { w.pos.x *= 5500.0f / r; w.pos.z *= 5500.0f / r; }
 
-    PushOutOfLand(w.loc, w.pos, w.vel);
+    // land pushes you back while you're down at ground level; flying, you can cross the islands
+    if (w.pos.y < fmaxf(LocationHeight(w.loc, w.pos.x, w.pos.z), 0.0f) + 2.5f) PushOutOfLand(w.loc, w.pos, w.vel);
     // trunks, rocks and buildings on the beach are solid
     for (const LandTile& t : w.landTiles) {
         if (!t.has0 || fabsf((t.tx + 0.5f) * LAND_TILE - w.pos.x) > LAND_TILE || fabsf((t.tz + 0.5f) * LAND_TILE - w.pos.z) > LAND_TILE) continue;
@@ -5163,18 +5166,20 @@ static void UpdateOcean(World& w, Camera3D& cam, float dt) {
     w.ripple.follow(w.pos.x, w.pos.z);
     Vector3 wn;
     float surf = Gerstner(w.waves, w.pos.x, w.pos.z, w.time, &wn).y + w.ripple.heightAt(w.pos.x, w.pos.z);
-    float bob  = expf(-w.dive / 2.0f);
+    float bob  = expf(-fmaxf(w.dive, 0.0f) / 2.0f);  // only floating at the surface rides the waves
     float eye  = surf * bob + EYE - w.dive;
-    float ground = w.ground.at(w.pos.x, w.pos.z) + 1.0f;
-    if (eye < ground) {                              // don't sink into the seabed
-        w.dive = fmaxf(0.0f, w.dive - (ground - eye));
-        eye = surf * expf(-w.dive / 2.0f) + EYE - w.dive;
+    float groundY = w.ground.at(w.pos.x, w.pos.z);
+    bool walkable = LocationHeight(w.loc, w.pos.x, w.pos.z) <= WALK_LIMIT[w.loc] + 0.3f;
+    float ground = groundY + (walkable ? 1.0f : 3.0f);   // over forest and towns you hover instead of landing
+    if (eye < ground) {                              // don't sink into the seabed (or fly into a hill)
+        w.dive = fmaxf(minDive, w.dive - (ground - eye));
+        eye = surf * expf(-fmaxf(w.dive, 0.0f) / 2.0f) + EYE - w.dive;
         if (w.vel.y < 0) w.vel.y = 0;
     }
-    float groundY = ground - 1.0f;
     float stand = groundY + 1.7f;                    // eye height standing on the sand
-    w.onLand = stand > eye && groundY > surf - 0.5f; // out of the water, on a beach: walk on it (never on the seabed)
-    if (w.onLand) { eye = stand; w.dive = 0.0f; if (w.vel.y < 0) w.vel.y = 0; }
+    float stick = w.vel.y > 0.5f ? 0.0f : 0.3f;     // stay on your feet unless you're taking off (Space)
+    w.onLand = walkable && stand + stick > eye && groundY > surf - 0.5f;   // out of the water, on a beach: walk on it (never on the seabed)
+    if (w.onLand) { eye = stand; w.dive = surf + EYE - stand; if (w.vel.y < 0) w.vel.y = 0; }   // Space still takes off from here
     if (w.loc == 0 && w.dive > 1.0f) {               // bump into coral
         int ccx = (int)floorf(w.pos.x / CHUNK), ccz = (int)floorf(w.pos.z / CHUNK);
         for (CoralChunk& c : w.chunks) {
@@ -5198,6 +5203,9 @@ static void UpdateOcean(World& w, Camera3D& cam, float dt) {
     }
     if (w.onLand) {                                  // walking: follow the ground smoothly
         w.pos.y = w.lookSkip > 0 ? eye : Lerp(w.pos.y, eye, 1.0f - expf(-dt * 14.0f));
+        w.bobVel = 0.0f;
+    } else if (w.dive < -0.5f) {                    // flying
+        w.pos.y = w.lookSkip > 0 ? eye : Lerp(w.pos.y, eye, 1.0f - expf(-dt * 12.0f));
         w.bobVel = 0.0f;
     } else if (w.dive < 0.3f && w.lookSkip == 0) {  // floating: a buoyant body lags behind the waves and settles with a bounce
         w.bobVel += ((eye - w.pos.y) * 30.0f - w.bobVel * 7.0f) * dt;
@@ -5789,6 +5797,7 @@ static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh)
     DrawText(e.name, 24, top, big, WHITE);
     const char* depthTxt = w.under
         ? TextFormat("Depth: %s    Seafloor: %s below you", FormatMetres(-w.pos.y), FormatMetres(fmaxf(w.pos.y - seabed, 0.0f)))
+        : w.pos.y > EYE + 3.0f ? TextFormat("Altitude: %s above the sea    Seafloor: %s below the surface", FormatMetres(w.pos.y), FormatMetres(fmaxf(-seabed, 0.0f)))
         : TextFormat("Seafloor: %s below the surface", FormatMetres(fmaxf(-seabed, 0.0f)));
     DrawText(depthTxt, 24, top + big + 8, small, Fade(WHITE, 0.9f));
     // Conditions panel (all locations)
@@ -5801,7 +5810,7 @@ static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh)
         TextFormat("Active fish: %d", (int)w.fish.size()),
     };
     for (int i = 0; i < 3; i++) DrawText(info[i], 24, top + big + 8 + (small + 6) * (i + 1), small, Fade(WHITE, 0.9f));
-    const char* help = "Mouse: look    Wheel: zoom    WASD: swim    Shift: faster    Ctrl: dive    Space: rise    N / B: time travel    Esc: back";
+    const char* help = "Mouse: look    Wheel: zoom    WASD: swim    Shift: faster    Ctrl: dive    Space: rise / fly    N / B: time travel    Esc: back";
     DrawText(help, (sw - MeasureText(help, small)) / 2, sh - small - 20, small, Fade(WHITE, 0.8f));
     float cr = sh / 22.0f, cy = cr + small * 1.7f + 10.0f;                 // leave room above for the "N"
     DrawCompass(sw / 2.0f, cy, cr, FACING[w.loc] - w.yaw * RAD2DEG, small);
