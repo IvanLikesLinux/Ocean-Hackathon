@@ -8,6 +8,12 @@
 #include <functional>
 #include <algorithm>
 #include <unordered_set>
+#include <deque>
+#include <chrono>
+#include <thread>
+#include <atomic>
+#include <future>
+#include <mutex>
 #include <unordered_map>
 #include "raylib.h"
 #include "raymath.h"
@@ -15,7 +21,7 @@
 
 // ---- Build ----
 // Linux:
-//   g++ -std=c++17 -O2 OceanHackathon.cpp -o Trajectory $(pkg-config --cflags --libs raylib)
+//   g++ -std=c++17 -O2 -pthread OceanHackathon.cpp -o Trajectory $(pkg-config --cflags --libs raylib)
 // macOS: built as a double-clickable app on GitHub by .github/workflows/build-macos.yml
 
 enum Screen { SCREEN_START, SCREEN_LOCATIONS, SCREEN_LOADING, SCREEN_OCEAN };
@@ -150,6 +156,19 @@ static Vector3 SunDirection(const OceanEnv& e) {
 // =====================================================================
 //  NOISE + RANDOM (CPU side)
 // =====================================================================
+// Runs f(0..n-1) spread over all CPU cores (the world is built a lot faster this way)
+template <class F> static void ParallelFor(int n, F f) {
+    int T = (int)std::thread::hardware_concurrency();
+    T = std::max(1, std::min(T, 16));
+    if (n < 2 || T == 1) { for (int i = 0; i < n; i++) f(i); return; }
+    std::atomic<int> next(0);
+    auto work = [&]() { for (;;) { int i = next.fetch_add(1); if (i >= n) break; f(i); } };
+    std::vector<std::thread> th;
+    for (int t = 1; t < std::min(T, n); t++) th.emplace_back(work);
+    work();
+    for (std::thread& t : th) t.join();
+}
+
 static float Hash2i(int x, int y) {
     uint32_t h = (uint32_t)x * 374761393u + (uint32_t)y * 668265263u;
     h = (h ^ (h >> 13)) * 1274126177u;
@@ -311,22 +330,81 @@ static float ArcticHeight(float x, float z) {
     return fmaxf(h, isl);
 }
 
+// Small-scale shape for dry land: rocky knolls, gullies and bumps the big shapes don't have.
+// Only on land above the beach, and it only ever raises the ground, so the coastline stays put.
+static float LandRelief(int loc, float x, float z, float h) {
+    float k = SmoothStepF(2.5f, 14.0f, h);
+    if (k <= 0.0f) return 0.0f;
+    float knolls = Ridged2(x * 0.017f + 3.1f, z * 0.017f - 7.3f, 3);          // ~60 m rocky ridges and knolls
+    float bumps  = Fbm2(x * 0.085f + 11.0f, z * 0.085f + 2.0f, 3);            // ~12 m bumps
+    float rocks  = Ridged2(x * 0.31f - 5.0f, z * 0.31f + 9.0f, 2);            // ~3 m lumps (only seen up close)
+    float scale  = loc == 0 ? 1.0f : 1.5f;
+    return k * scale * (7.0f * knolls * knolls + 1.8f * bumps + 0.5f * rocks * rocks);
+}
+
 static float LocationHeight(int loc, float x, float z) {
     float h = (loc == 0) ? ReefHeight(x, z) : (loc == 1) ? MontereyHeight(x, z) : ArcticHeight(x, z);
+    h += LandRelief(loc, x, z, h);
     // sink everything into the sea near the edge of the terrain so there is no hard cut-off
     float edge = SmoothStepF(0.78f * TERRAIN_R, 0.97f * TERRAIN_R, fmaxf(fabsf(x), fabsf(z)));
     return Lerp(h, fminf(h, -150.0f), edge);
 }
 
-// The big terrain mesh is pushed down under each reef island; the island gets its own detailed patch on top
+// ---- Land regions: where the land gets its own fine terrain mesh ----
+// The big terrain mesh is coarse far from the start (its triangles are ~60 m across 3 km out), so every
+// stretch of land you can see up close gets a detailed patch laid on top, and the big mesh is pushed down
+// underneath it (deep, so it can't poke through in valleys).
+struct LandRegion {
+    float cx, cz, hx, hz;     // centre and half-size
+    float cell;               // grid spacing in the core (metres)
+    float coreHx, coreHz;     // half-size of the evenly spaced core; outside it the cells grow toward the edge
+    float sink, edge;         // how far the big terrain is pushed down underneath, and where that starts (0..1)
+    int skirt = 15;           // which edges hang down to hide cracks: 1 = -x, 2 = +x, 4 = -z, 8 = +z (not where two patches meet)
+};
+static std::vector<LandRegion> MakeLandRegions(int loc) {
+    std::vector<LandRegion> R[3];
+    {
+        for (int k = 0; k < REEF_ISLAND_COUNT; k++) {          // every reef island
+            const ReefIsland& I = REEF_ISLANDS[k];
+            float half = I.r * ISLAND_PATCH, core = fminf(I.r * 1.3f, half);
+            float cell = I.cay ? (I.r < 150.0f ? 1.8f : 2.4f) : I.r < 400.0f ? 3.5f : 5.0f;
+            R[0].push_back({ I.x, I.z, half, half, cell, core, core, 6.0f, 0.9f });
+        }
+        // Monterey: the bay's three shores (behind you and on both sides)
+        // (the side patches meet the back one along z = -1700, so those edges get no skirt)
+        R[1].push_back({     0.0f, -2700.0f, 4200.0f, 1000.0f, 8.0f, 4200.0f, 1000.0f, 80.0f, 0.95f, 1 | 2 | 4 });
+        R[1].push_back({  3250.0f,  1075.0f,  950.0f, 2775.0f, 8.0f,  950.0f, 2775.0f, 80.0f, 0.95f, 1 | 2 | 8 });
+        R[1].push_back({ -3250.0f,  1075.0f,  950.0f, 2775.0f, 8.0f,  950.0f, 2775.0f, 80.0f, 0.95f, 1 | 2 | 8 });
+        // Arctic: the mountain coast on your left, and the snowy island on your right
+        R[2].push_back({  3300.0f,     0.0f, 1300.0f, 3600.0f, 8.0f, 1300.0f, 3600.0f, 80.0f, 0.95f });
+        R[2].push_back({ -4200.0f,  2600.0f, 1500.0f, 1500.0f, 12.0f, 1500.0f, 1500.0f, 80.0f, 0.95f });
+    }
+    return R[loc];
+}
+static const std::vector<LandRegion>& LandRegions(int loc) {   // made once (safe to call from worker threads)
+    static const std::vector<LandRegion> R[3] = { MakeLandRegions(0), MakeLandRegions(1), MakeLandRegions(2) };
+    return R[loc];
+}
+// Grid coordinates: evenly spaced 'cell' within +-core of the centre, then growing (x1.12 per cell) out to +-half
+static std::vector<float> CoreAxis(float c, float half, float core, float cell) {
+    std::vector<float> pos;
+    float x = 0.0f, step = cell;
+    while (x < half - 1e-3f) {
+        pos.push_back(x);
+        if (x >= core) step = fminf(step * 1.12f, 60.0f);
+        x = fminf(x + step, half);
+    }
+    pos.push_back(half);
+    std::vector<float> a;
+    for (int i = (int)pos.size() - 1; i > 0; i--) a.push_back(c - pos[i]);
+    for (float p : pos) a.push_back(c + p);
+    return a;
+}
 static float TerrainMeshHeight(int loc, float x, float z) {
     float h = LocationHeight(loc, x, z);
-    if (loc == 0) {
-        for (int k = 0; k < REEF_ISLAND_COUNT; k++) {
-            const ReefIsland& I = REEF_ISLANDS[k];
-            float q = fmaxf(fabsf(x - I.x), fabsf(z - I.z)) / (I.r * ISLAND_PATCH);
-            if (q < 1.0f) h -= 6.0f * SmoothStepF(1.0f, 0.9f, q);
-        }
+    for (const LandRegion& R : LandRegions(loc)) {
+        float q = fmaxf(fabsf(x - R.cx) / R.hx, fabsf(z - R.cz) / R.hz);
+        if (q < 1.0f) h -= R.sink * SmoothStepF(1.0f, R.edge, q);
     }
     return h;
 }
@@ -346,6 +424,288 @@ static Color WithSway(Color c, float sway) { c.a = (unsigned char)(255.0f * (1.0
 static Color WithTallSway(Color c, float t) {
     t = Clamp(t, 0.0f, 1.0f);
     return WithSway(c, t < 0.1f ? t * 9.5f : 0.9605f + 0.0395f * (t - 0.1f) / 0.9f);   // 0.9605 = first step of the big-sway band, so there is no kink
+}
+
+// =====================================================================
+//  SETTLEMENTS - villages, buildings, piers and moored boats. Worked out once from the terrain, so they
+//  are the same every visit (and safe to read from the worker threads that build the land).
+// =====================================================================
+enum VillageStyle { VS_THATCH, VS_RESORT, VS_STATION, VS_HARBOR, VS_TOWN, VS_PIERTOWN, VS_ARCTIC };
+enum BuildingKind { BK_HUT, BK_RESORT, BK_STATION, BK_HOUSE, BK_ARCTIC, BK_CHURCH, BK_LIGHTHOUSE, BK_STACK, BK_SHED };
+enum BoatKind     { BOAT_CANOE, BOAT_DINGHY, BOAT_SAIL, BOAT_FISHING, BOAT_KAYAK, BOAT_COUNT };
+struct Village  { float x, z, r; int style; Vector3 seaward, shore; };
+struct Building {
+    int kind, village;
+    float x, z, yaw;          // centre and facing (the front door faces local +z)
+    float w, d, h;            // width, depth, wall height per floor
+    int floors;
+    float floor, ground;      // floor level, and the lowest ground under it (foundation goes down to here)
+    uint32_t seed;
+    Color wall, roof;
+};
+struct Pier    { Vector3 a, b; float width; };          // straight jetty from a (on the shore) to b (out at sea)
+struct Mooring { int boat; float x, z, yaw; };
+struct Settlements {
+    std::vector<Village> villages;
+    std::vector<Building> buildings;
+    std::vector<Pier> piers;
+    std::vector<Mooring> boats;
+};
+
+// Walk from 'start' (in the sea) along 'dir' until the ground rises out of the water
+static bool FindShore(int loc, Vector3 start, Vector3 dir, Vector3* shore) {
+    for (float d = 0.0f; d < 7000.0f; d += 3.0f) {
+        float x = start.x + dir.x * d, z = start.z + dir.z * d;
+        if (LocationHeight(loc, x, z) > 0.6f) { *shore = { x, 0.0f, z }; return true; }
+    }
+    return false;
+}
+static Vector3 LocalToWorld(float cx, float cz, float yaw, float lx, float lz) {   // yaw 0: local +z = world +z
+    float c = cosf(yaw), s = sinf(yaw);
+    return { cx + lx * c + lz * s, 0.0f, cz - lx * s + lz * c };
+}
+// Can a building of this size stand here? Fills in its floor level and the lowest ground under it.
+static bool FitBuilding(int loc, Building& b, float minH, float maxSlope, const std::vector<Building>& others) {
+    for (const Building& o : others) {
+        float need = 0.5f * (sqrtf(b.w * b.w + b.d * b.d) + sqrtf(o.w * o.w + o.d * o.d)) * 0.8f + 2.5f;
+        if (hypotf(o.x - b.x, o.z - b.z) < need) return false;
+    }
+    float lo = 1e9f, hi = -1e9f;
+    for (int k = 0; k < 9; k++) {
+        float lx = (k % 3 - 1) * b.w * 0.6f, lz = (k / 3 - 1) * b.d * 0.6f;   // footprint plus a little margin
+        Vector3 p = LocalToWorld(b.x, b.z, b.yaw, lx, lz);
+        float h = LocationHeight(loc, p.x, p.z);
+        lo = fminf(lo, h); hi = fmaxf(hi, h);
+    }
+    if (lo < minH || hi - lo > maxSlope * 0.6f * (b.w + b.d)) return false;
+    b.ground = lo - 0.4f;
+    b.floor  = hi + (b.kind == BK_HUT ? 0.9f : b.kind == BK_ARCTIC ? 0.5f : 0.25f);   // huts on stilts, Arctic houses on footings
+    return true;
+}
+static Color PickColor(Rng& rng, const Vector3* pal, int n) { return ToColor(Vector3Scale(pal[rng.i(0, n - 1)], rng.r(0.9f, 1.05f))); }
+
+static Settlements MakeSettlements(int loc) {
+    Settlements S;
+    struct Spec { Vector3 start, dir; float r; int style; float pier; };
+    std::vector<Spec> specs;
+    if (loc == 0) {               // reef islands: start in the water on the side facing you, walk in to the beach
+        struct { int island; float turn, r; int style; float pier; } R[] = {
+            { 1,  0.30f, 170.0f, VS_THATCH,   45.0f },    // village of thatched huts
+            { 2, -0.20f, 230.0f, VS_RESORT,  140.0f },    // island resort with a marina
+            { 0,  0.00f,  45.0f, VS_STATION,  70.0f },    // little research station on the cay next to you
+            { 5,  0.25f, 140.0f, VS_THATCH,   35.0f },
+            { 3,  0.00f,  70.0f, VS_THATCH,   25.0f },    // fishing hamlet
+        };
+        for (auto& v : R) {
+            const ReefIsland& I = REEF_ISLANDS[v.island];
+            float a = atan2f(-I.z, -I.x) + v.turn;                                 // toward where you start
+            Vector3 start = { I.x + cosf(a) * I.r * 1.6f, 0, I.z + sinf(a) * I.r * 1.6f };
+            specs.push_back({ start, Vector3Normalize({ I.x - start.x, 0, I.z - start.z }), v.r, v.style, v.pier });
+        }
+    } else if (loc == 1) {        // Monterey Bay: harbour behind you, a town on each side
+        specs.push_back({ { 0, 0, -1800 }, { 0, 0, -1 }, 280.0f, VS_HARBOR,   90.0f });
+        specs.push_back({ { 1800, 0, -500 }, { 1, 0, 0 }, 340.0f, VS_TOWN,   160.0f });
+        specs.push_back({ { -1800, 0, 500 }, { -1, 0, 0 }, 320.0f, VS_PIERTOWN, 450.0f });
+    } else {                      // Greenland: a village on the mainland coast, and one on the island
+        specs.push_back({ { 2200, 0, 300 }, { 1, 0, 0 }, 300.0f, VS_ARCTIC, 60.0f });
+        specs.push_back({ { -2600, 0, 2300 }, Vector3Normalize({ -1, 0, 0.15f }), 210.0f, VS_ARCTIC, 40.0f });
+    }
+
+    for (size_t vi = 0; vi < specs.size(); vi++) {
+        const Spec& sp = specs[vi];
+        Vector3 shore;
+        if (!FindShore(loc, sp.start, sp.dir, &shore)) continue;
+        Village V;
+        V.style = sp.style; V.r = sp.r; V.shore = shore; V.seaward = Vector3Negate(sp.dir);
+        V.x = shore.x + sp.dir.x * sp.r * 0.6f; V.z = shore.z + sp.dir.z * sp.r * 0.6f;
+        int vid = (int)S.villages.size();
+        S.villages.push_back(V);
+        Rng rng(7000 + loc * 100 + (int)vi);
+        float faceSea = atan2f(V.seaward.x, V.seaward.z);
+        Vector3 along = { -V.seaward.z, 0, V.seaward.x };
+
+        // ---- special buildings first ----
+        auto place = [&](Building b, float minH, float slope) -> bool {
+            for (int t = 0; t < 40; t++) {
+                Building c = b;
+                if (t > 0) { c.x += rng.r(-1, 1) * (8.0f + t * 3.0f); c.z += rng.r(-1, 1) * (8.0f + t * 3.0f); }
+                if (FitBuilding(loc, c, minH, slope, S.buildings)) { S.buildings.push_back(c); return true; }
+            }
+            return false;
+        };
+        if (sp.style == VS_HARBOR) {             // two tall power-station chimneys behind the harbour
+            for (int k = 0; k < 2; k++) {
+                Building b = {};
+                b.kind = BK_STACK; b.village = vid; b.w = b.d = 12.0f; b.h = 150.0f; b.floors = 1; b.seed = rng.next();
+                Vector3 p = LocalToWorld(V.x, V.z, faceSea, (k - 0.5f) * 40.0f, -0.6f * V.r);
+                b.x = p.x; b.z = p.z; b.yaw = faceSea;
+                b.wall = ToColor({ 0.85f, 0.85f, 0.83f }); b.roof = ToColor({ 0.75f, 0.15f, 0.12f });
+                place(b, 2.0f, 2.0f);
+            }
+        }
+        if (sp.style == VS_TOWN) {               // lighthouse out on the point, with the keeper's house
+            Vector3 p = { shore.x + along.x * V.r * 0.9f, 0, shore.z + along.z * V.r * 0.9f }, pt;
+            if (FindShore(loc, Vector3Add(p, Vector3Scale(V.seaward, 300.0f)), Vector3Negate(V.seaward), &pt)) {
+                Building b = {};
+                b.kind = BK_LIGHTHOUSE; b.village = vid; b.w = b.d = 6.0f; b.h = 17.0f; b.floors = 1; b.seed = rng.next();
+                b.x = pt.x - V.seaward.x * 16.0f; b.z = pt.z - V.seaward.z * 16.0f; b.yaw = faceSea;
+                b.wall = ToColor({ 0.95f, 0.95f, 0.92f }); b.roof = ToColor({ 0.70f, 0.12f, 0.10f });
+                if (place(b, 2.0f, 1.0f)) {
+                    Building k = S.buildings.back();
+                    k.kind = BK_HOUSE; k.w = 8.0f; k.d = 10.0f; k.h = 3.0f; k.floors = 1; k.seed = rng.next();
+                    k.x -= V.seaward.x * 14.0f + along.x * 6.0f; k.z -= V.seaward.z * 14.0f + along.z * 6.0f;
+                    k.wall = ToColor({ 0.95f, 0.95f, 0.90f }); k.roof = ToColor({ 0.55f, 0.20f, 0.15f });
+                    place(k, 2.0f, 0.6f);
+                }
+            }
+        }
+        if (sp.style == VS_ARCTIC) {             // wooden church near the middle
+            Building b = {};
+            b.kind = BK_CHURCH; b.village = vid; b.w = 9.0f; b.d = 18.0f; b.h = 5.5f; b.floors = 1; b.seed = rng.next();
+            b.x = V.x; b.z = V.z; b.yaw = faceSea;
+            b.wall = ToColor({ 0.62f, 0.12f, 0.10f }); b.roof = ToColor({ 0.15f, 0.15f, 0.17f });
+            place(b, 2.0f, 0.9f);
+        }
+
+        // ---- ordinary buildings on a jittered grid ----
+        float cell = sp.style == VS_RESORT ? 22.0f : sp.style == VS_STATION ? 15.0f : sp.style == VS_THATCH ? 15.0f
+                   : sp.style == VS_ARCTIC ? 16.0f : 18.0f;
+        bool grid = sp.style == VS_TOWN || sp.style == VS_PIERTOWN || sp.style == VS_HARBOR;   // towns have straight streets
+        int maxCount = sp.style == VS_STATION ? 6 : 1000;
+        int n = (int)(V.r / cell) + 1;
+        std::vector<Vector3> cells;
+        for (int j = -n; j <= n; j++)
+            for (int i = -n; i <= n; i++) cells.push_back({ (float)i, 0, (float)j });
+        std::sort(cells.begin(), cells.end(), [](const Vector3& a, const Vector3& b) { return a.x * a.x + a.z * a.z < b.x * b.x + b.z * b.z; });
+        int count = 0;
+        for (const Vector3& c : cells) {
+            if (count >= maxCount) break;
+            float lu = (c.x + 0.5f) * cell, lv = (c.z + 0.5f) * cell;   // lu along the coast, lv out to sea
+            if (!grid) { lu += rng.r(-0.3f, 0.3f) * cell; lv += rng.r(-0.3f, 0.3f) * cell; }
+            if (lu * lu + lv * lv > V.r * V.r) continue;
+            Vector3 p = LocalToWorld(V.x, V.z, faceSea, lu, lv);
+            Building b = {};
+            b.village = vid; b.x = p.x; b.z = p.z; b.seed = rng.next(); b.floors = 1;
+            b.yaw = grid ? faceSea + (rng.f() < 0.5f ? 0.0f : PI) : faceSea + rng.r(-0.45f, 0.45f);
+            float minH = 1.4f, slope = 0.4f;
+            switch (sp.style) {
+                case VS_THATCH:
+                case VS_RESORT:
+                    if (sp.style == VS_RESORT && hypotf(p.x - shore.x, p.z - shore.z) > 70.0f) {
+                        static const Vector3 wall[] = { { 0.96f, 0.95f, 0.90f }, { 0.95f, 0.90f, 0.80f } };
+                        static const Vector3 roof[] = { { 0.72f, 0.35f, 0.22f }, { 0.35f, 0.45f, 0.42f } };
+                        b.kind = BK_RESORT; b.w = rng.r(14.0f, 20.0f); b.d = rng.r(8.0f, 10.0f); b.h = 3.2f; b.floors = rng.i(2, 3);
+                        b.wall = PickColor(rng, wall, 2); b.roof = PickColor(rng, roof, 2);
+                    } else {
+                        b.kind = BK_HUT; b.w = rng.r(4.5f, 7.0f); b.d = rng.r(4.0f, 6.0f); b.h = 2.2f;
+                        b.wall = ToColor(Mix3({ 0.74f, 0.60f, 0.40f }, { 0.62f, 0.48f, 0.30f }, rng.f()));
+                        b.roof = ToColor(Mix3({ 0.72f, 0.60f, 0.36f }, { 0.58f, 0.46f, 0.28f }, rng.f()));
+                    }
+                    minH = 1.2f; slope = 0.35f;
+                    break;
+                case VS_STATION:
+                    b.kind = BK_STATION; b.w = rng.r(8.0f, 12.0f); b.d = rng.r(5.0f, 7.0f); b.h = 3.0f;
+                    b.wall = ToColor({ 0.93f, 0.93f, 0.90f }); b.roof = ToColor({ 0.70f, 0.72f, 0.72f });
+                    minH = 1.0f; slope = 0.3f;
+                    break;
+                case VS_HARBOR:
+                    if (hypotf(p.x - shore.x, p.z - shore.z) < 120.0f) {        // canneries and boat sheds by the water
+                        b.kind = BK_SHED; b.w = rng.r(16.0f, 26.0f); b.d = rng.r(12.0f, 16.0f); b.h = 6.0f;
+                        static const Vector3 wall[] = { { 0.55f, 0.50f, 0.45f }, { 0.62f, 0.30f, 0.22f }, { 0.75f, 0.72f, 0.65f } };
+                        b.wall = PickColor(rng, wall, 3); b.roof = ToColor({ 0.45f, 0.47f, 0.48f });
+                        break;
+                    }
+                    // fall through: houses further back
+                case VS_TOWN:
+                case VS_PIERTOWN: {
+                    static const Vector3 wall[] = { { 0.96f, 0.92f, 0.70f }, { 0.70f, 0.80f, 0.68f }, { 0.68f, 0.80f, 0.90f },
+                                                    { 0.97f, 0.96f, 0.92f }, { 0.97f, 0.80f, 0.68f }, { 0.80f, 0.74f, 0.88f } };
+                    static const Vector3 roof[] = { { 0.35f, 0.35f, 0.38f }, { 0.45f, 0.32f, 0.25f }, { 0.65f, 0.30f, 0.20f } };
+                    b.kind = BK_HOUSE; b.w = rng.r(8.0f, 11.0f); b.d = rng.r(9.0f, 12.0f); b.h = 3.0f; b.floors = rng.f() < 0.35f ? 2 : 1;
+                    b.wall = PickColor(rng, wall, 6); b.roof = PickColor(rng, roof, 3);
+                    minH = 2.0f; slope = 0.45f;
+                    break;
+                }
+                case VS_ARCTIC: {
+                    static const Vector3 wall[] = { { 0.78f, 0.12f, 0.10f }, { 0.95f, 0.78f, 0.18f }, { 0.15f, 0.33f, 0.68f },
+                                                    { 0.20f, 0.55f, 0.35f }, { 0.20f, 0.62f, 0.68f }, { 0.92f, 0.45f, 0.15f } };
+                    b.kind = BK_ARCTIC; b.w = rng.r(6.0f, 9.0f); b.d = rng.r(7.0f, 10.0f); b.h = 2.8f; b.floors = rng.f() < 0.3f ? 2 : 1;
+                    b.wall = PickColor(rng, wall, 6); b.roof = ToColor(Mix3({ 0.12f, 0.12f, 0.14f }, { 0.25f, 0.24f, 0.24f }, rng.f()));
+                    minH = 2.0f; slope = 0.38f;               // they stand on stone footings on the rocks
+                    break;
+                }
+            }
+            if (FitBuilding(loc, b, minH, slope, S.buildings)) { S.buildings.push_back(b); count++; }
+        }
+
+        // ---- a pier straight out to sea, with boats tied up along it ----
+        if (sp.pier > 0.0f) {
+            Vector3 a = { shore.x - V.seaward.x * 6.0f, 0, shore.z - V.seaward.z * 6.0f };
+            float L = sp.pier;
+            while (L < sp.pier * 3.0f && LocationHeight(loc, shore.x + V.seaward.x * L, shore.z + V.seaward.z * L) > -3.0f) L += 10.0f;
+            Vector3 b = { shore.x + V.seaward.x * L, 0, shore.z + V.seaward.z * L };
+            float width = sp.style == VS_PIERTOWN ? 12.0f : sp.style == VS_RESORT || sp.style == VS_TOWN ? 4.5f : 2.6f;
+            S.piers.push_back({ a, b, width });
+            int boatA = loc == 0 ? (sp.style == VS_RESORT ? BOAT_SAIL : BOAT_CANOE) : loc == 1 ? BOAT_FISHING : BOAT_FISHING;
+            int boatB = loc == 0 ? BOAT_DINGHY : loc == 1 ? BOAT_SAIL : BOAT_KAYAK;
+            float yawP = atan2f(V.seaward.x, V.seaward.z);
+            for (float t = 30.0f; t < L - 6.0f; t += 16.0f) {
+                for (int side = -1; side <= 1; side += 2) {
+                    if (rng.f() < 0.35f) continue;
+                    float off = 0.5f * width + 2.6f;
+                    float x = shore.x + V.seaward.x * t + along.x * off * side, z = shore.z + V.seaward.z * t + along.z * off * side;
+                    if (LocationHeight(loc, x, z) > -1.5f) continue;
+                    S.boats.push_back({ rng.f() < 0.6f ? boatA : boatB, x, z, yawP + (rng.f() < 0.5f ? 0.0f : PI) });
+                }
+            }
+        }
+        // a few boats at anchor off the village
+        for (int k = 0; k < 6; k++) {
+            float t = rng.r(40.0f, 220.0f), u = rng.r(-1.0f, 1.0f) * V.r;
+            float x = shore.x + V.seaward.x * t + along.x * u, z = shore.z + V.seaward.z * t + along.z * u;
+            if (LocationHeight(loc, x, z) > -2.5f) continue;
+            int kind = loc == 0 ? (rng.f() < 0.5f ? BOAT_SAIL : BOAT_DINGHY) : loc == 1 ? (rng.f() < 0.5f ? BOAT_SAIL : BOAT_FISHING) : BOAT_FISHING;
+            S.boats.push_back({ kind, x, z, rng.r(0, 2.0f * PI) });
+        }
+    }
+    return S;
+}
+static const Settlements& GetSettlements(int loc) {   // made once, the first time it's needed
+    static const Settlements S[3] = { MakeSettlements(0), MakeSettlements(1), MakeSettlements(2) };
+    return S[loc];
+}
+
+// Ground colour inside villages: streets and lawns in the towns, sandy earth or gravel around huts and houses.
+// Returns how strongly it replaces the natural ground colour (0 = not in a village).
+static float VillageGround(int loc, float x, float z, float h, Vector3* c) {
+    if (h < 0.3f) return 0.0f;
+    const Settlements& S = GetSettlements(loc);
+    for (size_t vi = 0; vi < S.villages.size(); vi++) {
+        const Village& V = S.villages[vi];
+        float dx = x - V.x, dz = z - V.z, d2 = dx * dx + dz * dz;
+        if (d2 > (V.r * 1.2f) * (V.r * 1.2f)) continue;
+        float d = sqrtf(d2) / V.r;
+        float n = Fbm2(x * 0.07f, z * 0.07f, 2);
+        float yard = 0.0f;                                       // packed ground around each building
+        for (const Building& b : S.buildings) {
+            if (b.village != (int)vi) continue;
+            float rr = 0.6f * fmaxf(b.w, b.d) + 2.5f, e = hypotf(x - b.x, z - b.z);
+            if (e < rr + 3.0f) yard = fmaxf(yard, SmoothStepF(rr + 3.0f, rr, e));
+        }
+        if (V.style == VS_TOWN || V.style == VS_PIERTOWN || V.style == VS_HARBOR) {
+            float yaw = atan2f(V.seaward.x, V.seaward.z), cs = cosf(yaw), sn = sinf(yaw);
+            float lu = dx * cs - dz * sn, lv = dx * sn + dz * cs;    // the frame the houses were laid out in
+            float su = fabsf(fmodf(fabsf(lu), 54.0f) - 27.0f), sv = fabsf(fmodf(fabsf(lv), 54.0f) - 27.0f);
+            bool street = (su > 23.5f || sv > 23.5f) && d < 1.0f;
+            Vector3 lawn = Mix3({ 0.34f, 0.50f, 0.22f }, { 0.50f, 0.54f, 0.30f }, n);
+            *c = street ? Vector3{ 0.31f, 0.31f, 0.32f } : Mix3(lawn, { 0.48f, 0.44f, 0.38f }, yard * 0.4f);
+            return street ? 1.0f : SmoothStepF(1.2f, 0.95f, d);
+        }
+        *c = V.style == VS_ARCTIC ? Mix3({ 0.46f, 0.44f, 0.41f }, { 0.56f, 0.53f, 0.49f }, n)    // gravel
+                                  : Mix3({ 0.80f, 0.70f, 0.52f }, { 0.68f, 0.58f, 0.42f }, n);   // sandy earth
+        return fmaxf(yard, SmoothStepF(0.45f, 0.2f, d));
+    }
+    return 0.0f;
 }
 
 static Color TerrainColor(int loc, float x, float z, float h, float ny) {
@@ -389,7 +749,19 @@ static Color TerrainColor(int loc, float x, float z, float h, float ny) {
             Vector3 rock = Mix3({ 0.28f, 0.27f, 0.28f }, { 0.38f, 0.36f, 0.35f }, n);
             float snow = SmoothStepF(0.6f, 0.78f, ny) * SmoothStepF(10.0f, 60.0f, h);
             c = Mix3(rock, { 0.93f, 0.95f, 0.99f }, snow);
+            // tundra: low green-brown plants on the gentler, lower slopes
+            float tundra = SmoothStepF(0.75f, 0.9f, ny) * SmoothStepF(250.0f, 60.0f, h) * SmoothStepF(1.5f, 6.0f, h) * (1.0f - snow);
+            c = Mix3(c, Mix3({ 0.36f, 0.38f, 0.22f }, { 0.48f, 0.40f, 0.26f }, n), tundra * 0.85f);
         }
+    }
+    if (h > 0.5f) {                     // bare rock where the ground is steep or knobbly
+        float knob = Ridged2(x * 0.017f + 3.1f, z * 0.017f - 7.3f, 3);
+        float rock = fmaxf(SmoothStepF(0.80f, 0.62f, ny), SmoothStepF(0.72f, 0.9f, knob) * SmoothStepF(0.9f, 0.75f, ny)) * SmoothStepF(3.0f, 8.0f, h);
+        Vector3 rc = loc == 0 ? Vector3{ 0.52f, 0.47f, 0.40f } : loc == 1 ? Vector3{ 0.50f, 0.45f, 0.38f } : Vector3{ 0.33f, 0.32f, 0.33f };
+        if (loc != 2) c = Mix3(c, Vector3Scale(rc, 0.85f + 0.3f * n), rock * 0.8f);
+        Vector3 vg;
+        float vb = VillageGround(loc, x, z, h, &vg);
+        if (vb > 0.0f) c = Mix3(c, vg, vb);
     }
     return ToColor(c);
 }
@@ -573,7 +945,13 @@ void main() { vDir = vertexPosition; gl_Position = mvp * vec4(vertexPosition, 1.
 static const char* SKY_FS = R"(
 in vec3 vDir;
 out vec4 finalColor;
-void main() { finalColor = vec4(skyColor(normalize(vDir), true), 1.0); }
+void main() {
+    vec3 d = normalize(vDir);
+    // Under water you never see the sky directly - only water. Without this, a thin bright line of sky
+    // showed at the far horizon, in the gap between the edge of the water surface and the fogged seabed.
+    if (camUnder > 0.5) { finalColor = vec4(waterScatter(d), 1.0); return; }
+    finalColor = vec4(skyColor(d, true), 1.0);
+}
 )";
 
 // ---- Terrain, coral, plants, animals, ice (lit, with underwater absorption + caustics) ----
@@ -633,6 +1011,97 @@ void main() {
     vNormal = normalize(mat3(M) * vertexNormal);
     vColor = vertexColor;
     gl_Position = mvp * wp;
+}
+)";
+// People and land animals (instanced). Vertex alpha says which body part a vertex belongs to;
+// legs, arms, head and tail are swung around their joints. The matrix carries the step phase and swing.
+static const char* CREATURE_VS = R"(
+in vec3 vertexPosition;
+in vec3 vertexNormal;
+in vec4 vertexColor;
+in mat4 instanceTransform;
+uniform mat4 mvp;
+uniform vec4 pivots;   // x: hip height, y: shoulder height, z: front legs z, w: back legs z
+uniform vec4 gait;     // step phase offset of legs 1-4
+uniform vec4 extra;    // x: arm swing, y: head bob, z: tail wag, w: where the tail starts (z)
+out vec3 vPos;
+out vec3 vNormal;
+out vec4 vColor;
+vec3 rotX(vec3 v, float a) { float c = cos(a), s = sin(a); return vec3(v.x, c*v.y - s*v.z, s*v.y + c*v.z); }
+vec3 rotY(vec3 v, float a) { float c = cos(a), s = sin(a); return vec3(c*v.x + s*v.z, v.y, -s*v.x + c*v.z); }
+void main() {
+    mat4 M = instanceTransform;
+    float phase = M[0][3], swing = M[1][3];
+    M[0][3] = 0.0; M[1][3] = 0.0;
+    vec3 p = vertexPosition, n = vertexNormal;
+    int part = int(floor((1.0 - vertexColor.a) * 51.0 + 0.5));
+    if (part >= 1 && part <= 4) {                      // legs swing from the hip / shoulder
+        vec3 pv = vec3(0.0, pivots.x, part <= 2 ? pivots.z : pivots.w);
+        float a = swing * sin(phase + gait[part - 1]);
+        p = pv + rotX(p - pv, a); n = rotX(n, a);
+    } else if (part == 5 || part == 6) {               // arms swing opposite to the legs
+        vec3 pv = vec3(0.0, pivots.y, 0.0);
+        float a = -swing * extra.x * sin(phase + gait[part - 5]);
+        p = pv + rotX(p - pv, a); n = rotX(n, a);
+    } else if (part == 7) {                            // head bobs with each step
+        p.y += extra.y * (swing > 0.0 ? 1.0 : 0.0) * sin(phase * 2.0) + extra.y * 0.0;
+        if (swing > 0.0 && pivots.x == 0.0) p.y += swing * 0.6 * max(sin(phase), 0.0);   // lying animals lift their head
+    } else if (part == 8) {                            // tail wags
+        vec3 pv = vec3(0.0, p.y, extra.w);
+        float a = extra.z * sin(phase * 1.5);
+        p = pv + rotY(p - pv, a); n = rotY(n, a);
+    }
+    vec4 wp = M * vec4(p, 1.0);
+    vPos = wp.xyz;
+    vNormal = normalize(mat3(M) * n);
+    vColor = vec4(vertexColor.rgb, 1.0);
+    gl_Position = mvp * wp;
+}
+)";
+// Sand grains (instanced 2 x 2 m patches of tiny triangles, only near you). Each grain sits on the ground
+// height baked into texture0, takes its colour from texture1 (alpha = how sandy the ground is), and is
+// thrown up / pressed down by what you do (texture2: r = stirred up, g = footprints).
+static const char* SAND_VS = R"(
+in vec3 vertexPosition;   // the grain's centre inside its patch (x, z)
+in vec3 vertexNormal;     // this corner's offset from the centre
+in vec4 vertexColor;      // r = brightness, g = warmth, b = random seed, a = size
+in mat4 instanceTransform;
+uniform mat4 mvp;
+uniform float time;
+uniform vec3 camPos;
+uniform vec2 sandOrigin;
+uniform float sandSpan;
+uniform float fadeEnd;
+uniform sampler2D texture0;
+uniform sampler2D texture1;
+uniform sampler2D texture2;
+out vec3 vPos;
+out vec3 vNormal;
+out vec4 vColor;
+void main() {
+    vec3 c = vec3(instanceTransform[3].x + vertexPosition.x, 0.0, instanceTransform[3].z + vertexPosition.z);
+    vec2 uv = (c.xz - sandOrigin) / sandSpan;
+    float h = texture(texture0, uv).r;
+    vec4 gc = texture(texture1, uv);
+    vec4 d  = texture(texture2, uv);
+    float seed = vertexColor.b;
+    float dist = length(vec3(c.x, h, c.z) - camPos);
+    float size = vertexColor.a * gc.a * (1.0 - smoothstep(fadeEnd * 0.6, fadeEnd, dist));   // only on sand; shrink away at the edge
+    float stir = d.r;
+    // stirred grains swirl up into the water and drift back down as the stirring dies away
+    float ang = seed * 80.0 + time * (0.5 + seed);
+    c.xz += stir * (0.15 + 0.35 * seed) * vec2(cos(ang), sin(ang));
+    c.y = h + 0.012 + stir * stir * (0.05 + 0.9 * seed) * (0.85 + 0.15 * sin(time * 1.7 + seed * 40.0)) - d.g * 0.045;
+    vec3 o = vertexNormal * size;
+    if (stir > 0.01) {                       // tumbling
+        float a = time * 4.0 * seed * stir + seed * 20.0;
+        o = vec3(o.x * cos(a) - o.y * sin(a), o.x * sin(a) + o.y * cos(a), o.z);
+    }
+    vec3 p = c + o;
+    vPos = p;
+    vNormal = normalize(vec3(fract(seed * 13.7) - 0.5, 1.1, fract(seed * 7.3) - 0.5));
+    vColor = vec4(gc.rgb * vertexColor.r * 1.6 * mix(vec3(1.0), vec3(1.08, 1.0, 0.88), vertexColor.g), 1.0);
+    gl_Position = mvp * vec4(p, 1.0);
 }
 )";
 static const char* WORLD_FS = R"(
@@ -906,15 +1375,16 @@ struct MeshBuilder {
 // Smooth-shaded height grid split into tiles (so each tile fits 16-bit indices)
 static void BuildTiledGrid(std::vector<Mesh>& out, const std::vector<float>& ax, const std::vector<float>& az,
                            const std::function<float(float, float)>& heightFn,
-                           const std::function<Color(float, float, float, float)>& colorFn, bool skirt,
+                           const std::function<Color(float, float, float, float)>& colorFn, int skirt,
                            std::vector<float>* heightsOut = nullptr) {
     int NX = (int)ax.size(), NZ = (int)az.size();
     std::vector<float> H(NX * NZ);
     std::vector<Vector3> Nn(NX * NZ);
     std::vector<Color> Cc(NX * NZ, WHITE);
-    for (int j = 0; j < NZ; j++)
+    ParallelFor(NZ, [&](int j) {
         for (int i = 0; i < NX; i++) H[j * NX + i] = heightFn(ax[i], az[j]);
-    for (int j = 0; j < NZ; j++)
+    });
+    ParallelFor(NZ, [&](int j) {
         for (int i = 0; i < NX; i++) {
             int i0 = i > 0 ? i - 1 : i, i1 = i < NX - 1 ? i + 1 : i;
             int j0 = j > 0 ? j - 1 : j, j1 = j < NZ - 1 ? j + 1 : j;
@@ -923,11 +1393,14 @@ static void BuildTiledGrid(std::vector<Mesh>& out, const std::vector<float>& ax,
             Nn[j * NX + i] = Vector3Normalize({ -dhdx, 1.0f, -dhdz });
             if (colorFn) Cc[j * NX + i] = colorFn(ax[i], az[j], H[j * NX + i], Nn[j * NX + i].y);
         }
+    });
     if (heightsOut) *heightsOut = H;
-    if (skirt) {   // pull the outer edge down so no cracks show where this patch meets the big terrain
-        for (int i = 0; i < NX; i++) { H[i] -= 6.0f; H[(NZ - 1) * NX + i] -= 6.0f; }
-        for (int j = 1; j < NZ - 1; j++) { H[j * NX] -= 6.0f; H[j * NX + NX - 1] -= 6.0f; }
-    }
+    // pull the outer edges down so no cracks show where this patch meets the big terrain
+    // (skirt bits: 1 = -x edge, 2 = +x, 4 = -z, 8 = +z)
+    std::vector<bool> dropped(NX * NZ, false);
+    auto drop = [&](int g) { if (!dropped[g]) { H[g] -= 6.0f; dropped[g] = true; } };
+    for (int j = 0; j < NZ; j++) { if (skirt & 1) drop(j * NX); if (skirt & 2) drop(j * NX + NX - 1); }
+    for (int i = 0; i < NX; i++) { if (skirt & 4) drop(i); if (skirt & 8) drop((NZ - 1) * NX + i); }
     const int T = 127;
     for (int tz = 0; tz < NZ - 1; tz += T)
         for (int tx = 0; tx < NX - 1; tx += T) {
@@ -994,11 +1467,6 @@ static std::vector<float> WarpedAxis(int n, float R, float k) {
         float u = -1.0f + 2.0f * i / n;
         a[i] = R * (k * u + (1.0f - k) * u * u * u);
     }
-    return a;
-}
-static std::vector<float> UniformAxis(float from, float to, int cells) {
-    std::vector<float> a(cells + 1);
-    for (int i = 0; i <= cells; i++) a[i] = from + (to - from) * i / cells;
     return a;
 }
 
@@ -1200,51 +1668,183 @@ static void AddDomeCoral(MeshBuilder& mb, Rng& rng, Vector3 base, float r, Color
     AddBlob(mb, rng, Vector3Subtract(base, Vector3Scale(UP, 0.05f * r)), { r, r * rng.r(0.6f, 0.9f), r }, 3, 8, col, 0.12f, 0.08f, true, true);
 }
 
-// Giant kelp (Monterey): stalks rise from a holdfast on the bottom. If they reach the surface they spread out
-// as a floating canopy. maxHeight lets them stop short - the deep-canyon kelp is 100-500 m tall (fantasy-sized:
-// real giant kelp tops out around 45-60 m).
-static void AddKelp(MeshBuilder& mb, Rng& rng, Vector3 base, float maxHeight = 1e9f) {
-    float water = -0.4f - base.y;                // distance up to just under the surface
+// Giant kelp (Monterey). Each plant is a holdfast gripping the bottom with root-like haptera, and several
+// stalks (stipes) rising from it. Every stalk carries a blade at each node - a long, ruffled leaf on a
+// little gas bladder (pneumatocyst) that keeps it afloat. Stalks that reach the surface keep growing
+// along it and form the floating canopy. maxHeight lets deep-canyon kelp stop short: it is 100-500 m tall
+// (fantasy-sized: real giant kelp tops out around 45-60 m).
+// lod: 0 = full detail (near you), 1 = medium (200-600 m away), 2 = low (out to 2 km). All three use the same
+// layout - same stalks, same curves - so the plant doesn't change shape when it switches.
+static const Color KELP_STALK = { 107, 87, 31, 255 };
+static Color KelpBladeColor(Rng& rng) { return ToColor(Mix3({ 0.64f, 0.52f, 0.17f }, { 0.48f, 0.42f, 0.12f }, rng.f())); }
+
+// One blade: a tapering, ruffled strip that starts out from the stalk and bends to stream with the current
+static void AddKelpBlade(MeshBuilder& mb, Rng& rng, Vector3 root, Vector3 out, Vector3 stream, float L, float W,
+                         float sway, Color col, bool flat, int sections, bool ruffled, bool bladder) {
+    if (bladder) {                                        // gas bladder: a small spindle at the base
+        Vector3 u, v; Basis(out, &u, &v);
+        float bl = 0.16f * L, br = 0.06f * L;
+        Vector3 a = root, b = Vector3Add(root, Vector3Scale(out, bl)), m = Vector3Lerp(a, b, 0.45f);
+        Color bc = WithTallSway(Shade(col, 1.12f), sway);
+        Vector3 ring[3];
+        for (int k = 0; k < 3; k++) {
+            float ang = 2.0944f * k;
+            ring[k] = Vector3Add(m, Vector3Add(Vector3Scale(u, cosf(ang) * br), Vector3Scale(v, sinf(ang) * br)));
+        }
+        for (int k = 0; k < 3; k++) { mb.triIn(a, ring[k], ring[(k + 1) % 3], bc, m); mb.triIn(b, ring[k], ring[(k + 1) % 3], bc, m); }
+        root = b;
+    }
+    float ruff = rng.r(0, 6.28f);
+    if (sections <= 1) {                                  // far away: just a diamond
+        Vector3 dir = Vector3Normalize(Vector3Lerp(out, stream, 0.6f));
+        if (flat) { dir.y = 0; dir = Vector3Normalize(dir); }
+        Vector3 nrm = flat ? UP : Vector3Normalize(Vector3CrossProduct(dir, fabsf(dir.y) > 0.9f ? stream : UP));
+        Vector3 sideV = Vector3Normalize(Vector3CrossProduct(nrm, dir));
+        Vector3 tip = Vector3Add(root, Vector3Scale(dir, L)), m = Vector3Add(root, Vector3Scale(dir, 0.4f * L));
+        Color cm = WithTallSway(Shade(col, 0.9f), sway), ce = WithTallSway(col, sway);
+        mb.tri(root, Vector3Add(m, Vector3Scale(sideV, W)), tip, cm, ce, ce, nrm);
+        mb.tri(root, tip, Vector3Subtract(m, Vector3Scale(sideV, W)), cm, ce, ce, nrm);
+        return;
+    }
+    Vector3 C0 = root, L0 = root, R0 = root;
+    Vector3 c = root;
+    for (int j = 1; j <= sections; j++) {
+        float t = (float)j / sections;
+        Vector3 dir = Vector3Normalize(Vector3Lerp(out, stream, fminf(1.0f, t * 1.3f)));
+        if (flat) dir.y = 0;
+        dir = Vector3Normalize(dir);
+        c = Vector3Add(c, Vector3Scale(dir, L / sections));
+        if (flat) c.y = root.y;
+        Vector3 nrm = flat ? UP : Vector3Normalize(Vector3CrossProduct(dir, fabsf(dir.y) > 0.9f ? stream : UP));
+        Vector3 side = Vector3Normalize(Vector3CrossProduct(nrm, dir));
+        if (flat) nrm = UP;
+        float wdt = W * sinf(PI * powf(fminf(t, 0.999f), 0.65f)) + (j == sections ? 0.0f : 0.05f * W);
+        float r1 = ruffled ? 0.35f * wdt * sinf(j * 2.6f + ruff) : 0.0f, r2 = ruffled ? 0.35f * wdt * sinf(j * 2.6f + ruff + 1.7f) : 0.0f;
+        Vector3 Lp = Vector3Add(Vector3Add(c, Vector3Scale(side, wdt)), Vector3Scale(nrm, r1));
+        Vector3 Rp = Vector3Add(Vector3Subtract(c, Vector3Scale(side, wdt)), Vector3Scale(nrm, r2));
+        Color mid = WithTallSway(Shade(col, 0.82f + 0.1f * t), sway), edge = WithTallSway(Shade(col, 1.0f + 0.12f * t), sway);
+        mb.tri(C0, L0, Lp, mid, edge, edge, nrm);
+        mb.tri(C0, Lp, c, mid, edge, mid, nrm);
+        mb.tri(C0, R0, Rp, mid, edge, edge, nrm);
+        mb.tri(C0, Rp, c, mid, edge, mid, nrm);
+        C0 = c; L0 = Lp; R0 = Rp;
+    }
+}
+
+static void AddKelp(MeshBuilder& mb, Rng& rng, Vector3 base, float maxHeight = 1e9f, int lod = 0) {
+    float water = -0.4f - base.y;                 // distance up to just under the surface
     float height = fminf(water, maxHeight);
     if (height < 3.0f) return;
     bool canopy = height >= water - 0.01f;
-    float segLen = fmaxf(2.5f, height / 40.0f);  // very tall kelp is built from longer pieces...
-    float k = segLen / 2.5f;                     // ...with bigger blades and thicker stalks
-    float sw = 0.05f * powf(k, 0.7f);
-    AddBlob(mb, rng, base, Vector3Scale({ 0.35f, 0.2f, 0.35f }, sqrtf(k)), 2, 5, ToColor({ 0.32f, 0.26f, 0.12f }), 0.3f, 0.2f, true);   // holdfast
-    int n = rng.i(2, 4);
-    for (int st = 0; st < n; st++) {
-        float ang = rng.r(0, 2.0f * PI);
-        Vector3 drift = { cosf(ang), 0, sinf(ang) };           // the current bends it a little
+    float segLen = fmaxf(2.0f, height / 45.0f);   // very tall kelp is built from longer pieces...
+    float k = segLen / 2.0f;                      // ...with bigger blades and thicker stalks
+    float sk = sqrtf(k);
+
+    // ---- layout (identical for every level of detail) ----
+    int n = rng.i(3, 6);
+    uint32_t holdSeed = rng.next();
+    struct Stipe { float ang, h, wob, jx, jz; uint32_t seed; };
+    Stipe st[6];
+    for (int s = 0; s < n; s++) {
+        st[s].ang = rng.r(-0.6f, 0.6f);           // spread around the main current direction
+        float roll = rng.f();
+        st[s].h = (s == 0 || roll < 0.65f) ? height : height * rng.r(0.45f, 0.9f);   // some are still growing
+        st[s].wob = rng.r(0, 6.28f);
+        st[s].jx = rng.r(-0.25f, 0.25f) * sk; st[s].jz = rng.r(-0.25f, 0.25f) * sk;
+        st[s].seed = rng.next();
+    }
+    float current = rng.r(0, 2.0f * PI);          // which way the water pushes this plant
+
+    // ---- holdfast ----
+    Rng hr(holdSeed);
+    Color hc = ToColor({ 0.34f, 0.27f, 0.12f });
+    if (lod == 0) {
+        AddBlob(mb, hr, base, Vector3Scale({ 0.38f, 0.26f, 0.38f }, sk), 3, 7, hc, 0.35f, 0.2f, true);
+        int nh = 8;
+        for (int i = 0; i < nh; i++) {                 // haptera: little roots spreading over the rocks
+            float a = 2.0f * PI * i / nh + hr.r(-0.3f, 0.3f), r = hr.r(0.6f, 1.0f) * sk;
+            Vector3 d = { cosf(a), 0, sinf(a) };
+            Vector3 p0 = Vector3Add(base, Vector3Scale(UP, 0.15f * sk));
+            Vector3 p1 = Vector3Add(Vector3Add(base, Vector3Scale(d, 0.45f * r)), Vector3Scale(UP, 0.12f * sk));
+            Vector3 p2 = Vector3Add(Vector3Add(base, Vector3Scale(d, r)), Vector3Scale(UP, -0.08f));
+            AddTube(mb, p0, p1, 0.06f * sk, 0.045f * sk, 3, hc, hc, hc, CAP_NONE);
+            AddTube(mb, p1, p2, 0.045f * sk, 0.02f * sk, 3, Shade(hc, 0.9f), Shade(hc, 0.9f), hc, CAP_NONE);
+        }
+    } else if (lod == 1) {
+        AddBlob(mb, hr, base, Vector3Scale({ 0.45f, 0.25f, 0.45f }, sk), 1, 4, hc, 0.2f, 0.1f, true);
+    }
+
+    // ---- stalks ----
+    int stalkSides = lod == 0 ? 4 : 3;
+    float bladeEvery = lod == 0 ? 1.0f : lod == 1 ? 2.0f : 3.0f;   // fewer, bigger blades further away
+    int drawn = lod == 0 ? n : lod == 1 ? std::min(n, 3) : std::min(n, 2);   // far away, fewer (thicker) stalks
+    for (int s = 0; s < drawn; s++) {
+        const Stipe& S = st[s];
+        Rng sr(S.seed);
+        float ang = current + S.ang;
+        Vector3 drift = { cosf(ang), 0, sinf(ang) };              // the current bends it a little
         Vector3 side = Vector3Normalize(Vector3CrossProduct(UP, drift));
-        float lean = fminf(height * 0.12f, 25.0f);
-        int segs = std::max(3, (int)(height / segLen));
-        Vector3 prev = Vector3Add(base, { rng.r(-0.2f, 0.2f), 0.1f, rng.r(-0.2f, 0.2f) });
+        float hs = S.h, lean = fminf(hs * 0.12f, 25.0f), wob = fminf(0.03f * hs, 3.0f);
+        bool reaches = canopy && hs >= height - 0.01f;
+        float sl = segLen * bladeEvery;
+        int segs = std::max(3, (int)(hs / sl));
+        if (lod == 2) segs = std::min(segs, hs > 60.0f ? 8 : 4);
+        if (lod == 1) segs = std::min(segs, hs > 60.0f ? 16 : 6);
+        float sw = 0.045f * powf(k, 0.7f) * (lod == 0 ? 1.0f : lod == 1 ? 2.5f : 4.0f);   // thicker far away, so it doesn't vanish
+        Vector3 b0 = { base.x + S.jx, base.y + 0.1f, base.z + S.jz };
+        auto P = [&](float t) {
+            Vector3 p = Vector3Add(b0, Vector3Add(Vector3Scale(UP, hs * t), Vector3Scale(drift, lean * t * t)));
+            return Vector3Add(p, Vector3Scale(side, wob * sinf(t * 5.0f + S.wob) * t));
+        };
+        float bladeL = lod == 0 ? 1.9f * sk : 1.6f * sk * bladeEvery + 0.3f;
+        float bladeW = (lod == 0 ? 0.2f : 0.24f) * sk * (lod == 2 ? 1.5f : 1.0f);
+        int sections = lod == 0 ? 3 : 1;
+        int perNode = lod == 2 ? 1 : 2;                   // a blade on each side of every node (one, far away)
+        Vector3 prev = b0;
         float wPrev = 0.0f;
-        for (int i = 1; i <= segs + (canopy ? 2 : 0); i++) {   // the last two pieces lie along the surface
+        int extra = reaches ? (lod == 0 ? 5 : lod == 1 ? 2 : 1) : 0;   // pieces lying along the surface
+        Vector3 surfDir = drift;
+        for (int i = 1; i <= segs + extra; i++) {
             Vector3 p;
-            if (i <= segs) {
-                float t = (float)i / segs;
-                p = Vector3Add(base, Vector3Add(Vector3Scale(UP, height * t), Vector3Scale(drift, lean * t * t)));
-            } else {
-                p = Vector3Add(prev, Vector3Scale(drift, rng.r(1.5f, 2.5f) * k));
+            bool onTop = i > segs;
+            if (!onTop) p = P((float)i / segs);
+            else {
+                surfDir = Vector3Normalize(Vector3Add(surfDir, Vector3Scale(side, sr.r(-0.35f, 0.35f))));
+                p = Vector3Add(prev, Vector3Scale(surfDir, 1.6f * k * bladeEvery));
                 p.y = -0.4f;
             }
-            float wCur = fminf(1.0f, (float)i / segs);
-            Color stalkA = WithTallSway(ToColor({ 0.42f, 0.34f, 0.12f }), wPrev), stalkB = WithTallSway(ToColor({ 0.42f, 0.34f, 0.12f }), wCur);
-            Vector3 a0 = Vector3Add(prev, Vector3Scale(side, sw)), a1 = Vector3Subtract(prev, Vector3Scale(side, sw));
-            Vector3 b0 = Vector3Add(p, Vector3Scale(side, sw)),    b1 = Vector3Subtract(p, Vector3Scale(side, sw));
-            mb.tri(a0, a1, b1, stalkA, stalkA, stalkB, drift);
-            mb.tri(a0, b1, b0, stalkA, stalkB, stalkB, drift);
-            // a long golden-brown blade on alternating sides
-            float sg = (i % 2) ? 1.0f : -1.0f;
-            Vector3 bdir = Vector3Normalize(Vector3Add(Vector3Scale(side, sg), Vector3Scale(UP, i <= segs ? 0.6f : 0.0f)));
-            Vector3 tip = Vector3Add(p, Vector3Scale(bdir, rng.r(0.9f, 1.4f) * k));
-            Vector3 mid = Vector3Lerp(p, tip, 0.4f), wv = Vector3Scale(drift, rng.r(0.12f, 0.2f) * k);
-            Color bl = WithTallSway(ToColor(Mix3({ 0.62f, 0.50f, 0.16f }, { 0.50f, 0.42f, 0.12f }, rng.f())), wCur);
-            mb.tri(p, Vector3Add(mid, wv), tip, bl, UP);
-            mb.tri(p, tip, Vector3Subtract(mid, wv), Shade(bl, 0.85f), UP);
+            float wCur = onTop ? 1.0f : (float)i / segs;
+            if (lod < 2) AddTube(mb, prev, p, sw, sw, stalkSides, WithTallSway(Shade(KELP_STALK, 0.85f), wPrev), WithTallSway(KELP_STALK, wCur),
+                                 KELP_STALK, CAP_NONE);
+            else {                                        // far: a flat strip facing across the current
+                Color ca = WithTallSway(Shade(KELP_STALK, 0.85f), wPrev), cb = WithTallSway(KELP_STALK, wCur);
+                mb.tri(Vector3Add(prev, Vector3Scale(side, sw)), Vector3Subtract(prev, Vector3Scale(side, sw)), Vector3Subtract(p, Vector3Scale(side, sw)), ca, ca, cb, drift);
+                mb.tri(Vector3Add(prev, Vector3Scale(side, sw)), Vector3Subtract(p, Vector3Scale(side, sw)), Vector3Add(p, Vector3Scale(side, sw)), ca, cb, cb, drift);
+            }
+            // blades spiral around the stalk (each turned ~137 degrees from the last) and stream with the current
+            Color bc = KelpBladeColor(sr);
+            if (!onTop) {
+                for (int b = 0; b < perNode; b++) {
+                    float spin = i * 2.4f + S.wob + b * 2.6f;
+                    Vector3 radial = Vector3Add(Vector3Scale(side, cosf(spin)), Vector3Scale(drift, sinf(spin)));
+                    Vector3 out = Vector3Normalize(Vector3Add(radial, Vector3Scale(UP, 0.6f)));
+                    Vector3 stream = Vector3Normalize(Vector3Add(Vector3Scale(drift, 0.8f), Vector3Scale(UP, 0.45f)));
+                    Vector3 at = b == 0 ? p : Vector3Lerp(prev, p, 0.5f);   // the second one halfway along the piece
+                    AddKelpBlade(mb, sr, at, out, stream, bladeL * sr.r(0.8f, 1.2f), bladeW, b == 0 ? wCur : 0.5f * (wPrev + wCur),
+                                 b == 0 ? bc : Shade(bc, 0.92f), false, sections, lod == 0, lod == 0);
+                }
+            } else {                                      // canopy: blades lie flat on the surface, fanned out on both sides
+                for (int sgn = -1; sgn <= 1; sgn += 2) {
+                    Vector3 out = Vector3Normalize(Vector3Add(Vector3Scale(side, (float)sgn), Vector3Scale(surfDir, 0.6f)));
+                    AddKelpBlade(mb, sr, p, out, surfDir, bladeL * sr.r(0.8f, 1.2f), bladeW * 1.2f, 1.0f, bc, true, sections, lod == 0, lod == 0);
+                    if (lod > 0) break;
+                }
+            }
             prev = p; wPrev = wCur;
+        }
+        if (!reaches && lod == 0) {                       // a growing tip: the curved "scimitar" blade at the top
+            Vector3 out = Vector3Normalize(Vector3Add(drift, Vector3Scale(UP, 1.2f)));
+            AddKelpBlade(mb, sr, prev, out, Vector3Normalize(Vector3Add(drift, UP)), bladeL * 0.8f, bladeW * 0.8f, 1.0f, KelpBladeColor(sr), false, 3, true, false);
         }
     }
 }
@@ -1324,78 +1924,1176 @@ static void AddCoralCluster(MeshBuilder& mb, Rng& rng, const GroundSampler& gs, 
     if (obs) obs->push_back({ cx, cz, 1.25f * S, topY });
 }
 
-// ---------------- ISLAND PLANTS ----------------
-static void AddPalm(MeshBuilder& mb, Rng& rng, Vector3 base, Vector3 leanDir, float H) {
-    const int SEG = 5;
-    float lean = rng.r(0.12f, 0.4f);
-    auto P = [&](float t) {
-        return Vector3Add(Vector3Add(base, Vector3Scale(UP, H * t)), Vector3Scale(leanDir, H * lean * powf(t, 1.7f)));
-    };
-    Color barkA = ToColor({ 0.50f, 0.40f, 0.28f }), barkB = ToColor({ 0.40f, 0.31f, 0.22f });
-    for (int i = 0; i < SEG; i++) {
-        float t0 = (float)i / SEG, t1 = (float)(i + 1) / SEG;
-        Color c = (i % 2) ? barkA : barkB;
-        AddTube(mb, P(t0 - (i == 0 ? 0.08f : 0.0f)), P(t1), Lerp(0.28f, 0.17f, t0), Lerp(0.28f, 0.17f, t1), 5,
-                WithSway(c, 0.12f * t0), WithSway(c, 0.12f * t1), c, CAP_NONE);
+// =====================================================================
+//  LAND: detailed plants and buildings. Every builder takes a level of detail:
+//  lod 0 = full detail (close up), 1 = medium (up to ~800 m), 2 = far away (a few triangles).
+// =====================================================================
+static void AddQuad(MeshBuilder& mb, Vector3 a, Vector3 b, Vector3 c, Vector3 d, Color col, Vector3 out) {
+    mb.tri(a, b, c, col, out); mb.tri(a, c, d, col, out);
+}
+// Box standing on 'base' (centre of its bottom), turned by yaw. bottom = also close the underside.
+static void AddBox(MeshBuilder& mb, Vector3 base, float hw, float hd, float h, float yaw, Color col, bool top = true, bool bottom = false) {
+    float c = cosf(yaw), s = sinf(yaw);
+    auto P = [&](float lx, float ly, float lz) { return Vector3{ base.x + lx * c + lz * s, base.y + ly, base.z - lx * s + lz * c }; };
+    Vector3 ctr = P(0, h * 0.5f, 0);
+    Vector3 v[8] = { P(-hw, 0, -hd), P(hw, 0, -hd), P(hw, 0, hd), P(-hw, 0, hd), P(-hw, h, -hd), P(hw, h, -hd), P(hw, h, hd), P(-hw, h, hd) };
+    Color side = Shade(col, 0.92f);
+    for (int k = 0; k < 4; k++) {
+        int a = k, b = (k + 1) % 4;
+        Color cc = (k % 2) ? col : side;
+        mb.triIn(v[a], v[b], v[b + 4], cc, ctr); mb.triIn(v[a], v[b + 4], v[a + 4], cc, ctr);
+    }
+    if (top)    { mb.triIn(v[4], v[5], v[6], Shade(col, 1.05f), ctr); mb.triIn(v[4], v[6], v[7], Shade(col, 1.05f), ctr); }
+    if (bottom) { mb.triIn(v[0], v[1], v[2], Shade(col, 0.7f), ctr); mb.triIn(v[0], v[2], v[3], Shade(col, 0.7f), ctr); }
+}
+// A leaf: a flat diamond from p along 'dir', facing roughly 'face'
+static void AddLeafCard(MeshBuilder& mb, Vector3 p, Vector3 dir, Vector3 face, float L, float W, Color col, float sway) {
+    Vector3 side = Vector3CrossProduct(dir, face);
+    float sl = Vector3Length(side);
+    side = sl > 1e-4f ? Vector3Scale(side, 1.0f / sl) : Vector3{ 1, 0, 0 };
+    Vector3 m = Vector3Add(p, Vector3Scale(dir, 0.4f * L)), tip = Vector3Add(p, Vector3Scale(dir, L));
+    Color c0 = WithSway(Shade(col, 0.85f), sway * 0.6f), c1 = WithSway(col, sway);
+    mb.tri(p, Vector3Add(m, Vector3Scale(side, W)), tip, c0, c1, c1, face);
+    mb.tri(p, tip, Vector3Subtract(m, Vector3Scale(side, W)), c0, c1, c1, face);
+}
+static Vector3 RandDir(Rng& rng, float upBias) {      // random direction, tilted upward by upBias
+    float a = rng.r(0, 2.0f * PI), y = rng.r(-1.0f + upBias, 1.0f), r = sqrtf(fmaxf(0.0f, 1.0f - y * y));
+    return { cosf(a) * r, y, sinf(a) * r };
+}
+// A bunch of leaves round a darker core (the core fills the gaps between leaves)
+static void AddLeafCluster(MeshBuilder& mb, Rng& rng, Vector3 c, float r, Color col, int leaves, float leafL, float sway, float flat = 1.0f) {
+    AddBlob(mb, rng, c, { r * 0.82f, r * 0.72f * flat, r * 0.82f }, 3, 7, Shade(col, 0.8f), 0.35f, 0.15f, false, false, sway * 0.5f);
+    for (int i = 0; i < leaves; i++) {
+        Vector3 d = RandDir(rng, 0.35f);
+        d.y *= flat;
+        Vector3 p = Vector3Add(c, { d.x * r * rng.r(0.6f, 0.9f), d.y * r * 0.75f, d.z * r * rng.r(0.6f, 0.9f) });
+        Vector3 dir = Vector3Normalize(Vector3Add(d, { rng.r(-0.4f, 0.4f), rng.r(-0.1f, 0.4f), rng.r(-0.4f, 0.4f) }));
+        float L = leafL * rng.r(0.8f, 1.25f);
+        Color lc = ToColor(Vector3Scale({ col.r / 255.0f, col.g / 255.0f * rng.r(0.95f, 1.08f), col.b / 255.0f }, rng.r(0.85f, 1.15f)));
+        AddLeafCard(mb, p, dir, d, L, L * 0.38f, lc, sway);
+    }
+}
+
+// ---------------- Palms ----------------
+static void AddPalmTree(MeshBuilder& mb, Rng& rng, Vector3 base, Vector3 leanDir, float H, int lod) {
+    float lean = rng.r(0.12f, 0.45f), bend = rng.r(1.4f, 2.0f);
+    auto P = [&](float t) { return Vector3Add(Vector3Add(base, Vector3Scale(UP, H * t)), Vector3Scale(leanDir, H * lean * powf(t, bend))); };
+    Color barkA = ToColor({ 0.52f, 0.43f, 0.31f }), barkB = ToColor({ 0.40f, 0.32f, 0.23f });
+    int seg = lod == 0 ? 12 : lod == 1 ? 5 : 2, sides = lod == 0 ? 8 : lod == 1 ? 5 : 3;
+    for (int i = 0; i < seg; i++) {                      // ringed trunk, thicker at the foot
+        float t0 = (float)i / seg, t1 = (float)(i + 1) / seg;
+        float r0 = 0.17f + 0.13f * powf(1.0f - t0, 4.0f), r1 = 0.17f + 0.13f * powf(1.0f - t1, 4.0f);
+        Color c = (lod == 0 && i % 2) ? barkA : barkB;
+        AddTube(mb, P(t0 - (i == 0 ? 0.06f : 0.0f)), P(t1), r0, r1, sides, WithSway(c, 0.1f * t0), WithSway(c, 0.1f * t1), c, CAP_NONE);
     }
     Vector3 top = P(1.0f);
-    int n = rng.i(7, 9);
-    float L = H * rng.r(0.36f, 0.48f);
-    for (int i = 0; i < n; i++) {
-        float a = 2.0f * PI * i / n + rng.r(-0.2f, 0.2f);
+    int n = lod == 0 ? rng.i(12, 16) : lod == 1 ? 8 : 5;
+    float L = H * rng.r(0.36f, 0.46f);
+    for (int f = 0; f < n; f++) {
+        float a = 2.0f * PI * f / n + rng.r(-0.15f, 0.15f);
         Vector3 dirH = { cosf(a), 0, sinf(a) };
-        Color leaf = ToColor(Mix3({ 0.22f, 0.50f, 0.14f }, { 0.40f, 0.62f, 0.20f }, rng.f()));
-        AddFrond(mb, top, dirH, L * rng.r(0.85f, 1.1f), rng.r(0.25f, 0.5f), rng.r(0.7f, 1.0f), L * 0.16f, 3, leaf, 0.12f, 0.5f);
+        float rise = rng.r(0.15f, 0.55f), droop = rng.r(0.75f, 1.15f), fl = L * rng.r(0.85f, 1.1f);
+        bool dead = lod == 0 && f % 7 == 3;              // an old brown frond hanging down
+        if (dead) { rise = -0.6f; droop = 0.4f; }
+        Color leaf = dead ? ToColor({ 0.55f, 0.45f, 0.26f }) : ToColor(Mix3({ 0.20f, 0.46f, 0.13f }, { 0.40f, 0.60f, 0.20f }, rng.f()));
+        if (lod == 2) {                                  // two triangles per frond
+            Vector3 mid = Vector3Add(top, Vector3Add(Vector3Scale(dirH, fl * 0.55f), Vector3Scale(UP, fl * (rise * 0.55f - droop * 0.3f))));
+            Vector3 tip = Vector3Add(top, Vector3Add(Vector3Scale(dirH, fl), Vector3Scale(UP, fl * (rise - droop))));
+            Vector3 side = Vector3Scale(Vector3CrossProduct(UP, dirH), fl * 0.17f);
+            mb.tri(top, Vector3Add(mid, side), tip, WithSway(leaf, 0.1f), WithSway(leaf, 0.3f), WithSway(leaf, 0.5f), UP);
+            mb.tri(top, tip, Vector3Subtract(mid, side), WithSway(leaf, 0.1f), WithSway(leaf, 0.5f), WithSway(leaf, 0.3f), UP);
+            continue;
+        }
+        if (lod == 1) { AddFrond(mb, top, dirH, fl, rise, droop, fl * 0.17f, 3, leaf, 0.1f, 0.5f); continue; }
+        // full detail: a stem (rachis) with ~20 pairs of narrow leaflets hanging off it
+        const int K = 9, PAIRS = 20;
+        Vector3 pts[K + 1];
+        for (int k = 0; k <= K; k++) {
+            float s = (float)k / K;
+            pts[k] = Vector3Add(top, Vector3Add(Vector3Scale(dirH, fl * s), Vector3Scale(UP, fl * (rise * s - droop * s * s))));
+        }
+        Color stem = Shade(leaf, 0.75f);
+        Vector3 side = Vector3CrossProduct(UP, dirH);
+        for (int k = 0; k < K; k++) {
+            float w = 0.05f * (1.0f - (float)k / K) + 0.01f;
+            mb.tri(Vector3Add(pts[k], Vector3Scale(side, w)), Vector3Subtract(pts[k], Vector3Scale(side, w)), pts[k + 1],
+                   WithSway(stem, 0.1f + 0.4f * k / K), WithSway(stem, 0.1f + 0.4f * k / K), WithSway(stem, 0.1f + 0.4f * (k + 1) / K), UP);
+        }
+        for (int q = 1; q <= PAIRS; q++) {
+            float s = (float)q / (PAIRS + 1);
+            int k = std::min((int)(s * K), K - 1);
+            float fr = s * K - k;
+            Vector3 p = Vector3Lerp(pts[k], pts[k + 1], fr), along = Vector3Normalize(Vector3Subtract(pts[k + 1], pts[k]));
+            float ll = fl * 0.32f * sinf(PI * fminf(s * 1.05f + 0.08f, 1.0f)) + 0.15f;
+            float sw = 0.1f + 0.4f * s;
+            for (int sd = -1; sd <= 1; sd += 2) {
+                Vector3 out = Vector3Normalize(Vector3Add(Vector3Scale(side, (float)sd), Vector3Add(Vector3Scale(along, 0.55f), Vector3Scale(UP, -0.55f - 0.3f * s))));
+                Vector3 tip = Vector3Add(p, Vector3Scale(out, ll));
+                Vector3 wv = Vector3Scale(along, 0.06f);
+                Color lc = WithSway(Shade(leaf, rng.r(0.9f, 1.1f)), sw), tc = WithSway(leaf, sw + 0.1f);
+                mb.tri(Vector3Subtract(p, wv), Vector3Add(p, wv), tip, lc, lc, tc, UP);
+            }
+        }
     }
-    for (int i = 0; i < 3; i++) {   // coconuts
+    if (lod < 2) {                                       // coconuts
+        int nc = lod == 0 ? rng.i(3, 7) : 3;
+        for (int i = 0; i < nc; i++) {
+            float a = rng.r(0, 2.0f * PI);
+            Vector3 c = Vector3Add(top, { cosf(a) * 0.28f, -0.3f - rng.r(0, 0.2f), sinf(a) * 0.28f });
+            AddBlob(mb, rng, c, { 0.17f, 0.2f, 0.17f }, 2, lod == 0 ? 6 : 4, rng.f() < 0.5f ? ToColor({ 0.42f, 0.34f, 0.12f }) : ToColor({ 0.40f, 0.52f, 0.15f }), 0.1f, 0.1f, false, false, 0.1f);
+        }
+    }
+}
+// Pandanus (screw pine): a forked trunk standing on stilt roots, with spiky tufts of long leaves
+static void AddPandanus(MeshBuilder& mb, Rng& rng, Vector3 base, float H, int lod) {
+    Color bark = ToColor({ 0.48f, 0.42f, 0.34f });
+    Vector3 fork = Vector3Add(base, { rng.r(-0.4f, 0.4f), H * 0.5f, rng.r(-0.4f, 0.4f) });
+    AddTube(mb, Vector3Add(base, Vector3Scale(UP, 0.8f)), fork, 0.16f, 0.13f, lod == 0 ? 6 : 3, bark, bark, bark, CAP_NONE);
+    if (lod == 0)
+        for (int k = 0; k < 6; k++) {                    // stilt roots
+            float a = 2.0f * PI * k / 6 + rng.r(-0.3f, 0.3f), d = rng.r(0.7f, 1.2f);
+            Vector3 g = { base.x + cosf(a) * d, base.y - 0.1f, base.z + sinf(a) * d };
+            AddTube(mb, Vector3Add(base, Vector3Scale(UP, rng.r(0.9f, 1.5f))), g, 0.05f, 0.04f, 3, Shade(bark, 0.9f), Shade(bark, 0.8f), bark, CAP_NONE);
+        }
+    int nb = lod == 2 ? 2 : rng.i(2, 4);
+    for (int b = 0; b < nb; b++) {
         float a = rng.r(0, 2.0f * PI);
-        Vector3 c = Vector3Add(top, { cosf(a) * 0.25f, -0.3f, sinf(a) * 0.25f });
-        AddBlob(mb, rng, c, { 0.16f, 0.18f, 0.16f }, 2, 5, ToColor({ 0.40f, 0.33f, 0.12f }), 0.1f, 0.1f, false, false, 0.12f);
+        Vector3 tip = Vector3Add(fork, { cosf(a) * H * 0.3f, H * rng.r(0.3f, 0.5f), sinf(a) * H * 0.3f });
+        AddTube(mb, fork, tip, 0.1f, 0.07f, lod == 0 ? 5 : 3, bark, bark, bark, CAP_NONE);
+        int nl = lod == 0 ? 16 : lod == 1 ? 7 : 4;
+        Color leaf = ToColor(Mix3({ 0.30f, 0.48f, 0.20f }, { 0.45f, 0.55f, 0.25f }, rng.f()));
+        for (int l = 0; l < nl; l++) {                   // long strap leaves arching out in a spiral
+            float la = l * 2.4f + a, up = rng.r(-0.2f, 0.9f);
+            Vector3 d = Vector3Normalize({ cosf(la), up, sinf(la) });
+            float L = rng.r(1.2f, 1.8f);
+            Vector3 m = Vector3Add(tip, Vector3Scale(d, L * 0.5f));
+            Vector3 e = Vector3Add(Vector3Add(tip, Vector3Scale(d, L)), { 0, -0.35f * L, 0 });
+            Vector3 side = Vector3Scale(Vector3Normalize(Vector3CrossProduct(d, UP)), 0.07f);
+            Color c0 = WithSway(Shade(leaf, 0.85f), 0.1f), c1 = WithSway(leaf, 0.3f);
+            mb.tri(Vector3Add(tip, side), Vector3Subtract(tip, side), m, c0, c0, c1, UP);
+            mb.tri(Vector3Add(m, side), Vector3Subtract(m, side), e, c1, c1, WithSway(leaf, 0.45f), UP);
+        }
+        if (lod == 0 && rng.f() < 0.4f)                 // the pineapple-like fruit
+            AddBlob(mb, rng, Vector3Add(tip, { 0, -0.35f, 0 }), { 0.18f, 0.24f, 0.18f }, 3, 6, ToColor({ 0.92f, 0.52f, 0.15f }), 0.15f, 0.2f);
     }
 }
-static void AddJungleTree(MeshBuilder& mb, Rng& rng, Vector3 base, float size, bool trunk) {
-    float th = size * rng.r(0.8f, 1.2f);
-    if (trunk) AddTube(mb, Vector3Subtract(base, Vector3Scale(UP, 1.5f)), Vector3Add(base, Vector3Scale(UP, th)),
-                       0.1f * size, 0.06f * size, 5, ToColor({ 0.36f, 0.28f, 0.20f }), ToColor({ 0.40f, 0.31f, 0.22f }), WHITE, CAP_NONE);
-    Vector3 leafBase = rng.f() < 0.06f ? Vector3{ 0.85f, 0.25f, 0.20f }    // a flowering flame tree now and then
-                                       : Mix3({ 0.10f, 0.30f, 0.10f }, { 0.30f, 0.50f, 0.16f }, rng.f());
-    int n = trunk ? rng.i(1, 3) : 1;
+
+// ---------------- Broadleaf trees (rainforest, Pisonia, coast live oak) ----------------
+struct TreeStyle {
+    float trunkFrac;      // trunk height before the crown, fraction of the tree's height
+    float spread;         // crown width / height
+    float flat;           // crown squash (1 = round)
+    float leafL;          // leaf length (m)
+    int branches, clusters, leaves;
+    Vector3 bark, leafA, leafB;
+    bool buttress;
+};
+static void AddHangingVine(MeshBuilder& mb, Rng& rng, Vector3 from, Vector3 to, float sag) {   // a liana with leaves
+    Color vc = ToColor({ 0.30f, 0.33f, 0.16f }), lc = ToColor(Mix3({ 0.18f, 0.42f, 0.12f }, { 0.30f, 0.52f, 0.16f }, rng.f()));
+    const int N = 7;
+    Vector3 prev = from;
+    for (int i = 1; i <= N; i++) {
+        float t = (float)i / N;
+        Vector3 p = Vector3Lerp(from, to, t);
+        p.y -= sag * 4.0f * t * (1.0f - t);
+        AddTube(mb, prev, p, 0.04f, 0.035f, 3, WithSway(vc, 0.2f), WithSway(vc, 0.3f), vc, CAP_NONE);
+        Vector3 d = RandDir(rng, 0.0f);
+        AddLeafCard(mb, p, Vector3Normalize(Vector3Add(d, { 0, -0.5f, 0 })), d, 0.3f, 0.12f, lc, 0.35f);
+        AddLeafCard(mb, Vector3Lerp(prev, p, 0.5f), Vector3Normalize(Vector3Add(Vector3Negate(d), { 0, -0.5f, 0 })), d, 0.28f, 0.11f, lc, 0.35f);
+        prev = p;
+    }
+}
+static void AddBroadleaf(MeshBuilder& mb, Rng& rng, Vector3 base, float H, const TreeStyle& st, int lod, bool vines) {
+    Color bark = ToColor(Vector3Scale(st.bark, rng.r(0.9f, 1.1f)));
+    Color leaf = ToColor(Mix3(st.leafA, st.leafB, rng.f()));
+    if (rng.f() < 0.04f) leaf = ToColor({ 0.85f, 0.28f, 0.20f });   // now and then one in flower (flame tree)
+    float yc = H * st.trunkFrac, r0 = fmaxf(0.12f, H * 0.03f);
+    Vector3 lean = { rng.r(-0.08f, 0.08f) * H, 0, rng.r(-0.08f, 0.08f) * H };
+    Vector3 crownBase = Vector3Add(Vector3Add(base, Vector3Scale(UP, yc)), Vector3Scale(lean, 0.5f));
+    float crownH = H - yc, crownR = H * st.spread * 0.5f;
+    Vector3 crownC = Vector3Add(crownBase, Vector3Add(Vector3Scale(UP, crownH * 0.5f), Vector3Scale(lean, 0.5f)));
+    if (lod == 2) {                                      // trunk + one leafy lump
+        AddTube(mb, Vector3Subtract(base, Vector3Scale(UP, 0.5f)), crownBase, r0, r0 * 0.7f, 3, bark, bark, bark, CAP_NONE);
+        AddBlob(mb, rng, crownC, { crownR, crownH * 0.5f * st.flat + 0.5f, crownR }, 3, 5, leaf, 0.3f, 0.15f, false, false, 0.04f);
+        return;
+    }
+    // trunk (a slight curve)
+    int ts = lod == 0 ? 3 : 1, sides = lod == 0 ? 7 : 4;
+    Vector3 prev = Vector3Subtract(base, Vector3Scale(UP, 0.8f));
+    for (int i = 1; i <= ts; i++) {
+        float t = (float)i / ts;
+        Vector3 p = Vector3Add(Vector3Add(base, Vector3Scale(UP, yc * t)), Vector3Scale(lean, 0.5f * t * t));
+        AddTube(mb, prev, p, r0 * (1.0f - 0.25f * (t - 1.0f / ts)), r0 * (1.0f - 0.25f * t), sides, Shade(bark, 0.9f), bark, bark, CAP_NONE);
+        prev = p;
+    }
+    if (lod == 0 && st.buttress)                         // buttress roots: thin fins flaring out at the foot
+        for (int k = 0; k < 5; k++) {
+            float a = 2.0f * PI * k / 5 + rng.r(-0.3f, 0.3f), reach = r0 * rng.r(3.0f, 4.5f), hgt = r0 * rng.r(3.0f, 5.0f);
+            Vector3 d = { cosf(a), 0, sinf(a) };
+            Vector3 top = Vector3Add(base, Vector3Scale(UP, hgt)), foot = Vector3Add(Vector3Add(base, Vector3Scale(d, reach)), { 0, -0.15f, 0 });
+            Vector3 in = Vector3Add(base, Vector3Scale(UP, -0.2f));
+            Vector3 side = Vector3Scale(Vector3CrossProduct(UP, d), 0.06f);
+            mb.tri(Vector3Add(top, side), Vector3Add(foot, side), Vector3Add(in, side), Shade(bark, 0.95f), side);
+            mb.tri(Vector3Subtract(top, side), Vector3Subtract(foot, side), Vector3Subtract(in, side), Shade(bark, 0.85f), Vector3Negate(side));
+        }
+    // main branches, each ending in leaf clusters
+    std::vector<Vector3> ends;
+    int nb = lod == 0 ? st.branches : std::max(2, st.branches / 2);
+    for (int b = 0; b < nb; b++) {
+        float a = 2.0f * PI * b / nb + rng.r(-0.4f, 0.4f);
+        Vector3 from = Vector3Add(crownBase, Vector3Scale(UP, -rng.r(0.0f, 0.12f) * H));
+        Vector3 dir = Vector3Normalize({ cosf(a) * st.spread, rng.r(0.5f, 1.0f), sinf(a) * st.spread });
+        float len = H * rng.r(0.28f, 0.42f);
+        Vector3 to = Vector3Add(from, Vector3Scale(dir, len));
+        to.y = fminf(to.y, base.y + H - 1.0f);
+        AddTube(mb, from, to, r0 * 0.6f, r0 * 0.3f, lod == 0 ? 5 : 3, bark, bark, bark, CAP_NONE);
+        if (lod == 0)
+            for (int s = 0; s < 2; s++) {                // forks
+                Vector3 d2 = Vector3Normalize(Vector3Add(dir, { rng.r(-0.7f, 0.7f), rng.r(-0.2f, 0.4f), rng.r(-0.7f, 0.7f) }));
+                Vector3 t2 = Vector3Add(Vector3Lerp(from, to, 0.6f), Vector3Scale(d2, len * 0.45f));
+                AddTube(mb, Vector3Lerp(from, to, 0.6f), t2, r0 * 0.3f, r0 * 0.15f, 3, bark, bark, bark, CAP_NONE);
+                ends.push_back(t2);
+            }
+        ends.push_back(to);
+    }
+    int nc = lod == 0 ? st.clusters : std::max(4, st.clusters / 3);
+    for (int i = (int)ends.size(); i < nc; i++) {        // more clusters filling out the crown
+        Vector3 d = RandDir(rng, 0.2f);
+        ends.push_back(Vector3Add(crownC, { d.x * crownR * 0.8f, d.y * crownH * 0.45f * st.flat, d.z * crownR * 0.8f }));
+    }
+    float cr = fmaxf(crownR * (lod == 0 ? 0.40f : 0.55f), 0.8f);
+    for (int i = 0; i < (int)ends.size() && i < nc; i++) {
+        Color lc = Shade(leaf, rng.r(0.88f, 1.12f));
+        if (lod == 0) AddLeafCluster(mb, rng, ends[i], cr * rng.r(0.8f, 1.15f), lc, st.leaves, st.leafL, 0.06f, st.flat);
+        else          AddBlob(mb, rng, ends[i], { cr, cr * 0.8f * st.flat, cr }, 3, 5, lc, 0.35f, 0.15f, false, false, 0.04f);
+    }
+    if (lod == 0 && vines) {
+        for (int v = 0; v < 3; v++) {                    // lianas hanging from the branches
+            Vector3 from = ends[rng.i(0, (int)ends.size() - 1)];
+            Vector3 to = { from.x + rng.r(-2.0f, 2.0f), base.y + rng.r(0.5f, yc * 0.6f), from.z + rng.r(-2.0f, 2.0f) };
+            AddHangingVine(mb, rng, from, to, rng.r(0.5f, 2.0f));
+        }
+        Color vc = ToColor({ 0.22f, 0.45f, 0.15f });     // a climber spiralling up the trunk
+        Vector3 pv = Vector3Add(base, { r0 * 1.1f, 0.1f, 0 });
+        for (int i = 1; i <= 10; i++) {
+            float t = i / 10.0f, a = t * 6.0f * PI;
+            Vector3 p = Vector3Add(Vector3Add(base, Vector3Scale(UP, yc * t)), { cosf(a) * r0 * 1.15f, 0, sinf(a) * r0 * 1.15f });
+            Vector3 out = Vector3Normalize({ cosf(a), 0.3f, sinf(a) });
+            AddLeafCard(mb, p, Vector3Normalize(Vector3Add(out, { 0, -0.3f, 0 })), out, 0.35f, 0.15f, vc, 0.05f);
+            AddTube(mb, pv, p, 0.03f, 0.03f, 3, vc, vc, vc, CAP_NONE);
+            pv = p;
+        }
+    }
+}
+static const TreeStyle RAINFOREST = { 0.50f, 0.72f, 0.85f, 0.95f, 5, 20, 14, { 0.47f, 0.42f, 0.35f }, { 0.14f, 0.36f, 0.12f }, { 0.32f, 0.54f, 0.18f }, true };
+static const TreeStyle PISONIA    = { 0.32f, 0.95f, 0.80f, 0.80f, 4, 12, 14, { 0.62f, 0.58f, 0.50f }, { 0.30f, 0.55f, 0.20f }, { 0.44f, 0.64f, 0.26f }, false };
+static const TreeStyle LIVE_OAK   = { 0.26f, 1.20f, 0.72f, 0.60f, 6, 22, 14, { 0.36f, 0.32f, 0.28f }, { 0.20f, 0.32f, 0.14f }, { 0.30f, 0.40f, 0.18f }, false };
+
+// ---------------- Conifers ----------------
+// Hoop pine (reef islands) and Monterey pine: whorls of branches with tufts of needles at the ends
+static void AddConifer(MeshBuilder& mb, Rng& rng, Vector3 base, float H, bool hoop, int lod) {
+    Color bark = ToColor(hoop ? Vector3{ 0.38f, 0.30f, 0.24f } : Vector3{ 0.33f, 0.26f, 0.21f });
+    Color dark = ToColor(hoop ? Mix3({ 0.12f, 0.30f, 0.15f }, { 0.18f, 0.38f, 0.18f }, rng.f()) : Mix3({ 0.13f, 0.29f, 0.14f }, { 0.20f, 0.36f, 0.17f }, rng.f()));
+    float r0 = fmaxf(0.15f, H * 0.018f);
+    AddTube(mb, Vector3Subtract(base, Vector3Scale(UP, 0.8f)), Vector3Add(base, Vector3Scale(UP, H)), r0, 0.05f, lod == 0 ? 6 : 3, bark, bark, bark, CAP_NONE);
+    if (lod == 2) {
+        float y0 = hoop ? 0.45f : 0.35f;
+        AddTube(mb, Vector3Add(base, Vector3Scale(UP, H * y0)), Vector3Add(base, Vector3Scale(UP, H * 1.02f)), H * (hoop ? 0.15f : 0.22f), 0.2f, 4, dark, Shade(dark, 1.15f), dark, CAP_SOLID);
+        return;
+    }
+    if (lod == 1) {
+        for (int t = 0; t < 3; t++) {
+            float y0 = H * ((hoop ? 0.42f : 0.32f) + 0.19f * t), r = H * ((hoop ? 0.17f : 0.24f) - 0.045f * t);
+            AddTube(mb, Vector3Add(base, Vector3Scale(UP, y0)), Vector3Add(base, Vector3Scale(UP, y0 + H * 0.28f)), r, 0.05f, 6, dark, Shade(dark, 1.2f), dark, CAP_NONE);
+        }
+        return;
+    }
+    float start = hoop ? 0.4f : 0.3f;
+    int whorls = std::max(4, (int)(H * (1.0f - start) / (hoop ? 1.5f : 1.8f)));
+    for (int w = 0; w < whorls; w++) {
+        float t = (float)w / whorls, y = H * (start + (1.0f - start) * t);
+        float len = H * (hoop ? 0.2f : 0.28f) * (1.0f - t * 0.75f) * rng.r(0.8f, 1.15f);
+        int nb = hoop ? 5 : rng.i(3, 5);
+        float a0 = rng.r(0, 2.0f * PI);
+        for (int b = 0; b < nb; b++) {
+            float a = a0 + 2.0f * PI * b / nb + rng.r(-0.3f, 0.3f);
+            Vector3 d = Vector3Normalize({ cosf(a), hoop ? 0.15f : rng.r(-0.1f, 0.35f), sinf(a) });
+            Vector3 from = Vector3Add(base, Vector3Scale(UP, y));
+            Vector3 to = Vector3Add(Vector3Add(from, Vector3Scale(d, len)), { 0, hoop ? len * 0.25f : 0.0f, 0 });   // hoop pine branch tips turn up
+            AddTube(mb, from, to, 0.06f, 0.03f, 3, bark, bark, bark, CAP_NONE);
+            float tr = fmaxf(0.5f, len * (hoop ? 0.32f : 0.45f));
+            AddBlob(mb, rng, Vector3Lerp(from, to, hoop ? 0.85f : 0.65f), { tr, tr * 0.65f, tr }, 3, 6, Shade(dark, rng.r(0.9f, 1.15f)), 0.35f, 0.15f, false, false, 0.05f);
+            for (int k = 0; k < (hoop ? 4 : 6); k++) {    // needle sprays sticking out of the tuft
+                Vector3 nd = Vector3Normalize(Vector3Add(d, RandDir(rng, 0.2f)));
+                AddLeafCard(mb, Vector3Lerp(from, to, rng.r(0.5f, 1.0f)), nd, UP, tr * 1.1f, tr * 0.22f, Shade(dark, 1.15f), 0.06f);
+            }
+        }
+    }
+    AddBlob(mb, rng, Vector3Add(base, Vector3Scale(UP, H)), { 0.5f, 1.0f, 0.5f }, 2, 5, dark, 0.2f, 0.1f, false, false, 0.05f);
+}
+// Monterey cypress: a twisted trunk, limbs swept away from the sea wind, flat-topped pads of foliage
+static void AddCypress(MeshBuilder& mb, Rng& rng, Vector3 base, float H, Vector3 lee, int lod) {
+    Color bark = ToColor({ 0.40f, 0.33f, 0.28f }), foliage = ToColor(Mix3({ 0.13f, 0.28f, 0.14f }, { 0.20f, 0.34f, 0.16f }, rng.f()));
+    Vector3 top = Vector3Add(Vector3Add(base, Vector3Scale(UP, H * 0.55f)), Vector3Scale(lee, H * 0.3f));
+    AddTube(mb, Vector3Subtract(base, Vector3Scale(UP, 0.5f)), top, fmaxf(0.2f, H * 0.04f), H * 0.02f, lod == 0 ? 6 : 3, bark, bark, bark, CAP_NONE);
+    int np = lod == 0 ? rng.i(8, 12) : lod == 1 ? 4 : 2;
+    for (int i = 0; i < np; i++) {
+        float t = (float)i / np;
+        Vector3 c = Vector3Add(top, { lee.x * H * rng.r(-0.2f, 0.6f) + rng.r(-0.3f, 0.3f) * H, H * rng.r(-0.1f, 0.4f) * (1.0f - t * 0.3f), lee.z * H * rng.r(-0.2f, 0.6f) + rng.r(-0.3f, 0.3f) * H });
+        float r = H * rng.r(0.18f, 0.28f);
+        if (lod == 0) {
+            AddTube(mb, Vector3Lerp(base, top, 0.7f), c, H * 0.015f + 0.05f, 0.04f, 3, bark, bark, bark, CAP_NONE);
+            AddLeafCluster(mb, rng, c, r, foliage, 14, r * 0.55f, 0.05f, 0.5f);
+        } else AddBlob(mb, rng, c, { r, r * 0.45f, r }, 3, 5, foliage, 0.3f, 0.15f, false, false, 0.04f);
+    }
+}
+
+// ---------------- Smaller plants (only drawn close up) ----------------
+static void AddBamboo(MeshBuilder& mb, Rng& rng, Vector3 base, float H, int lod) {
+    int n = lod == 0 ? rng.i(10, 16) : 6;
+    Color cane = ToColor(Mix3({ 0.55f, 0.62f, 0.25f }, { 0.45f, 0.55f, 0.20f }, rng.f())), node = Shade(cane, 0.7f);
+    Color leaf = ToColor({ 0.30f, 0.55f, 0.18f });
     for (int i = 0; i < n; i++) {
-        Vector3 c = Vector3Add(base, { rng.r(-0.35f, 0.35f) * size, th + size * rng.r(0.2f, 0.5f), rng.r(-0.35f, 0.35f) * size });
-        float r = size * rng.r(0.6f, 0.9f);
-        AddBlob(mb, rng, c, { r, r * 0.75f, r }, 3, 6, ToColor(leafBase), 0.3f, 0.2f, false, false, 0.04f);
+        Vector3 b = Vector3Add(base, { rng.r(-0.8f, 0.8f), -0.2f, rng.r(-0.8f, 0.8f) });
+        Vector3 d = Vector3Normalize({ rng.r(-0.18f, 0.18f), 1.0f, rng.r(-0.18f, 0.18f) });
+        float h = H * rng.r(0.7f, 1.05f);
+        int segs = lod == 0 ? 6 : 1;
+        for (int s = 0; s < segs; s++) {
+            float t0 = (float)s / segs, t1 = (float)(s + 1) / segs;
+            Vector3 p0 = Vector3Add(b, Vector3Scale(d, h * t0)), p1 = Vector3Add(b, Vector3Scale(d, h * t1));
+            p1 = Vector3Add(p1, { d.x * h * 0.08f * t1 * t1, 0, d.z * h * 0.08f * t1 * t1 });   // tops arch over
+            AddTube(mb, p0, p1, 0.06f, 0.05f, lod == 0 ? 4 : 3, WithSway(node, 0.15f * t0), WithSway(cane, 0.15f * t1), cane, CAP_NONE);
+            if (lod == 0 && t0 > 0.4f)
+                for (int k = 0; k < 3; k++) {
+                    Vector3 ld = Vector3Normalize(Vector3Add(RandDir(rng, -0.2f), { 0, -0.3f, 0 }));
+                    AddLeafCard(mb, p1, ld, UP, 0.45f, 0.06f, leaf, 0.3f);
+                }
+        }
     }
 }
-static void AddHoopPine(MeshBuilder& mb, Rng& rng, Vector3 base, float H) {
-    Color dark = ToColor(Mix3({ 0.08f, 0.22f, 0.12f }, { 0.12f, 0.30f, 0.14f }, rng.f()));
-    AddTube(mb, Vector3Subtract(base, Vector3Scale(UP, 1.0f)), Vector3Add(base, Vector3Scale(UP, H)), 0.25f, 0.08f, 4,
-            ToColor({ 0.35f, 0.27f, 0.20f }), ToColor({ 0.35f, 0.27f, 0.20f }), WHITE, CAP_NONE);
-    for (int t = 0; t < 3; t++) {
-        float y0 = H * (0.35f + 0.2f * t), r = H * (0.22f - 0.05f * t);
-        AddTube(mb, Vector3Add(base, Vector3Scale(UP, y0)), Vector3Add(base, Vector3Scale(UP, y0 + H * 0.3f)), r, 0.02f, 6,
-                dark, Shade(dark, 1.2f), dark, CAP_NONE);
-    }
-}
-static void AddBush(MeshBuilder& mb, Rng& rng, Vector3 base, float r, bool flowers) {
-    Color g = ToColor(Mix3({ 0.15f, 0.38f, 0.12f }, { 0.32f, 0.55f, 0.18f }, rng.f()));
-    AddBlob(mb, rng, Vector3Add(base, Vector3Scale(UP, r * 0.35f)), { r, r * 0.7f, r }, 3, 6, g, 0.3f, 0.2f, false, false, 0.05f);
-    if (!flowers) return;
-    static const Vector3 fc[] = { { 0.95f, 0.20f, 0.30f }, { 1.0f, 0.45f, 0.70f }, { 1.0f, 0.85f, 0.25f }, { 0.98f, 0.98f, 0.95f } };
-    Color f = ToColor(fc[rng.i(0, 3)]);
-    for (int i = 0; i < 5; i++) {
-        float a = rng.r(0, 2.0f * PI), e = rng.r(0.2f, 1.2f);
-        Vector3 p = Vector3Add(base, { cosf(a) * r * 0.85f * cosf(e * 0.5f), r * 0.35f + r * 0.6f * sinf(e), sinf(a) * r * 0.85f * cosf(e * 0.5f) });
-        AddBlob(mb, rng, p, { 0.14f, 0.1f, 0.14f }, 2, 5, f, 0.1f, 0.1f, false, false, 0.05f);
-    }
-}
-static void AddFern(MeshBuilder& mb, Rng& rng, Vector3 base, float L) {
-    int n = rng.i(5, 8);
-    Color g = ToColor(Mix3({ 0.20f, 0.50f, 0.15f }, { 0.35f, 0.62f, 0.22f }, rng.f()));
+// Elephant-ear / taro plant: big heart-shaped leaves on long stalks
+static void AddBigLeafPlant(MeshBuilder& mb, Rng& rng, Vector3 base, float S) {
+    int n = rng.i(4, 7);
+    Color stalk = ToColor({ 0.40f, 0.55f, 0.25f }), leaf = ToColor(Mix3({ 0.20f, 0.50f, 0.15f }, { 0.35f, 0.62f, 0.22f }, rng.f()));
     for (int i = 0; i < n; i++) {
         float a = 2.0f * PI * i / n + rng.r(-0.3f, 0.3f);
-        AddFrond(mb, Vector3Add(base, Vector3Scale(UP, 0.05f)), { cosf(a), 0, sinf(a) }, L * rng.r(0.7f, 1.1f),
-                 rng.r(0.8f, 1.3f), rng.r(1.0f, 1.4f), L * 0.18f, 3, g, 0.0f, 0.35f);
+        Vector3 d = { cosf(a), 0, sinf(a) };
+        Vector3 top = Vector3Add(base, Vector3Add(Vector3Scale(d, S * rng.r(0.3f, 0.6f)), Vector3Scale(UP, S * rng.r(0.6f, 1.0f))));
+        AddTube(mb, base, top, 0.035f * S, 0.025f * S, 3, stalk, WithSway(stalk, 0.2f), stalk, CAP_NONE);
+        // the leaf hangs down from the top of the stalk: heart shape, folded along the midrib
+        float L = S * rng.r(0.55f, 0.8f), W = L * 0.42f;
+        Vector3 dir = Vector3Normalize(Vector3Add(d, { 0, -0.55f, 0 }));
+        Vector3 side = Vector3Normalize(Vector3CrossProduct(dir, UP));
+        Vector3 nrm = Vector3Normalize(Vector3CrossProduct(side, dir));
+        Vector3 tip = Vector3Add(top, Vector3Scale(dir, L));
+        Vector3 lobeL = Vector3Add(Vector3Add(top, Vector3Scale(side, W)), Vector3Scale(dir, -0.15f * L));
+        Vector3 lobeR = Vector3Add(Vector3Subtract(top, Vector3Scale(side, W)), Vector3Scale(dir, -0.15f * L));
+        Vector3 wideL = Vector3Add(Vector3Add(top, Vector3Scale(dir, 0.35f * L)), Vector3Add(Vector3Scale(side, W * 1.05f), Vector3Scale(nrm, -0.08f * L)));
+        Vector3 wideR = Vector3Add(Vector3Add(top, Vector3Scale(dir, 0.35f * L)), Vector3Add(Vector3Scale(side, -W * 1.05f), Vector3Scale(nrm, -0.08f * L)));
+        Vector3 mid = Vector3Add(top, Vector3Scale(dir, 0.4f * L));
+        Color c0 = WithSway(Shade(leaf, 0.9f), 0.25f), c1 = WithSway(leaf, 0.35f), c2 = WithSway(Shade(leaf, 1.15f), 0.4f);
+        mb.tri(top, lobeL, wideL, c0, c1, c1, nrm); mb.tri(top, wideL, mid, c0, c1, c0, nrm); mb.tri(mid, wideL, tip, c0, c1, c2, nrm);
+        mb.tri(top, lobeR, wideR, c0, c1, c1, nrm); mb.tri(top, wideR, mid, c0, c1, c0, nrm); mb.tri(mid, wideR, tip, c0, c1, c2, nrm);
     }
+}
+static void AddFernPlant(MeshBuilder& mb, Rng& rng, Vector3 base, float L, Color col) {
+    int n = rng.i(6, 9);
+    for (int i = 0; i < n; i++) {
+        float a = 2.0f * PI * i / n + rng.r(-0.3f, 0.3f);
+        Vector3 d = { cosf(a), 0, sinf(a) }, side = { -d.z, 0, d.x };
+        float fl = L * rng.r(0.7f, 1.1f), rise = rng.r(0.8f, 1.2f);
+        Vector3 prev = base;
+        for (int k = 1; k <= 6; k++) {
+            float s = k / 6.0f;
+            Vector3 p = Vector3Add(base, Vector3Add(Vector3Scale(d, fl * s), Vector3Scale(UP, fl * (rise * s - 1.2f * s * s))));
+            float pl = fl * 0.22f * (1.0f - s * 0.7f), sw = 0.4f * s;
+            for (int sd = -1; sd <= 1; sd += 2) {
+                Vector3 tip = Vector3Add(p, Vector3Add(Vector3Scale(side, pl * sd), Vector3Scale(d, pl * 0.3f)));
+                mb.tri(prev, p, tip, WithSway(Shade(col, 0.9f), sw), WithSway(col, sw), WithSway(Shade(col, 1.1f), sw + 0.1f), UP);
+            }
+            prev = p;
+        }
+    }
+}
+static void AddGrassTuft(MeshBuilder& mb, Rng& rng, Vector3 base, float h, Color col) {
+    int n = rng.i(6, 10);
+    for (int i = 0; i < n; i++) {
+        float a = rng.r(0, 2.0f * PI), lean = rng.r(0.1f, 0.5f), bh = h * rng.r(0.6f, 1.1f);
+        Vector3 d = { cosf(a), 0, sinf(a) };
+        Vector3 b0 = Vector3Add(base, Vector3Scale(d, 0.05f)), side = Vector3Scale(Vector3CrossProduct(UP, d), 0.025f);
+        Vector3 tip = Vector3Add(base, Vector3Add(Vector3Scale(UP, bh), Vector3Scale(d, bh * lean)));
+        mb.tri(Vector3Add(b0, side), Vector3Subtract(b0, side), tip, WithSway(Shade(col, 0.8f), 0.0f), WithSway(Shade(col, 0.8f), 0.0f), WithSway(Shade(col, 1.15f), 0.5f), d);
+    }
+}
+static void AddFlowers(MeshBuilder& mb, Rng& rng, Vector3 base, Color petal, int n, float h) {
+    Color stem = ToColor({ 0.30f, 0.45f, 0.18f });
+    for (int i = 0; i < n; i++) {
+        Vector3 b = Vector3Add(base, { rng.r(-0.3f, 0.3f), 0, rng.r(-0.3f, 0.3f) });
+        Vector3 t = Vector3Add(b, { rng.r(-0.05f, 0.05f), h * rng.r(0.7f, 1.2f), rng.r(-0.05f, 0.05f) });
+        mb.tri(Vector3Add(b, { 0.01f, 0, 0 }), Vector3Add(b, { -0.01f, 0, 0 }), t, stem, stem, WithSway(stem, 0.3f), { 0, 0, 1 });
+        float r = 0.05f + h * 0.08f;
+        for (int p = 0; p < 4; p++) {                     // four petals
+            float a = p * PI * 0.5f + rng.r(0, 0.5f);
+            Vector3 e = Vector3Add(t, { cosf(a) * r, 0.02f, sinf(a) * r });
+            Vector3 f = Vector3Add(t, { cosf(a + 0.8f) * r * 0.6f, 0.03f, sinf(a + 0.8f) * r * 0.6f });
+            mb.tri(t, e, f, WithSway(petal, 0.3f), UP);
+        }
+    }
+}
+// Beach morning glory: runners creeping over the sand with two-lobed leaves and purple flowers
+static void AddBeachVine(MeshBuilder& mb, Rng& rng, const GroundSampler& gs, Vector3 base) {
+    Color run = ToColor({ 0.45f, 0.35f, 0.30f }), leaf = ToColor({ 0.25f, 0.50f, 0.20f }), fl = ToColor({ 0.78f, 0.35f, 0.75f });
+    for (int r = 0; r < 3; r++) {
+        float a = rng.r(0, 2.0f * PI);
+        Vector3 p = base;
+        for (int k = 0; k < 7; k++) {
+            a += rng.r(-0.5f, 0.5f);
+            Vector3 q = { p.x + cosf(a) * 0.5f, 0, p.z + sinf(a) * 0.5f };
+            q.y = gs.at(q.x, q.z) + 0.03f;
+            Vector3 side = Vector3Scale(Vector3Normalize({ -sinf(a), 0, cosf(a) }), 0.015f);
+            mb.tri(Vector3Add(p, side), Vector3Subtract(p, side), q, run, UP);
+            Vector3 lp = Vector3Add(q, { 0, 0.04f, 0 });
+            AddLeafCard(mb, lp, Vector3Normalize({ -sinf(a), 0.4f, cosf(a) }), UP, 0.14f, 0.09f, leaf, 0.0f);
+            AddLeafCard(mb, lp, Vector3Normalize({ sinf(a), 0.4f, -cosf(a) }), UP, 0.14f, 0.09f, leaf, 0.0f);
+            if (k % 3 == 2) AddFlowers(mb, rng, q, fl, 1, 0.08f);
+            p = q;
+        }
+    }
+}
+static void AddIcePlant(MeshBuilder& mb, Rng& rng, Vector3 base) {     // the fat-leaved succulent carpeting California beaches
+    Color g = ToColor(Mix3({ 0.35f, 0.55f, 0.25f }, { 0.55f, 0.45f, 0.30f }, rng.f()));
+    for (int i = 0; i < 14; i++) {
+        float a = rng.r(0, 2.0f * PI), d = rng.r(0, 0.6f);
+        Vector3 b = Vector3Add(base, { cosf(a) * d, 0.0f, sinf(a) * d });
+        Vector3 t = Vector3Add(b, { cosf(a) * 0.2f, rng.r(0.08f, 0.2f), sinf(a) * 0.2f });
+        AddTube(mb, b, t, 0.03f, 0.015f, 3, g, Shade(g, 1.2f), g, CAP_NONE);
+    }
+    AddFlowers(mb, rng, Vector3Add(base, { 0, 0.05f, 0 }), rng.f() < 0.6f ? ToColor({ 0.95f, 0.35f, 0.65f }) : ToColor({ 0.98f, 0.85f, 0.30f }), 3, 0.1f);
+}
+static void AddBoulder(MeshBuilder& mb, Rng& rng, Vector3 base, float s, Vector3 tint, int lod, bool lichen) {
+    Color c = ToColor(Vector3Scale(tint, rng.r(0.85f, 1.1f)));
+    if (lod == 2) { AddBlob(mb, rng, Vector3Add(base, { 0, s * 0.25f, 0 }), { s * 0.6f, s * 0.45f, s * 0.55f }, 2, 4, c, 0.3f, 0.2f); return; }
+    AddBlob(mb, rng, Vector3Add(base, { 0, s * 0.25f, 0 }), { s * 0.6f, s * 0.45f, s * 0.55f }, lod == 0 ? 3 : 2, lod == 0 ? 7 : 5, c, 0.35f, 0.2f);
+    if (lod == 0 && lichen)                               // orange and pale-green lichen spots
+        for (int k = 0; k < 4; k++) {
+            Vector3 d = RandDir(rng, 0.4f);
+            Vector3 p = Vector3Add(base, { d.x * s * 0.55f, s * 0.25f + d.y * s * 0.45f + 0.02f, d.z * s * 0.5f });
+            Color lc = rng.f() < 0.5f ? ToColor({ 0.90f, 0.55f, 0.15f }) : ToColor({ 0.70f, 0.75f, 0.55f });
+            AddBlob(mb, rng, p, { s * 0.12f, s * 0.04f, s * 0.12f }, 1, 5, lc, 0.2f, 0.1f, true);
+        }
+}
+
+// ---------------- Buildings ----------------
+// Frame helper: local coordinates of a building -> world
+struct BFrame {
+    float x, z, y, c, s;
+    BFrame(const Building& b) : x(b.x), z(b.z), y(b.floor), c(cosf(b.yaw)), s(sinf(b.yaw)) {}
+    Vector3 P(float lx, float ly, float lz) const { return { x + lx * c + lz * s, y + ly, z - lx * s + lz * c }; }
+    Vector3 D(float lx, float ly, float lz) const { return { lx * c + lz * s, ly, -lx * s + lz * c }; }
+};
+// A rectangle on a wall: wall plane given by its outward normal (local), centre (lu along the wall, ly up)
+static void WallRect(MeshBuilder& mb, const BFrame& F, int face, float hw, float hd, float u, float y, float w, float h, float out, Color col) {
+    // face: 0 = front (+z), 1 = back (-z), 2 = right (+x), 3 = left (-x)
+    Vector3 n, a, b, c, d;
+    float e = out;
+    auto Q = [&](float uu, float yy) -> Vector3 {
+        switch (face) {
+            case 0:  return F.P(uu, yy, hd + e);
+            case 1:  return F.P(-uu, yy, -hd - e);
+            case 2:  return F.P(hw + e, yy, -uu);
+            default: return F.P(-hw - e, yy, uu);
+        }
+    };
+    n = face == 0 ? F.D(0, 0, 1) : face == 1 ? F.D(0, 0, -1) : face == 2 ? F.D(1, 0, 0) : F.D(-1, 0, 0);
+    a = Q(u - w * 0.5f, y - h * 0.5f); b = Q(u + w * 0.5f, y - h * 0.5f); c = Q(u + w * 0.5f, y + h * 0.5f); d = Q(u - w * 0.5f, y + h * 0.5f);
+    AddQuad(mb, a, b, c, d, col, n);
+}
+static void AddWindow(MeshBuilder& mb, const BFrame& F, int face, float hw, float hd, float u, float y, float w, float h, Color frame) {
+    WallRect(mb, F, face, hw, hd, u, y, w + 0.18f, h + 0.18f, 0.02f, frame);
+    WallRect(mb, F, face, hw, hd, u, y, w, h, 0.04f, ToColor({ 0.22f, 0.28f, 0.34f }));
+    WallRect(mb, F, face, hw, hd, u, y, 0.06f, h, 0.05f, frame);                  // glazing bar
+}
+// Gable roof over a w x d box (ridge along local x), eaves at height eave, ridge rh higher
+static void AddGableRoof(MeshBuilder& mb, const BFrame& F, float hw, float hd, float eave, float rh, float over, Color roof, Color gable) {
+    Vector3 r0 = F.P(-hw - over, eave + rh, 0), r1 = F.P(hw + over, eave + rh, 0);
+    float sl = over * rh / hd;
+    Vector3 f0 = F.P(-hw - over, eave - sl, hd + over), f1 = F.P(hw + over, eave - sl, hd + over);
+    Vector3 b0 = F.P(-hw - over, eave - sl, -hd - over), b1 = F.P(hw + over, eave - sl, -hd - over);
+    AddQuad(mb, f0, f1, r1, r0, roof, F.D(0, hd, rh));
+    AddQuad(mb, b1, b0, r0, r1, Shade(roof, 0.9f), F.D(0, hd, -rh));
+    for (int sd = -1; sd <= 1; sd += 2) {                 // gable ends
+        Vector3 g0 = F.P(sd * hw, eave, hd), g1 = F.P(sd * hw, eave, -hd), g2 = F.P(sd * hw, eave + rh, 0);
+        mb.tri(g0, g1, g2, gable, F.D((float)sd, 0, 0));
+    }
+}
+static void AddHipRoof(MeshBuilder& mb, const BFrame& F, float hw, float hd, float eave, float rh, float over, Color roof) {
+    float ridge = fmaxf(hw - hd, 0.0f);
+    Vector3 e[4] = { F.P(-hw - over, eave, -hd - over), F.P(hw + over, eave, -hd - over), F.P(hw + over, eave, hd + over), F.P(-hw - over, eave, hd + over) };
+    Vector3 r0 = F.P(-ridge, eave + rh, 0), r1 = F.P(ridge, eave + rh, 0), ctr = F.P(0, eave - 1.0f, 0);
+    mb.triIn(e[3], e[2], r1, roof, ctr); mb.triIn(e[3], r1, r0, roof, ctr);
+    mb.triIn(e[0], e[1], r1, Shade(roof, 0.9f), ctr); mb.triIn(e[0], r1, r0, Shade(roof, 0.9f), ctr);
+    mb.triIn(e[1], e[2], r1, Shade(roof, 0.95f), ctr);
+    mb.triIn(e[3], e[0], r0, Shade(roof, 0.85f), ctr);
+}
+static void AddBuilding(MeshBuilder& mb, Rng& rng, const Building& b, int lod) {
+    BFrame F(b);
+    float hw = b.w * 0.5f, hd = b.d * 0.5f, H = b.h * b.floors;
+    Vector3 base = { b.x, b.floor, b.z };
+    Color trim = ToColor({ 0.96f, 0.96f, 0.94f });
+    switch (b.kind) {
+    case BK_STACK: {
+        int sides = lod == 0 ? 14 : lod == 1 ? 8 : 5;
+        Vector3 g = { b.x, b.ground, b.z };
+        AddTube(mb, g, Vector3Add(g, { 0, b.h * 0.86f, 0 }), b.w * 0.5f, b.w * 0.36f, sides, b.wall, b.wall, b.wall, CAP_NONE);
+        AddTube(mb, Vector3Add(g, { 0, b.h * 0.86f, 0 }), Vector3Add(g, { 0, b.h * 0.93f, 0 }), b.w * 0.36f, b.w * 0.35f, sides, b.roof, b.roof, b.roof, CAP_NONE);
+        AddTube(mb, Vector3Add(g, { 0, b.h * 0.93f, 0 }), Vector3Add(g, { 0, b.h, 0 }), b.w * 0.35f, b.w * 0.34f, sides, b.wall, b.wall, ToColor({ 0.2f, 0.2f, 0.2f }), CAP_HOLLOW);
+        if (lod == 0) AddBox(mb, { b.x, b.ground, b.z }, b.w * 0.9f, b.w * 0.9f, 4.0f, b.yaw, ToColor({ 0.6f, 0.6f, 0.58f }));
+        return;
+    }
+    case BK_LIGHTHOUSE: {
+        int sides = lod == 0 ? 12 : 6;
+        Vector3 g = { b.x, b.ground, b.z };
+        float top = b.floor - b.ground + b.h;
+        AddTube(mb, g, Vector3Add(g, { 0, top * 0.62f, 0 }), 2.9f, 2.3f, sides, b.wall, b.wall, b.wall, CAP_NONE);
+        AddTube(mb, Vector3Add(g, { 0, top * 0.62f, 0 }), Vector3Add(g, { 0, top * 0.78f, 0 }), 2.3f, 2.05f, sides, b.roof, b.roof, b.roof, CAP_NONE);
+        AddTube(mb, Vector3Add(g, { 0, top * 0.78f, 0 }), Vector3Add(g, { 0, top, 0 }), 2.05f, 1.9f, sides, b.wall, b.wall, b.wall, CAP_SOLID);
+        if (lod == 2) return;
+        Vector3 t = Vector3Add(g, { 0, top, 0 });
+        AddTube(mb, t, Vector3Add(t, { 0, 0.35f, 0 }), 2.7f, 2.7f, sides, ToColor({ 0.2f, 0.2f, 0.22f }), ToColor({ 0.2f, 0.2f, 0.22f }), ToColor({ 0.25f, 0.25f, 0.27f }), CAP_SOLID);   // gallery
+        AddTube(mb, Vector3Add(t, { 0, 0.35f, 0 }), Vector3Add(t, { 0, 2.6f, 0 }), 1.35f, 1.35f, sides, ToColor({ 1.0f, 0.92f, 0.62f }), ToColor({ 1.0f, 0.92f, 0.62f }), WHITE, CAP_NONE);   // lit lantern
+        AddBlob(mb, rng, Vector3Add(t, { 0, 2.6f, 0 }), { 1.5f, 1.1f, 1.5f }, 2, sides, b.roof, 0.0f, 0.05f, true);
+        if (lod == 0) for (int k = 0; k < 4; k++) AddWindow(mb, F, k, 2.4f, 2.4f, 0.0f, top * (0.25f + 0.2f * k) - (b.floor - b.ground), 0.6f, 0.9f, ToColor({ 0.3f, 0.3f, 0.3f }));
+        return;
+    }
+    default: break;
+    }
+    // ---- foundation ----
+    if (lod == 2) {
+        // far away: no foundation details
+    } else if (b.kind == BK_HUT) {                       // stilts
+        int nx = lod == 0 ? 3 : 2;
+        for (int i = 0; i < nx; i++)
+            for (int j = 0; j < 2; j++) {
+                Vector3 p = F.P(-hw + 0.3f + (b.w - 0.6f) * i / (nx - 1), 0, j == 0 ? -hd + 0.3f : hd - 0.3f);
+                AddBox(mb, { p.x, b.ground, p.z }, 0.09f, 0.09f, b.floor - b.ground + 0.05f, b.yaw, ToColor({ 0.42f, 0.33f, 0.22f }), false);
+            }
+        AddBox(mb, { b.x, b.floor - 0.12f, b.z }, hw + 0.4f, hd + 0.4f, 0.14f, b.yaw, ToColor({ 0.55f, 0.45f, 0.30f }), true, true);   // deck
+    } else if (b.kind == BK_ARCTIC && lod < 2) {         // stone footings
+        for (int i = 0; i < 3; i++)
+            for (int j = 0; j < 2; j++) {
+                Vector3 p = F.P(-hw + 0.4f + (b.w - 0.8f) * i / 2.0f, 0, j == 0 ? -hd + 0.4f : hd - 0.4f);
+                AddBox(mb, { p.x, b.ground, p.z }, 0.25f, 0.25f, b.floor - b.ground, b.yaw, ToColor({ 0.50f, 0.50f, 0.50f }), false);
+            }
+    } else {
+        AddBox(mb, { b.x, b.ground, b.z }, hw + 0.05f, hd + 0.05f, b.floor - b.ground + 0.02f, b.yaw, ToColor({ 0.58f, 0.57f, 0.55f }), false);
+    }
+    // ---- walls ----
+    AddBox(mb, base, hw, hd, H, b.yaw, b.wall, b.kind == BK_STATION || lod == 2);
+    if (lod == 2) {                                      // far away: walls + a simple roof
+        if (b.kind == BK_STATION) return;
+        AddGableRoof(mb, F, hw, hd, H, fminf(b.w, b.d) * 0.35f, 0.3f, b.roof, b.wall);
+        return;
+    }
+    // ---- roof ----
+    float pitch = b.kind == BK_ARCTIC ? 0.55f : b.kind == BK_CHURCH ? 0.75f : b.kind == BK_HUT ? 0.9f : b.kind == BK_SHED ? 0.18f : 0.4f;
+    float over = b.kind == BK_HUT ? 0.8f : 0.45f;
+    if (b.kind == BK_HUT) {                              // thatched hip roof with a ragged fringe
+        AddHipRoof(mb, F, hw, hd, H, fmaxf(b.w, b.d) * 0.55f, over, b.roof);
+        if (lod == 0)
+            for (int k = 0; k < 4; k++) {
+                float len = (k % 2 == 0 ? b.w : b.d) + 2.0f * over;
+                int n = (int)(len / 0.35f);
+                for (int i = 0; i < n; i++) {
+                    float u = -0.5f * len + (i + 0.5f) * len / n, hang = rng.r(0.15f, 0.35f);
+                    Vector3 p0, p1, p2;
+                    if (k == 0)      { p0 = F.P(u - 0.17f, H, hd + over); p1 = F.P(u + 0.17f, H, hd + over); p2 = F.P(u, H - hang, hd + over + 0.05f); }
+                    else if (k == 1) { p0 = F.P(u - 0.17f, H, -hd - over); p1 = F.P(u + 0.17f, H, -hd - over); p2 = F.P(u, H - hang, -hd - over - 0.05f); }
+                    else if (k == 2) { p0 = F.P(hw + over, H, u - 0.17f); p1 = F.P(hw + over, H, u + 0.17f); p2 = F.P(hw + over + 0.05f, H - hang, u); }
+                    else             { p0 = F.P(-hw - over, H, u - 0.17f); p1 = F.P(-hw - over, H, u + 0.17f); p2 = F.P(-hw - over - 0.05f, H - hang, u); }
+                    mb.tri(p0, p1, p2, Shade(b.roof, rng.r(0.75f, 0.95f)), Vector3Subtract(p2, base));
+                }
+            }
+    } else if (b.kind == BK_RESORT) {
+        AddHipRoof(mb, F, hw, hd, H, fminf(b.w, b.d) * 0.3f, over, b.roof);
+    } else if (b.kind == BK_STATION) {
+        if (lod == 0) {                                  // solar panels + radio mast on the flat roof
+            for (int k = 0; k < 3; k++) {
+                float u = -hw + 1.2f + k * (b.w - 2.4f) / 2.0f;
+                Vector3 a = F.P(u - 0.8f, H + 0.2f, -1.0f), c = F.P(u + 0.8f, H + 0.2f, -1.0f), d = F.P(u + 0.8f, H + 0.9f, 0.6f), e = F.P(u - 0.8f, H + 0.9f, 0.6f);
+                AddQuad(mb, a, c, d, e, ToColor({ 0.12f, 0.18f, 0.35f }), F.D(0, 1, -0.4f));
+            }
+            Vector3 m = F.P(hw - 0.8f, H, -hd + 0.8f);
+            AddTube(mb, m, Vector3Add(m, { 0, 7.0f, 0 }), 0.06f, 0.03f, 4, trim, trim, trim, CAP_NONE);
+        }
+    } else {
+        AddGableRoof(mb, F, hw, hd, H, fminf(b.w, b.d) * pitch * 0.5f, over, b.roof, b.wall);
+    }
+    if (b.kind == BK_CHURCH) {                           // bell tower with a spire and a cross
+        float th = H + 6.0f;
+        Vector3 tb = F.P(0, 0, hd - 1.6f);
+        AddBox(mb, tb, 1.7f, 1.7f, th, b.yaw, trim);
+        BFrame T = F; T.x = tb.x; T.z = tb.z;
+        AddHipRoof(mb, T, 1.7f, 1.7f, th, 0.0f, 0.15f, b.roof);
+        AddTube(mb, Vector3Add(tb, { 0, th, 0 }), Vector3Add(tb, { 0, th + 6.0f, 0 }), 1.6f, 0.05f, 4, b.roof, b.roof, b.roof, CAP_NONE);
+        AddBox(mb, Vector3Add(tb, { 0, th + 6.0f, 0 }), 0.06f, 0.06f, 1.4f, b.yaw, trim);
+        AddBox(mb, Vector3Add(tb, { 0, th + 6.8f, 0 }), 0.45f, 0.06f, 0.12f, b.yaw, trim);
+    }
+    if (lod == 1) {                                      // medium: dark bands where the windows are
+        for (int f = 0; f < b.floors; f++)
+            for (int k = 0; k < 2; k++) WallRect(mb, F, k, hw, hd, 0.0f, b.h * f + b.h * 0.55f, b.w * 0.7f, 0.9f, 0.03f, ToColor({ 0.25f, 0.28f, 0.32f }));
+        return;
+    }
+    // ---- full detail: windows, door, steps, trim, porch, chimney ----
+    Color frame = b.kind == BK_HUT ? ToColor({ 0.40f, 0.31f, 0.20f }) : b.kind == BK_SHED ? ToColor({ 0.35f, 0.35f, 0.35f }) : trim;
+    float doorW = b.kind == BK_SHED ? 4.0f : 1.0f, doorH = b.kind == BK_SHED ? 4.2f : 2.05f;
+    float doorU = b.kind == BK_SHED ? 0.0f : (b.w > 6.0f ? -hw * 0.45f : 0.0f);
+    WallRect(mb, F, 0, hw, hd, doorU, doorH * 0.5f, doorW + 0.2f, doorH + 0.1f, 0.02f, frame);
+    WallRect(mb, F, 0, hw, hd, doorU, doorH * 0.5f, doorW, doorH, 0.04f, b.kind == BK_HUT ? ToColor({ 0.15f, 0.12f, 0.10f }) : ToColor(Mix3({ 0.45f, 0.25f, 0.18f }, { 0.20f, 0.30f, 0.45f }, rng.f())));
+    for (int f = 0; f < b.floors; f++) {
+        float y = b.h * f + b.h * 0.58f;
+        float ww = b.kind == BK_RESORT ? 1.8f : b.kind == BK_SHED ? 1.6f : 1.0f, wh = b.kind == BK_RESORT ? 1.9f : b.kind == BK_SHED ? 0.8f : 1.2f;
+        if (b.kind == BK_SHED) y = H - 1.0f;
+        for (int k = 0; k < 4; k++) {
+            float len = (k < 2) ? b.w : b.d;
+            int n = std::max(1, (int)(len / (b.kind == BK_RESORT ? 3.6f : 2.8f)));
+            for (int i = 0; i < n; i++) {
+                float u = -0.5f * len + (i + 0.5f) * len / n;
+                if (k == 0 && f == 0 && fabsf(u - doorU) < doorW * 0.5f + ww * 0.6f) continue;   // keep clear of the door
+                AddWindow(mb, F, k, hw, hd, u, y, ww, wh, frame);
+            }
+        }
+        if (b.kind == BK_RESORT && f > 0) {              // balcony along the front of each upper floor
+            AddBox(mb, F.P(0, b.h * f - 0.12f, hd + 0.75f), hw - 0.2f, 0.75f, 0.12f, b.yaw, trim, true, true);
+            WallRect(mb, F, 0, hw, hd + 1.45f, 0.0f, b.h * f + 0.5f, b.w - 0.4f, 0.9f, 0.0f, ToColor({ 0.75f, 0.88f, 0.92f }));
+        }
+    }
+    if (b.kind == BK_ARCTIC || b.kind == BK_HOUSE || b.kind == BK_CHURCH)   // white corner boards
+        for (int k = 0; k < 4; k++) {
+            Vector3 p = F.P(k < 2 ? -hw : hw, 0, k % 2 ? -hd : hd);
+            AddBox(mb, p, 0.09f, 0.09f, H, b.yaw, trim, false);
+        }
+    float rise = b.floor - b.ground;                     // steps up to the door
+    if (rise > 0.35f) {
+        int ns = std::min(6, (int)(rise / 0.2f));
+        for (int i = 0; i < ns; i++) {
+            float h = rise * (ns - i) / ns;
+            AddBox(mb, F.P(doorU, -rise, hd + 0.3f + i * 0.3f), doorW * 0.6f, 0.15f, h, b.yaw, b.kind == BK_HUT ? ToColor({ 0.45f, 0.35f, 0.24f }) : ToColor({ 0.55f, 0.53f, 0.50f }));
+        }
+    }
+    if (b.kind == BK_HOUSE && (b.seed & 1)) {            // front porch
+        AddBox(mb, F.P(0, -0.1f, hd + 1.1f), hw * 0.8f, 1.1f, 0.12f, b.yaw, ToColor({ 0.55f, 0.47f, 0.38f }), true, true);
+        for (int sd = -1; sd <= 1; sd += 2) AddBox(mb, F.P(sd * hw * 0.75f, 0, hd + 2.0f), 0.08f, 0.08f, 2.6f, b.yaw, trim, false);
+        AddBox(mb, F.P(0, 2.6f, hd + 1.1f), hw * 0.85f, 1.2f, 0.1f, b.yaw, b.roof, true, true);
+    }
+    if ((b.kind == BK_HOUSE || b.kind == BK_ARCTIC) && (b.seed & 2)) {   // chimney
+        AddBox(mb, F.P(hw * 0.5f, H, -hd * 0.3f), 0.35f, 0.35f, fminf(b.w, b.d) * 0.3f + 0.8f, b.yaw, ToColor({ 0.55f, 0.32f, 0.26f }));
+    }
+    if (b.kind == BK_RESORT && (b.seed & 4)) {           // swimming pool out front
+        Vector3 p = F.P(0, -(b.floor - b.ground) + 0.42f, hd + 7.0f);
+        AddBox(mb, p, hw * 0.6f, 2.5f, 0.02f, b.yaw, ToColor({ 0.25f, 0.70f, 0.85f }), true);
+        AddBox(mb, Vector3Add(p, { 0, -0.05f, 0 }), hw * 0.6f + 0.6f, 3.1f, 0.06f, b.yaw, trim, true);
+    }
+}
+// Wooden pier: deck on pilings, with a railing close up
+static void AddPierSegment(MeshBuilder& mb, int loc, const Pier& p, float t0, float t1, int lod) {
+    Vector3 dir = Vector3Normalize(Vector3Subtract(p.b, p.a));
+    float L = Vector3Distance(p.a, p.b), yaw = atan2f(dir.x, dir.z);
+    Vector3 side = { dir.z, 0, -dir.x };
+    const float deckY = 1.9f;
+    Color wood = ToColor({ 0.50f, 0.40f, 0.30f }), pile = ToColor({ 0.33f, 0.27f, 0.21f });
+    Vector3 m = Vector3Lerp(p.a, p.b, 0.5f * (t0 + t1));
+    m.y = deckY - 0.25f;
+    AddBox(mb, m, p.width * 0.5f, (t1 - t0) * L * 0.5f + 0.02f, 0.25f, yaw, wood, true, true);
+    if (lod == 2) return;
+    float step = lod == 0 ? 4.0f : 12.0f;
+    int rows = p.width > 6.0f ? 3 : 2;
+    for (float d = t0 * L; d < t1 * L; d += step)
+        for (int r = 0; r < rows; r++) {
+            float s = (rows == 2 ? (r == 0 ? -0.45f : 0.45f) : (r - 1) * 0.45f) * p.width;
+            Vector3 q = Vector3Add(Vector3Add(p.a, Vector3Scale(dir, d)), Vector3Scale(side, s));
+            float g = LocationHeight(loc, q.x, q.z) - 0.5f;
+            if (g > deckY - 0.3f) continue;
+            AddTube(mb, { q.x, g, q.z }, { q.x, deckY - 0.2f, q.z }, 0.16f, 0.15f, lod == 0 ? 6 : 3, pile, pile, pile, CAP_NONE);
+        }
+    if (lod == 0)
+        for (int sd = -1; sd <= 1; sd += 2) {            // railing
+            Vector3 a = Vector3Add(Vector3Lerp(p.a, p.b, t0), Vector3Scale(side, sd * p.width * 0.48f));
+            Vector3 b = Vector3Add(Vector3Lerp(p.a, p.b, t1), Vector3Scale(side, sd * p.width * 0.48f));
+            a.y = b.y = deckY + 1.0f;
+            AddTube(mb, a, b, 0.04f, 0.04f, 3, wood, wood, wood, CAP_NONE);
+            for (float d = 0; d <= 1.0f; d += 0.5f) {
+                Vector3 q = Vector3Lerp(a, b, d);
+                AddTube(mb, { q.x, deckY, q.z }, q, 0.05f, 0.05f, 3, wood, wood, wood, CAP_NONE);
+            }
+        }
+}
+
+// =====================================================================
+//  LAND TILES - plants, buildings and piers, built in 128 m squares at three levels of detail.
+//  Close tiles (< ~260 m) get full detail, tiles within ~800 m medium, and everything else is merged
+//  4 x 4 into far-away meshes. The detailed versions are built on worker threads while you play.
+//  Every plant's place comes from its own grid cell's random numbers, so all levels agree.
+// =====================================================================
+static const float LAND_TILE = 128.0f;
+static const int   SUPER_N   = 4;                 // far tiles are merged 4 x 4 (512 m) into one mesh
+static const float LOD0_DIST = 260.0f, LOD1_DIST = 800.0f;
+
+struct LandResult { std::vector<MeshBuilder> parts; std::vector<Obstacle> obs; Vector3 lo = { 0, 0, 0 }, hi = { 0, 0, 0 }; bool any = false; };
+
+static int NearestReefIsland(float x, float z) {
+    int best = 0; float bd = 1e9f;
+    for (int k = 0; k < REEF_ISLAND_COUNT; k++) {
+        float d = hypotf(x - REEF_ISLANDS[k].x, z - REEF_ISLANDS[k].z) / REEF_ISLANDS[k].r;
+        if (d < bd) { bd = d; best = k; }
+    }
+    return best;
+}
+static bool TownStreet(const Village& V, float x, float z) {
+    float dx = x - V.x, dz = z - V.z;
+    float yaw = atan2f(V.seaward.x, V.seaward.z), cs = cosf(yaw), sn = sinf(yaw);
+    float lu = dx * cs - dz * sn, lv = dx * sn + dz * cs;
+    float su = fabsf(fmodf(fabsf(lu), 54.0f) - 27.0f), sv = fabsf(fmodf(fabsf(lv), 54.0f) - 27.0f);
+    return su > 22.5f || sv > 22.5f;
+}
+
+static void GenLandTile(int loc, const GroundSampler& gs, int tx, int tz, int lod, MeshBuilder& mb, std::vector<Obstacle>* obs) {
+    float x0 = tx * LAND_TILE, z0 = tz * LAND_TILE, x1 = x0 + LAND_TILE, z1 = z0 + LAND_TILE;
+    const Settlements& S = GetSettlements(loc);
+    auto inTile = [&](float x, float z) { return x >= x0 && x < x1 && z >= z0 && z < z1; };
+
+    // ---- buildings and piers that belong to this tile ----
+    std::vector<const Building*> near;
+    for (const Building& b : S.buildings) {
+        if (b.x < x0 - 40.0f || b.x > x1 + 40.0f || b.z < z0 - 40.0f || b.z > z1 + 40.0f) continue;
+        near.push_back(&b);
+        if (!inTile(b.x, b.z)) continue;
+        Rng br(b.seed);
+        AddBuilding(mb, br, b, lod);
+        if (obs) obs->push_back({ b.x, b.z, 0.5f * fmaxf(b.w, b.d) + 0.4f, b.floor + b.h * b.floors });
+    }
+    for (const Pier& p : S.piers) {
+        float L = Vector3Distance(p.a, p.b);
+        int n = (int)ceilf(L / 10.0f);
+        for (int i = 0; i < n; i++) {
+            float t0 = (float)i / n, t1 = (float)(i + 1) / n;
+            Vector3 m = Vector3Lerp(p.a, p.b, 0.5f * (t0 + t1));
+            if (inTile(m.x, m.z)) AddPierSegment(mb, loc, p, t0, t1, lod);
+        }
+    }
+    auto blocked = [&](float x, float z, float pad) {
+        for (const Building* b : near)
+            if (hypotf(x - b->x, z - b->z) < 0.62f * fmaxf(b->w, b->d) + pad) return true;
+        for (const Village& V : S.villages)
+            if ((V.style == VS_TOWN || V.style == VS_PIERTOWN || V.style == VS_HARBOR) && hypotf(x - V.x, z - V.z) < V.r && TownStreet(V, x, z)) return true;
+        return false;
+    };
+    auto town = [&](float x, float z) {
+        for (const Village& V : S.villages)
+            if ((V.style == VS_TOWN || V.style == VS_PIERTOWN || V.style == VS_HARBOR) && hypotf(x - V.x, z - V.z) < V.r) return true;
+        return false;
+    };
+    auto slopeAt = [&](float x, float z, Vector3* downhill) {
+        float gx = (LocationHeight(loc, x + 1.5f, z) - LocationHeight(loc, x - 1.5f, z)) / 3.0f;
+        float gz = (LocationHeight(loc, x, z + 1.5f) - LocationHeight(loc, x, z - 1.5f)) / 3.0f;
+        float g = sqrtf(gx * gx + gz * gz);
+        *downhill = g > 1e-4f ? Vector3{ -gx / g, 0, -gz / g } : Vector3{ 1, 0, 0 };
+        return g;
+    };
+    auto addObs = [&](float x, float z, float r, float top) { if (obs) obs->push_back({ x, z, r, top }); };
+
+    // ---- trees and boulders: one per 8 m cell at most ----
+    const float TC = 8.0f;
+    int gx0 = (int)floorf(x0 / TC), gz0 = (int)floorf(z0 / TC), n = (int)(LAND_TILE / TC);
+    for (int j = 0; j < n; j++)
+        for (int i = 0; i < n; i++) {
+            int gx = gx0 + i, gz = gz0 + j;
+            Rng rng(HashCell(gx, gz) ^ 0x7A3D5EEDu ^ (uint32_t)(loc * 0x9E3779B1u));
+            float x = (gx + rng.r(0.1f, 0.9f)) * TC, z = (gz + rng.r(0.1f, 0.9f)) * TC;
+            float r = rng.f(), r2 = rng.f(), u = rng.f();
+            Rng pr(rng.next());                          // the plant's own shape
+            float h = LocationHeight(loc, x, z);
+            if (h < 0.4f) continue;
+            if (blocked(x, z, 2.0f)) continue;
+            Vector3 down;
+            float slope = slopeAt(x, z, &down), ny = 1.0f / sqrtf(1.0f + slope * slope);
+            Vector3 p = { x, gs.at(x, z) - 0.15f, z };
+            if (loc == 0) {
+                int isl = NearestReefIsland(x, z);
+                bool cay = REEF_ISLANDS[isl].cay;
+                Vector3 granite = { 0.62f, 0.56f, 0.52f };
+                if (h < 3.0f) {                          // beach
+                    if (r < 0.10f)      { AddPalmTree(mb, pr, p, down, Lerp(7.0f, 12.0f, u), lod); addObs(x, z, 0.35f, h + 10.0f); }
+                    else if (r < 0.15f) { AddPandanus(mb, pr, p, Lerp(4.0f, 7.0f, u), lod); addObs(x, z, 0.5f, h + 5.0f); }
+                    else if (r < 0.19f) { float s = Lerp(0.6f, 2.6f, u * u); if (lod < 2 || s > 1.6f) { AddBoulder(mb, pr, p, s, granite, lod, false); addObs(x, z, s * 0.5f, h + s * 0.7f); } }
+                } else if (slope < 1.1f) {
+                    if (cay || h < 10.0f) {               // low coastal strip and sand cays
+                        if (r < 0.25f)      AddPalmTree(mb, pr, p, down, Lerp(8.0f, 13.0f, u), lod);
+                        else if (r < 0.38f) AddPandanus(mb, pr, p, Lerp(4.0f, 7.5f, u), lod);
+                        else if (r < 0.62f) AddBroadleaf(mb, pr, p, Lerp(6.0f, 11.0f, u), PISONIA, lod, false);
+                    } else {                              // forested hills
+                        float forest = SmoothStepF(0.35f, 0.55f, Fbm2(x * 0.01f + isl * 7.0f, z * 0.01f, 3));
+                        float pt = 0.35f + 0.55f * forest;
+                        if (h > 60.0f && r < 0.18f)  AddConifer(mb, pr, p, Lerp(14.0f, 28.0f, u), true, lod);
+                        else if (r < pt)             AddBroadleaf(mb, pr, p, Lerp(12.0f, 26.0f, u) * (0.7f + 0.3f * forest), RAINFOREST, lod, r2 < 0.45f);
+                        else if (r < pt + 0.06f)     { if (lod < 2) AddBamboo(mb, pr, p, Lerp(8.0f, 13.0f, u), lod); }
+                        else if (r < pt + 0.10f)     { float s = Lerp(0.8f, 3.0f, u); if (lod < 2 || s > 1.6f) AddBoulder(mb, pr, p, s, granite, lod, false); }
+                    }
+                } else if (r < 0.25f) { float s = Lerp(1.0f, 3.5f, u); if (lod < 2 || s > 1.6f) AddBoulder(mb, pr, p, s, granite, lod, false); }
+            } else if (loc == 1) {
+                bool beach = h < 6.0f && ny > 0.85f;
+                float forest = SmoothStepF(0.5f, 0.65f, Fbm2(x * 0.0025f, z * 0.0025f, 3) + h * 0.0002f);
+                Vector3 granite = { 0.60f, 0.55f, 0.50f };
+                if (town(x, z)) {                        // gardens and street trees
+                    if (r < 0.10f) { if (r2 < 0.5f) AddBroadleaf(mb, pr, p, Lerp(6.0f, 10.0f, u), LIVE_OAK, lod, false); else AddCypress(mb, pr, p, Lerp(6.0f, 10.0f, u), Vector3Negate(down), lod); }
+                    continue;
+                }
+                if (beach) { if (r < 0.04f) { float s = Lerp(0.8f, 3.0f, u); if (lod < 2 || s > 1.6f) AddBoulder(mb, pr, p, s, granite, lod, false); } continue; }
+                if (slope > 1.0f) { if (r < 0.2f) { float s = Lerp(1.0f, 4.0f, u); if (lod < 2 || s > 1.6f) AddBoulder(mb, pr, p, s, granite, lod, false); } continue; }
+                if (h < 80.0f && r < 0.14f) AddCypress(mb, pr, p, Lerp(8.0f, 16.0f, u), Vector3Negate(down), lod);   // wind-shaped, along the bluffs
+                else if (forest > 0.3f && r < 0.8f * forest) {
+                    if (r2 < 0.6f) AddConifer(mb, pr, p, Lerp(18.0f, 30.0f, u), false, lod);
+                    else           AddBroadleaf(mb, pr, p, Lerp(9.0f, 15.0f, u), LIVE_OAK, lod, false);
+                } else if (r < 0.05f) AddBroadleaf(mb, pr, p, Lerp(8.0f, 14.0f, u), LIVE_OAK, lod, false);    // lone oaks on the golden hills
+                else if (r < 0.08f) { float s = Lerp(0.8f, 3.0f, u); if (lod < 2 || s > 1.6f) AddBoulder(mb, pr, p, s, granite, lod, false); }
+            } else {
+                if (r < 0.14f) {                         // boulders dropped by the glaciers, with lichen
+                    float s = u < 0.7f ? Lerp(0.5f, 1.6f, u / 0.7f) : Lerp(1.6f, 4.5f, (u - 0.7f) / 0.3f);
+                    if (lod < 2 || s > 2.0f) AddBoulder(mb, pr, p, s, { 0.46f, 0.45f, 0.44f }, lod, true);
+                }
+            }
+        }
+    if (lod != 0) return;
+
+    // ---- small plants (full detail only): one per 4 m cell at most ----
+    const float SC = 4.0f;
+    int sx0 = (int)floorf(x0 / SC), sz0 = (int)floorf(z0 / SC), m = (int)(LAND_TILE / SC);
+    for (int j = 0; j < m; j++)
+        for (int i = 0; i < m; i++) {
+            int gx = sx0 + i, gz = sz0 + j;
+            Rng rng(HashCell(gx, gz) ^ 0x51A11E5u ^ (uint32_t)(loc * 0x85EBCA6Bu));
+            float x = (gx + rng.r(0.05f, 0.95f)) * SC, z = (gz + rng.r(0.05f, 0.95f)) * SC;
+            float r = rng.f(), u = rng.f();
+            Rng pr(rng.next());
+            float h = LocationHeight(loc, x, z);
+            if (h < 0.5f || blocked(x, z, 0.8f)) continue;
+            Vector3 down;
+            float slope = slopeAt(x, z, &down), ny = 1.0f / sqrtf(1.0f + slope * slope);
+            Vector3 p = { x, gs.at(x, z) - 0.03f, z };
+            if (loc == 0) {
+                if (h < 3.0f) {
+                    if (r < 0.22f)      AddBeachVine(mb, pr, gs, p);
+                    else if (r < 0.30f) AddGrassTuft(mb, pr, p, Lerp(0.3f, 0.6f, u), ToColor({ 0.62f, 0.62f, 0.38f }));   // spinifex
+                } else if (slope < 1.1f) {
+                    if (r < 0.12f)      AddBigLeafPlant(mb, pr, p, Lerp(0.9f, 1.7f, u));
+                    else if (r < 0.28f) AddFernPlant(mb, pr, p, Lerp(0.8f, 1.5f, u), ToColor(Mix3({ 0.20f, 0.48f, 0.15f }, { 0.35f, 0.60f, 0.22f }, u)));
+                    else if (r < 0.50f) AddGrassTuft(mb, pr, p, Lerp(0.4f, 0.8f, u), ToColor({ 0.32f, 0.55f, 0.20f }));
+                    else if (r < 0.56f) {
+                        static const Vector3 fc[] = { { 0.95f, 0.20f, 0.30f }, { 1.0f, 0.45f, 0.70f }, { 1.0f, 0.85f, 0.25f }, { 0.98f, 0.98f, 0.95f } };
+                        AddFlowers(mb, pr, p, ToColor(fc[pr.i(0, 3)]), pr.i(3, 6), Lerp(0.3f, 0.6f, u));
+                    }
+                }
+            } else if (loc == 1) {
+                bool beach = h < 6.0f && ny > 0.85f;
+                if (beach) {
+                    if (r < 0.25f)      AddIcePlant(mb, pr, p);
+                    else if (r < 0.40f) AddGrassTuft(mb, pr, p, Lerp(0.4f, 0.8f, u), ToColor({ 0.62f, 0.66f, 0.42f }));      // dune grass
+                } else if (town(x, z)) {
+                    if (r < 0.06f) AddLeafCluster(mb, pr, Vector3Add(p, { 0, 0.5f, 0 }), Lerp(0.5f, 0.9f, u), ToColor({ 0.20f, 0.42f, 0.16f }), 8, 0.2f, 0.03f);   // hedge
+                    else if (r < 0.10f) AddFlowers(mb, pr, p, rng.f() < 0.5f ? ToColor({ 0.95f, 0.3f, 0.4f }) : ToColor({ 0.98f, 0.9f, 0.4f }), 5, 0.4f);
+                } else if (slope < 1.0f) {
+                    if (r < 0.45f)      AddGrassTuft(mb, pr, p, Lerp(0.4f, 0.8f, u), ToColor(Mix3({ 0.72f, 0.62f, 0.36f }, { 0.60f, 0.55f, 0.32f }, u)));   // golden grass
+                    else if (r < 0.55f) AddLeafCluster(mb, pr, Vector3Add(p, { 0, 0.4f, 0 }), Lerp(0.4f, 0.8f, u), ToColor({ 0.45f, 0.52f, 0.40f }), 9, 0.15f, 0.04f);   // sage scrub
+                    else if (r < 0.60f) AddFlowers(mb, pr, p, ToColor({ 1.0f, 0.55f, 0.10f }), pr.i(3, 6), 0.3f);       // California poppies
+                    else if (r < 0.64f) AddFlowers(mb, pr, p, ToColor({ 0.50f, 0.40f, 0.85f }), pr.i(3, 6), 0.5f);      // lupine
+                }
+            } else {
+                float snow = SmoothStepF(0.6f, 0.78f, ny) * SmoothStepF(10.0f, 60.0f, h);
+                float tundra = SmoothStepF(0.75f, 0.9f, ny) * SmoothStepF(250.0f, 60.0f, h) * SmoothStepF(1.5f, 6.0f, h) * (1.0f - snow);
+                if (tundra < 0.3f) continue;
+                if (r < 0.12f)      AddLeafCluster(mb, pr, Vector3Add(p, { 0, 0.15f, 0 }), Lerp(0.35f, 0.7f, u), ToColor({ 0.42f, 0.50f, 0.22f }), 10, 0.1f, 0.02f, 0.35f);   // dwarf willow
+                else if (r < 0.25f) AddBlob(mb, pr, p, { Lerp(0.2f, 0.5f, u), Lerp(0.08f, 0.18f, u), Lerp(0.2f, 0.5f, u) }, 2, 6, ToColor(Mix3({ 0.35f, 0.50f, 0.20f }, { 0.60f, 0.58f, 0.25f }, u)), 0.25f, 0.15f, true);   // moss cushion
+                else if (r < 0.32f) {                    // cotton grass: thin stems with white tufts
+                    AddGrassTuft(mb, pr, p, 0.35f, ToColor({ 0.50f, 0.52f, 0.30f }));
+                    AddFlowers(mb, pr, p, ToColor({ 0.97f, 0.97f, 0.95f }), 4, 0.4f);
+                }
+                else if (r < 0.37f) AddFlowers(mb, pr, p, ToColor({ 0.62f, 0.30f, 0.70f }), pr.i(4, 7), 0.08f);     // purple saxifrage
+                else if (r < 0.40f) AddFlowers(mb, pr, p, ToColor({ 0.98f, 0.88f, 0.30f }), pr.i(2, 4), 0.2f);      // arctic poppies
+                else if (r < 0.50f) AddBlob(mb, pr, p, { Lerp(0.3f, 0.6f, u), 0.08f, Lerp(0.3f, 0.6f, u) }, 1, 6, ToColor({ 0.25f, 0.28f, 0.16f }), 0.3f, 0.2f, true);   // crowberry heath
+            }
+        }
+}
+
+// Turns one big builder into several, so no single upload to the graphics card is too big
+static std::vector<MeshBuilder> SplitParts(const MeshBuilder& mb, size_t maxTris) {
+    std::vector<MeshBuilder> out;
+    for (size_t t = 0; t < mb.triangles(); t += maxTris) {
+        size_t e = std::min(mb.triangles(), t + maxTris);
+        MeshBuilder p;
+        p.P.assign(mb.P.begin() + t * 3, mb.P.begin() + e * 3);
+        p.N.assign(mb.N.begin() + t * 3, mb.N.begin() + e * 3);
+        p.C.assign(mb.C.begin() + t * 3, mb.C.begin() + e * 3);
+        out.push_back(std::move(p));
+    }
+    return out;
+}
+static LandResult GenLandResult(int loc, const GroundSampler* gs, std::vector<std::pair<int, int>> tiles, int lod) {
+    LandResult r;
+    MeshBuilder mb;
+    std::vector<Obstacle> obs;
+    for (auto& t : tiles) GenLandTile(loc, *gs, t.first, t.second, lod, mb, lod == 0 ? &obs : nullptr);
+    if (!mb.empty()) {
+        r.any = true;
+        r.lo = r.hi = mb.P[0];
+        for (const Vector3& p : mb.P) { r.lo = Vector3Min(r.lo, p); r.hi = Vector3Max(r.hi, p); }
+        r.parts = SplitParts(mb, 60000);
+    }
+    r.obs = std::move(obs);
+    return r;
+}
+
+// =====================================================================
+//  PEOPLE AND LAND ANIMALS
+//  Drawn with GPU instancing. Each vertex's alpha says which body part it belongs to, and the
+//  shader (CREATURE_VS) swings legs, arms, head and tail around their joints as the creature walks.
+// =====================================================================
+enum CreatureKind { CK_HUMAN, CK_DOG, CK_DEER, CK_WALLABY, CK_FOX, CK_MUSKOX, CK_SEALION, CK_SEAL, CK_COUNT };
+enum BodyPart { PART_BODY, PART_LEG1, PART_LEG2, PART_LEG3, PART_LEG4, PART_ARM1, PART_ARM2, PART_HEAD, PART_TAIL };
+static Color Part(Color c, int part) { c.a = (unsigned char)(255 - 5 * part); return c; }
+struct CreatureType {
+    float speed, swing, stride;      // walking speed (m/s), how far limbs swing (radians), metres per step cycle
+    float idleMin, idleMax;          // seconds standing still between walks
+    float drawDist;
+    Vector4 pivots, gait, extra;     // see CREATURE_VS
+};
+static const CreatureType CREATURE_TYPES[CK_COUNT] = {
+    // speed swing stride idle          draw    pivots (hip, shoulder, front z, back z)   gait (leg phase offsets)        extra (arms, head bob, tail wag, tail z)
+    { 1.3f, 0.45f, 1.5f, 3.0f, 14.0f,  700.0f, { 0.92f, 1.42f, 0.0f, 0.0f },   { 0.0f, PI, 0.0f, 0.0f },     { 0.8f, 0.02f, 0.0f, 0.0f } },   // human
+    { 2.4f, 0.55f, 1.2f, 2.0f, 12.0f,  450.0f, { 0.50f, 0.0f, 0.30f, -0.30f }, { 0.0f, PI, PI, 0.0f },       { 0.0f, 0.02f, 0.5f, -0.42f } }, // dog
+    { 1.4f, 0.40f, 1.9f, 4.0f, 18.0f,  900.0f, { 0.85f, 0.0f, 0.45f, -0.45f }, { 0.0f, PI, PI, 0.0f },       { 0.0f, 0.03f, 0.15f, -0.68f } },// deer
+    { 3.2f, 0.55f, 2.0f, 2.0f, 10.0f,  500.0f, { 0.45f, 0.0f, 0.18f, -0.12f }, { 0.0f, 0.0f, 0.0f, 0.0f },   { 0.0f, 0.02f, 0.0f, -0.25f } }, // wallaby (hops)
+    { 2.0f, 0.55f, 0.9f, 2.0f, 9.0f,   450.0f, { 0.30f, 0.0f, 0.20f, -0.20f }, { 0.0f, PI, PI, 0.0f },       { 0.0f, 0.02f, 0.25f, -0.30f } },// arctic fox
+    { 0.8f, 0.30f, 1.6f, 8.0f, 30.0f, 1300.0f, { 0.62f, 0.0f, 0.60f, -0.62f }, { 0.0f, PI, PI, 0.0f },       { 0.0f, 0.02f, 0.0f, -1.0f } },  // muskox
+    { 0.0f, 0.25f, 1.0f, 3.0f, 9.0f,   800.0f, { 0.0f, 0.0f, 0.0f, 0.0f },     { 0.0f, 0.0f, 0.0f, 0.0f },   { 0.0f, 0.12f, 0.0f, 0.0f } },   // sea lion (lies on the beach)
+    { 0.0f, 0.20f, 1.0f, 3.0f, 9.0f,   600.0f, { 0.0f, 0.0f, 0.0f, 0.0f },     { 0.0f, 0.0f, 0.0f, 0.0f },   { 0.0f, 0.08f, 0.0f, 0.0f } },   // seal (on the ice)
+};
+struct Creature {
+    int kind, variant;
+    Vector3 pos, target, home;
+    float yaw, phase, timer, range, scale;
+    bool walking;
+    int village;                     // people stay in their village (-1 = none)
+};
+
+static void AddLimb(MeshBuilder& mb, Vector3 a, Vector3 b, float r0, float r1, int sides, Color c) { AddTube(mb, a, b, r0, r1, sides, c, c, c, CAP_SOLID); }
+
+static Mesh BuildHumanMesh(int loc, Rng& rng) {
+    MeshBuilder mb;
+    static const Vector3 skins[] = { { 0.95f, 0.80f, 0.68f }, { 0.85f, 0.65f, 0.50f }, { 0.65f, 0.45f, 0.32f }, { 0.42f, 0.28f, 0.20f } };
+    static const Vector3 shirts[] = { { 0.90f, 0.25f, 0.25f }, { 0.20f, 0.45f, 0.85f }, { 0.95f, 0.95f, 0.92f }, { 0.25f, 0.65f, 0.45f },
+                                      { 0.95f, 0.75f, 0.20f }, { 0.60f, 0.35f, 0.75f }, { 0.95f, 0.55f, 0.65f }, { 0.20f, 0.22f, 0.28f } };
+    static const Vector3 pants[] = { { 0.20f, 0.25f, 0.40f }, { 0.35f, 0.30f, 0.25f }, { 0.75f, 0.70f, 0.55f }, { 0.15f, 0.15f, 0.17f } };
+    static const Vector3 parkas[] = { { 0.75f, 0.15f, 0.12f }, { 0.15f, 0.30f, 0.60f }, { 0.20f, 0.45f, 0.30f }, { 0.25f, 0.25f, 0.28f }, { 0.90f, 0.60f, 0.15f } };
+    static const Vector3 hairs[] = { { 0.10f, 0.08f, 0.06f }, { 0.35f, 0.22f, 0.12f }, { 0.75f, 0.60f, 0.35f }, { 0.55f, 0.55f, 0.55f } };
+    Vector3 skinV = loc == 2 ? Mix3(skins[1], skins[2], rng.f()) : skins[rng.i(0, 3)];
+    Color skin = ToColor(skinV), hair = ToColor(hairs[loc == 2 ? 0 : rng.i(0, 3)]);
+    bool cold = loc == 2;
+    Color shirt = ToColor(cold ? parkas[rng.i(0, 4)] : shirts[rng.i(0, 7)]);
+    Color legs = ToColor(cold ? Vector3{ 0.18f, 0.18f, 0.20f } : pants[rng.i(0, 3)]);
+    Color shoe = ToColor(cold ? Vector3{ 0.30f, 0.22f, 0.15f } : Vector3{ 0.25f, 0.22f, 0.20f });
+    bool shorts = loc == 0 && rng.f() < 0.7f;          // beachwear on the reef
+    float bulk = cold ? 1.3f : 1.0f;                    // parkas make you round
+    for (int s = -1; s <= 1; s += 2) {                  // legs (parts 1, 2)
+        int part = s < 0 ? PART_LEG1 : PART_LEG2;
+        Vector3 hip = { s * 0.1f, 0.92f, 0 }, knee = { s * 0.1f, 0.5f, 0.02f }, ankle = { s * 0.1f, 0.08f, 0 };
+        AddLimb(mb, hip, knee, 0.08f * bulk, 0.065f * bulk, 5, Part(legs, part));
+        AddLimb(mb, knee, ankle, 0.062f * bulk, 0.05f, 5, Part(shorts ? skin : legs, part));
+        AddBox(mb, { s * 0.1f, 0.0f, 0.05f }, 0.055f, 0.13f, 0.08f, 0.0f, Part(shoe, part));
+    }
+    AddBlob(mb, rng, { 0, 0.95f, 0 }, { 0.17f * bulk, 0.12f, 0.11f * bulk }, 2, 6, Part(legs, PART_BODY), 0.0f, 0.05f);   // hips
+    AddBlob(mb, rng, { 0, 1.2f, 0 }, { 0.21f * bulk, 0.3f, 0.13f * bulk }, 3, 7, Part(shirt, PART_BODY), 0.0f, 0.05f);  // torso
+    for (int s = -1; s <= 1; s += 2) {                  // arms (parts 5, 6)
+        int part = s < 0 ? PART_ARM1 : PART_ARM2;
+        Vector3 sh = { s * 0.24f * bulk, 1.42f, 0 }, el = { s * 0.27f * bulk, 1.1f, -0.02f }, wr = { s * 0.28f * bulk, 0.82f, 0.02f };
+        AddLimb(mb, sh, el, 0.055f * bulk, 0.048f * bulk, 4, Part(shirt, part));
+        AddLimb(mb, el, wr, 0.046f * bulk, 0.04f, 4, Part(cold || rng.f() < 0.5f ? shirt : skin, part));
+        AddBlob(mb, rng, { wr.x, 0.77f, wr.z }, { 0.045f, 0.06f, 0.035f }, 2, 4, Part(cold ? ToColor({ 0.2f, 0.2f, 0.2f }) : skin, part), 0.0f, 0.0f);
+    }
+    AddLimb(mb, { 0, 1.45f, 0 }, { 0, 1.56f, 0 }, 0.05f, 0.05f, 4, Part(skin, PART_HEAD));
+    AddBlob(mb, rng, { 0, 1.66f, 0.01f }, { 0.1f, 0.12f, 0.11f }, 3, 6, Part(skin, PART_HEAD), 0.0f, 0.03f);
+    if (cold) AddBlob(mb, rng, { 0, 1.67f, -0.02f }, { 0.14f, 0.15f, 0.14f }, 2, 6, Part(shirt, PART_HEAD), 0.0f, 0.03f, true);   // hood
+    else      AddBlob(mb, rng, { 0, 1.69f, -0.015f }, { 0.108f, 0.11f, 0.115f }, 2, 6, Part(hair, PART_HEAD), 0.1f, 0.03f, true);
+    if (loc == 0 && rng.f() < 0.3f) {                   // straw hat
+        AddTube(mb, { 0, 1.76f, 0 }, { 0, 1.78f, 0 }, 0.24f, 0.24f, 8, Part(ToColor({ 0.85f, 0.75f, 0.45f }), PART_HEAD), Part(ToColor({ 0.85f, 0.75f, 0.45f }), PART_HEAD), Part(ToColor({ 0.85f, 0.75f, 0.45f }), PART_HEAD), CAP_SOLID);
+        AddTube(mb, { 0, 1.78f, 0 }, { 0, 1.88f, 0 }, 0.12f, 0.11f, 8, Part(ToColor({ 0.85f, 0.75f, 0.45f }), PART_HEAD), Part(ToColor({ 0.80f, 0.70f, 0.40f }), PART_HEAD), Part(ToColor({ 0.80f, 0.70f, 0.40f }), PART_HEAD), CAP_SOLID);
+    }
+    return mb.build();
+}
+// Four-legged animals: body, neck, head, ears, legs (parts 1-4, front pair at +z), tail (part 8)
+struct QuadSpec { float bodyLen, bodyR, legLen, legR, neckLen, neckUp, headR, snout, earL, tailLen, tailR, tailUp; Color body, belly, legs, nose; bool horns, antlers, shaggy; };
+static Mesh BuildQuadMesh(const QuadSpec& q, Rng& rng) {
+    MeshBuilder mb;
+    float hy = q.legLen + q.bodyR * 0.75f, fz = q.bodyLen * 0.33f, bz = -q.bodyLen * 0.33f, lx = q.bodyR * 0.55f;
+    AddBlob(mb, rng, { 0, hy, 0 }, { q.bodyR, q.bodyR * (q.shaggy ? 1.1f : 0.95f), q.bodyLen * 0.5f }, 3, 8, Part(q.body, PART_BODY), q.shaggy ? 0.25f : 0.08f, 0.08f);
+    AddBlob(mb, rng, { 0, hy - q.bodyR * 0.35f, 0 }, { q.bodyR * 0.8f, q.bodyR * 0.6f, q.bodyLen * 0.42f }, 2, 6, Part(q.belly, PART_BODY), 0.05f, 0.05f);
+    if (q.shaggy)                                      // long hair hanging down like a skirt
+        AddTube(mb, { 0, hy - q.bodyR * 0.2f, 0 }, { 0, q.legLen * 0.45f, 0 }, q.bodyR * 1.0f, q.bodyR * 1.1f, 8, Part(q.body, PART_BODY), Part(Shade(q.body, 0.8f), PART_BODY), q.body, CAP_NONE);
+    for (int k = 0; k < 4; k++) {                      // legs
+        int part = PART_LEG1 + k;
+        float z = k < 2 ? fz : bz, x = (k % 2 == 0) ? -lx : lx;
+        Vector3 top = { x, q.legLen + q.bodyR * 0.3f, z }, knee = { x, q.legLen * 0.5f, z + (k < 2 ? 0.02f : -0.04f) }, foot = { x, 0.03f, z };
+        AddLimb(mb, top, knee, q.legR * 1.3f, q.legR, 4, Part(q.legs, part));
+        AddLimb(mb, knee, foot, q.legR, q.legR * 0.8f, 4, Part(q.legs, part));
+    }
+    Vector3 neckA = { 0, hy + q.bodyR * 0.3f, q.bodyLen * 0.42f };
+    Vector3 neckB = { 0, hy + q.bodyR * 0.3f + q.neckLen * q.neckUp, q.bodyLen * 0.42f + q.neckLen * (1.0f - q.neckUp * 0.5f) };
+    AddLimb(mb, neckA, neckB, q.bodyR * 0.5f, q.headR * 0.8f, 6, Part(q.body, PART_HEAD));
+    AddBlob(mb, rng, neckB, { q.headR, q.headR, q.headR * 1.1f }, 2, 6, Part(q.body, PART_HEAD), 0.05f, 0.05f);
+    Vector3 nose = Vector3Add(neckB, { 0, -q.headR * 0.3f, q.headR + q.snout });
+    AddLimb(mb, Vector3Add(neckB, { 0, -q.headR * 0.15f, q.headR * 0.5f }), nose, q.headR * 0.55f, q.headR * 0.3f, 5, Part(q.belly, PART_HEAD));
+    AddBlob(mb, rng, nose, { q.headR * 0.25f, q.headR * 0.2f, q.headR * 0.15f }, 2, 4, Part(q.nose, PART_HEAD), 0.0f, 0.0f);
+    for (int s = -1; s <= 1; s += 2) {
+        Vector3 e0 = Vector3Add(neckB, { s * q.headR * 0.5f, q.headR * 0.6f, -q.headR * 0.2f });
+        Vector3 e1 = Vector3Add(e0, { s * q.earL * 0.35f, q.earL, -q.earL * 0.1f });
+        AddLimb(mb, e0, e1, q.headR * 0.28f, 0.01f, 3, Part(q.body, PART_HEAD));
+        if (q.horns) {                                 // muskox: horns sweeping down and out
+            Vector3 h0 = Vector3Add(neckB, { s * q.headR * 0.3f, q.headR * 0.7f, 0 });
+            Vector3 h1 = Vector3Add(neckB, { s * q.headR * 1.3f, q.headR * 0.1f, q.headR * 0.2f });
+            Vector3 h2 = Vector3Add(neckB, { s * q.headR * 1.4f, q.headR * 0.5f, q.headR * 0.5f });
+            Color hc = Part(ToColor({ 0.85f, 0.80f, 0.68f }), PART_HEAD);
+            AddLimb(mb, h0, h1, q.headR * 0.25f, q.headR * 0.18f, 4, hc);
+            AddLimb(mb, h1, h2, q.headR * 0.18f, 0.02f, 4, hc);
+        }
+        if (q.antlers) {
+            Color ac = Part(ToColor({ 0.55f, 0.45f, 0.32f }), PART_HEAD);
+            Vector3 a0 = Vector3Add(neckB, { s * q.headR * 0.35f, q.headR * 0.8f, 0 }), a1 = Vector3Add(a0, { s * 0.2f, 0.35f, 0.05f });
+            AddLimb(mb, a0, a1, 0.025f, 0.02f, 3, ac);
+            AddLimb(mb, a1, Vector3Add(a1, { s * 0.12f, 0.2f, 0.12f }), 0.02f, 0.01f, 3, ac);
+            AddLimb(mb, a1, Vector3Add(a1, { s * 0.18f, 0.15f, -0.08f }), 0.02f, 0.01f, 3, ac);
+        }
+    }
+    if (q.tailLen > 0.0f) {
+        Vector3 t0 = { 0, hy + q.bodyR * 0.3f, -q.bodyLen * 0.48f };
+        Vector3 t1 = Vector3Add(t0, { 0, q.tailLen * q.tailUp, -q.tailLen * (1.0f - fabsf(q.tailUp) * 0.6f) });
+        AddLimb(mb, t0, t1, q.tailR, q.tailR * 0.5f, 5, Part(q.body, PART_TAIL));
+    }
+    return mb.build();
+}
+static Mesh BuildWallabyMesh(Rng& rng) {
+    MeshBuilder mb;
+    Color fur = ToColor({ 0.55f, 0.45f, 0.36f }), belly = ToColor({ 0.80f, 0.72f, 0.60f }), dark = ToColor({ 0.25f, 0.20f, 0.18f });
+    AddBlob(mb, rng, { 0, 0.62f, 0 }, { 0.2f, 0.32f, 0.22f }, 3, 7, Part(fur, PART_BODY), 0.05f, 0.05f);               // upright body
+    AddBlob(mb, rng, { 0, 0.58f, 0.08f }, { 0.15f, 0.25f, 0.15f }, 2, 6, Part(belly, PART_BODY), 0.05f, 0.05f);
+    for (int s = -1; s <= 1; s += 2) {
+        int hp = s < 0 ? PART_LEG3 : PART_LEG4, fp = s < 0 ? PART_LEG1 : PART_LEG2;
+        AddBlob(mb, rng, { s * 0.12f, 0.38f, -0.05f }, { 0.08f, 0.18f, 0.14f }, 2, 5, Part(fur, hp), 0.05f, 0.05f);      // big thighs
+        AddLimb(mb, { s * 0.12f, 0.3f, -0.05f }, { s * 0.12f, 0.06f, -0.12f }, 0.045f, 0.035f, 4, Part(fur, hp));
+        AddBox(mb, { s * 0.12f, 0.0f, 0.0f }, 0.035f, 0.14f, 0.05f, 0.0f, Part(dark, hp));                             // long feet
+        AddLimb(mb, { s * 0.1f, 0.8f, 0.14f }, { s * 0.1f, 0.6f, 0.22f }, 0.03f, 0.022f, 4, Part(fur, fp));           // little arms
+    }
+    AddBlob(mb, rng, { 0, 1.0f, 0.12f }, { 0.09f, 0.1f, 0.12f }, 2, 6, Part(fur, PART_HEAD), 0.05f, 0.05f);
+    AddLimb(mb, { 0, 0.98f, 0.2f }, { 0, 0.96f, 0.3f }, 0.05f, 0.03f, 4, Part(fur, PART_HEAD));
+    for (int s = -1; s <= 1; s += 2) AddLimb(mb, { s * 0.05f, 1.07f, 0.1f }, { s * 0.08f, 1.22f, 0.07f }, 0.03f, 0.005f, 3, Part(fur, PART_HEAD));
+    AddLimb(mb, { 0, 0.4f, -0.15f }, { 0, 0.08f, -0.7f }, 0.07f, 0.02f, 5, Part(fur, PART_TAIL));
+    return mb.build();
+}
+static Mesh BuildPinnipedMesh(Rng& rng, bool seal) {   // sea lion / seal lying down
+    MeshBuilder mb;
+    Color body = seal ? ToColor({ 0.42f, 0.42f, 0.42f }) : ToColor({ 0.45f, 0.33f, 0.22f });
+    float L = seal ? 1.5f : 2.1f, R = seal ? 0.3f : 0.36f;
+    AddBlob(mb, rng, { 0, R * 0.8f, 0 }, { R, R * 0.85f, L * 0.5f }, 3, 8, Part(body, PART_BODY), 0.05f, 0.08f);
+    if (seal) for (int k = 0; k < 8; k++) {             // spots
+        Vector3 d = RandDir(rng, 0.2f);
+        AddBlob(mb, rng, { d.x * R * 0.95f, R * 0.8f + d.y * R * 0.8f, d.z * L * 0.4f }, { 0.06f, 0.03f, 0.06f }, 1, 4, Part(ToColor({ 0.25f, 0.25f, 0.27f }), PART_BODY), 0.0f, 0.0f);
+    }
+    for (int s = -1; s <= 1; s += 2) {                  // flippers
+        Vector3 a = { s * R * 0.8f, R * 0.4f, L * 0.18f }, b = { s * R * 1.6f, 0.05f, L * 0.25f };
+        mb.tri(a, b, Vector3Add(a, { 0, 0, -0.25f }), Part(Shade(body, 0.8f), PART_BODY), UP);
+        Vector3 c = { s * 0.08f, R * 0.3f, -L * 0.5f }, d = { s * 0.3f, 0.05f, -L * 0.72f };
+        mb.tri(c, d, Vector3Add(d, { -s * 0.15f, 0, -0.05f }), Part(Shade(body, 0.8f), PART_BODY), UP);
+    }
+    Vector3 neck = { 0, R * 1.2f, L * 0.42f }, head = { 0, R * (seal ? 1.3f : 1.9f), L * 0.55f };   // head held up (part 7 bobs)
+    AddLimb(mb, neck, head, R * 0.7f, R * 0.5f, 6, Part(body, PART_HEAD));
+    AddBlob(mb, rng, head, { R * 0.5f, R * 0.45f, R * 0.6f }, 2, 6, Part(body, PART_HEAD), 0.0f, 0.05f);
+    AddBlob(mb, rng, Vector3Add(head, { 0, -0.03f, R * 0.55f }), { R * 0.25f, R * 0.2f, R * 0.25f }, 2, 5, Part(Shade(body, 0.7f), PART_HEAD), 0.0f, 0.0f);
+    return mb.build();
+}
+// ---------------- Boats bobbing at their moorings ----------------
+// Hull from bow (+z) to stern; waterline at y = 0
+static void AddHull(MeshBuilder& mb, float L, float B, float D, float fb, Color hull, Color deck, Color stripe) {
+    const int N = 9;
+    Vector3 ring[N][5];
+    for (int i = 0; i < N; i++) {
+        float t = (float)i / (N - 1);
+        float w = 0.5f * B * (t < 0.55f ? Lerp(0.8f, 1.0f, t / 0.55f) : cosf((t - 0.55f) / 0.45f * PI * 0.5f));
+        float d = D * (t < 0.8f ? 1.0f : Lerp(1.0f, 0.15f, (t - 0.8f) / 0.2f)), top = fb * (1.0f + 0.35f * t * t);
+        float z = -0.5f * L + L * t;
+        ring[i][0] = { w, top, z }; ring[i][1] = { w * 0.88f, -0.45f * d, z }; ring[i][2] = { 0, -d, z };
+        ring[i][3] = { -w * 0.88f, -0.45f * d, z }; ring[i][4] = { -w, top, z };
+    }
+    Vector3 ctr = { 0, 0, 0 };
+    for (int i = 0; i < N - 1; i++) {
+        for (int k = 0; k < 4; k++) {
+            Color c = k == 0 || k == 3 ? hull : Shade(hull, 0.8f);
+            Vector3 cz = { 0, ring[i][k].y * 0.3f, ring[i][k].z };
+            mb.triIn(ring[i][k], ring[i + 1][k], ring[i + 1][k + 1], c, cz);
+            mb.triIn(ring[i][k], ring[i + 1][k + 1], ring[i][k + 1], c, cz);
+        }
+        mb.tri(ring[i][0], ring[i + 1][0], ring[i + 1][4], deck, UP);      // deck
+        mb.tri(ring[i][0], ring[i + 1][4], ring[i][4], deck, UP);
+        for (int sd = 0; sd <= 4; sd += 4) {                               // a coloured stripe under the rail
+            Vector3 a = ring[i][sd], b = ring[i + 1][sd];
+            Vector3 a2 = Vector3Add(a, { 0, -0.15f, 0 }), b2 = Vector3Add(b, { 0, -0.15f, 0 });
+            Vector3 o = { sd == 0 ? 0.02f : -0.02f, 0, 0 };
+            AddQuad(mb, Vector3Add(a, o), Vector3Add(b, o), Vector3Add(b2, o), Vector3Add(a2, o), stripe, { sd == 0 ? 1.0f : -1.0f, 0, 0 });
+        }
+    }
+    for (int k = 1; k < 4; k++) mb.triIn(ring[0][0], ring[0][k], ring[0][k + 1], hull, Vector3Add(ctr, { 0, 0, 1 }));   // transom
+}
+static Mesh BuildBoatMesh(int kind) {
+    MeshBuilder mb;
+    Rng rng(900 + kind);
+    Color white = ToColor({ 0.95f, 0.95f, 0.93f }), wood = ToColor({ 0.55f, 0.40f, 0.26f }), teak = ToColor({ 0.70f, 0.58f, 0.40f });
+    switch (kind) {
+    case BOAT_CANOE:                                    // outrigger canoe
+        AddHull(mb, 6.0f, 0.65f, 0.3f, 0.3f, wood, Shade(wood, 0.6f), ToColor({ 0.85f, 0.75f, 0.30f }));
+        AddBlob(mb, rng, { 1.7f, 0.05f, 0.0f }, { 0.12f, 0.12f, 1.8f }, 2, 5, wood, 0.0f, 0.05f);
+        for (int s = -1; s <= 1; s += 2) AddTube(mb, { 0, 0.32f, s * 0.9f }, { 1.7f, 0.2f, s * 0.9f }, 0.04f, 0.04f, 4, wood, wood, wood, CAP_SOLID);
+        break;
+    case BOAT_DINGHY:
+        AddHull(mb, 3.6f, 1.5f, 0.35f, 0.45f, white, ToColor({ 0.85f, 0.85f, 0.82f }), ToColor({ 0.2f, 0.4f, 0.75f }));
+        for (int k = 0; k < 2; k++) AddBox(mb, { 0, 0.3f, -0.6f + k * 1.1f }, 0.6f, 0.15f, 0.06f, 0.0f, teak, true, true);
+        AddBox(mb, { 0, 0.3f, -1.95f }, 0.12f, 0.15f, 0.55f, 0.0f, ToColor({ 0.2f, 0.2f, 0.22f }));   // outboard motor
+        break;
+    case BOAT_SAIL: {
+        AddHull(mb, 9.5f, 3.0f, 0.8f, 1.0f, white, teak, ToColor({ 0.15f, 0.25f, 0.55f }));
+        AddBox(mb, { 0, 1.1f, -0.6f }, 1.0f, 1.6f, 0.7f, 0.0f, white);
+        for (int s = -1; s <= 1; s += 2) AddQuad(mb, { s * 1.01f, 1.35f, -1.6f }, { s * 1.01f, 1.35f, 0.4f }, { s * 1.01f, 1.6f, 0.4f }, { s * 1.01f, 1.6f, -1.6f }, ToColor({ 0.15f, 0.18f, 0.22f }), { (float)s, 0, 0 });
+        Color alu = ToColor({ 0.80f, 0.80f, 0.82f });
+        AddTube(mb, { 0, 1.1f, 1.0f }, { 0, 13.0f, 1.0f }, 0.08f, 0.06f, 6, alu, alu, alu, CAP_SOLID);                 // mast
+        AddTube(mb, { 0, 2.2f, 1.0f }, { 0, 2.2f, -3.2f }, 0.06f, 0.06f, 5, alu, alu, alu, CAP_SOLID);                 // boom
+        AddTube(mb, { 0, 2.35f, 0.9f }, { 0, 2.35f, -3.0f }, 0.18f, 0.12f, 6, ToColor({ 0.15f, 0.30f, 0.60f }), ToColor({ 0.15f, 0.30f, 0.60f }), white, CAP_SOLID);   // furled sail cover
+        Color rig = ToColor({ 0.3f, 0.3f, 0.3f });
+        mb.tri({ 0.01f, 13.0f, 1.0f }, { 0.01f, 1.2f, 4.6f }, { -0.01f, 1.2f, 4.6f }, rig, { 1, 0, 0 });                // forestay
+        break;
+    }
+    case BOAT_FISHING: {
+        Color hull = rng.f() < 0.5f ? ToColor({ 0.20f, 0.35f, 0.60f }) : ToColor({ 0.70f, 0.18f, 0.15f });
+        AddHull(mb, 11.0f, 3.6f, 1.2f, 1.3f, hull, ToColor({ 0.55f, 0.52f, 0.48f }), white);
+        AddBox(mb, { 0, 1.4f, 1.0f }, 1.2f, 1.4f, 2.2f, 0.0f, white);                                                  // wheelhouse
+        for (int s = -1; s <= 1; s += 2) AddQuad(mb, { s * 1.21f, 2.6f, 0.0f }, { s * 1.21f, 2.6f, 2.0f }, { s * 1.21f, 3.2f, 2.0f }, { s * 1.21f, 3.2f, 0.0f }, ToColor({ 0.15f, 0.18f, 0.22f }), { (float)s, 0, 0 });
+        AddQuad(mb, { -1.0f, 2.6f, 2.41f }, { 1.0f, 2.6f, 2.41f }, { 1.0f, 3.3f, 2.41f }, { -1.0f, 3.3f, 2.41f }, ToColor({ 0.15f, 0.18f, 0.22f }), { 0, 0, 1 });
+        Color pole = ToColor({ 0.85f, 0.85f, 0.85f });
+        AddTube(mb, { 0, 3.6f, 1.0f }, { 0, 8.0f, 1.0f }, 0.08f, 0.06f, 5, pole, pole, pole, CAP_SOLID);
+        AddTube(mb, { 0, 5.0f, 1.0f }, { 0, 2.5f, -4.5f }, 0.06f, 0.05f, 4, pole, pole, pole, CAP_SOLID);               // boom
+        AddBox(mb, { 0, 1.35f, -3.0f }, 0.8f, 0.6f, 0.6f, 0.0f, ToColor({ 0.30f, 0.55f, 0.35f }));                     // nets
+        break;
+    }
+    default:                                            // kayak
+        AddHull(mb, 4.6f, 0.62f, 0.2f, 0.22f, ToColor({ 0.95f, 0.70f, 0.10f }), ToColor({ 0.95f, 0.70f, 0.10f }), ToColor({ 0.2f, 0.2f, 0.2f }));
+        AddBlob(mb, rng, { 0, 0.25f, 0 }, { 0.22f, 0.05f, 0.4f }, 1, 6, ToColor({ 0.1f, 0.1f, 0.1f }), 0.0f, 0.0f, true);
+        break;
+    }
+    return mb.build();
 }
 
 // ---------------- ICE (Arctic) ----------------
@@ -1775,7 +3473,7 @@ struct Critter { Vector3 base; Vector3 seaward; float seed; };
 
 static const float CHUNK = 40.0f;          // coral is built in 40 m squares around you
 static const int   CHUNK_RANGE = 3;        // ... this many squares in every direction
-static int ChunkRange(int loc) { return loc == 1 ? 5 : CHUNK_RANGE; }   // Monterey: further, for the giant kelp
+static int ChunkRange(int) { return CHUNK_RANGE; }   // past this, the far tiles take over
 static const int   TILE_CHUNKS = 5;        // far seabed tiles are 5 x 5 chunks = 200 x 200 m
 static const float TILE = CHUNK * TILE_CHUNKS;
 static const float VIEW_DIST = 2000.0f;    // everything is drawn out to 2 km
@@ -1854,11 +3552,156 @@ struct RippleSim {
     }
 };
 
+// Plants, buildings and piers for one 128 m square (see UpdateLand)
+struct LandTile {
+    int tx = 0, tz = 0;
+    std::vector<Mesh> lod0, lod1, pending0, pending1;   // full / medium detail (pending = being uploaded)
+    bool has0 = false, has1 = false, busy0 = false, busy1 = false;
+    std::vector<Obstacle> obs;                           // tree trunks and buildings you bump into (full detail only)
+    Vector3 centre = { 0, 0, 0 }; float radius = 100.0f;
+};
+struct LandSuper {                                       // 4 x 4 squares, merged for drawing far away
+    int sx = 0, sz = 0;
+    std::vector<Mesh> far;
+    std::vector<int> tiles;
+    bool split = false;                                  // close: its squares are drawn one by one (medium / full)
+    Vector3 centre = { 0, 0, 0 }; float radius = 400.0f;
+};
+struct LandJob    { int tile = 0, lod = 0; std::future<LandResult> fut; };
+struct LandUpload { int tile = 0, lod = 0; LandResult res; size_t next = 0; };
+
+// =====================================================================
+//  SAND GRAINS near you, and how you disturb them
+// =====================================================================
+static const int   SAND_N    = 128;           // texels across the sand window
+static const float SAND_SPAN = 64.0f;         // metres across (0.5 m per texel)
+static const float SAND_FADE = 14.0f;         // grains are drawn out to here, then it's just the ground as before
+static const float SAND_PATCH = 2.0f;
+
+struct SandBake { float cx, cz; std::vector<float> height; std::vector<Color> color; };
+struct SandField {
+    std::vector<Color> groundColor;            // last baked ground colour (for the silt clouds)
+    float cx = 1e9f, cz = 1e9f;                // centre of the window (snapped to 8 m)
+    std::vector<float> stir, dent;             // what you've done to the sand
+    std::vector<unsigned char> dist;           // stir + dent packed for the GPU
+    Texture2D heightTex = {}, colorTex = {}, stirTex = {};
+    std::future<SandBake> job;
+    bool busy = false, ready = false;
+    Mesh patch[3] = {};                        // dense / medium / sparse patches of grains
+};
+
+// How sandy the ground is (1 = sand or mud the grains show on, 0 = rock, grass, snow)
+static float Sandiness(int loc, float x, float z, float h, float ny) {
+    if (loc == 0) {
+        if (h < -0.3f) return (1.0f - ReefBommieMask(x, z)) * (1.0f - 0.6f * ReefSeagrassMask(x, z));
+        return h < 2.6f ? 1.0f : 0.0f;
+    }
+    if (loc == 1) {
+        if (h < -0.4f) return SmoothStepF(0.6f, 0.9f, ny);
+        return (h < 6.0f && ny > 0.85f) ? 1.0f : 0.0f;
+    }
+    return h < -0.4f ? 0.85f : 0.0f;               // Arctic: grey mud on the bottom; the shores are rock
+}
+static SandBake BakeSand(int loc, const GroundSampler* gs, float cx, float cz) {
+    SandBake b;
+    b.cx = cx; b.cz = cz;
+    b.height.resize(SAND_N * SAND_N);
+    b.color.resize(SAND_N * SAND_N);
+    float cell = SAND_SPAN / SAND_N, x0 = cx - 0.5f * SAND_SPAN, z0 = cz - 0.5f * SAND_SPAN;
+    for (int j = 0; j < SAND_N; j++)
+        for (int i = 0; i < SAND_N; i++) {
+            float x = x0 + (i + 0.5f) * cell, z = z0 + (j + 0.5f) * cell;
+            b.height[j * SAND_N + i] = gs->at(x, z);
+            if ((i & 1) || (j & 1)) continue;          // colour at 1 m is plenty (filled in below)
+            float h = LocationHeight(loc, x, z);
+            float gx = LocationHeight(loc, x + 0.7f, z) - LocationHeight(loc, x - 0.7f, z);
+            float gz = LocationHeight(loc, x, z + 0.7f) - LocationHeight(loc, x, z - 0.7f);
+            float ny = 1.4f / sqrtf(gx * gx + gz * gz + 1.96f);
+            Color c = TerrainColor(loc, x, z, h, ny);
+            c.a = (unsigned char)(255.0f * Sandiness(loc, x, z, h, ny));
+            b.color[j * SAND_N + i] = c;
+        }
+    for (int j = 0; j < SAND_N; j++)
+        for (int i = 0; i < SAND_N; i++)
+            if ((i & 1) || (j & 1)) b.color[j * SAND_N + i] = b.color[(j & ~1) * SAND_N + (i & ~1)];
+    return b;
+}
+static Mesh BuildGrainPatch(int grains, uint32_t seed) {
+    Rng rng(seed);
+    std::vector<Vector3> P, N;
+    std::vector<Color> C;
+    for (int g = 0; g < grains; g++) {
+        Vector3 c = { rng.r(0, SAND_PATCH), 0, rng.r(0, SAND_PATCH) };
+        float s = rng.r(0.006f, 0.014f);
+        float a = rng.r(0, 2.0f * PI), tilt = rng.r(0.2f, 1.2f);
+        Vector3 u = { cosf(a), sinf(tilt) * 0.6f, sinf(a) }, v = { -sinf(a), cosf(tilt) * 0.3f, cosf(a) };
+        Vector3 o[3] = { Vector3Scale(u, s), Vector3Scale(Vector3Add(Vector3Scale(u, -0.5f), Vector3Scale(v, 0.87f)), s),
+                         Vector3Scale(Vector3Add(Vector3Scale(u, -0.5f), Vector3Scale(v, -0.87f)), s) };
+        float bright = rng.r(0.72f, 1.22f);
+        if (rng.f() < 0.04f) bright = rng.r(1.3f, 1.5f);        // a few shell fragments / quartz glints
+        if (rng.f() < 0.05f) bright = rng.r(0.4f, 0.6f);        // and darker mineral grains
+        // r = brightness / 1.6 (so bright grains fit in a byte), g = warmth, b = random seed, a = size
+        Color col = { (unsigned char)Clamp(bright / 1.6f * 255.0f, 0.0f, 255.0f), (unsigned char)(rng.f() * 255.0f), (unsigned char)(rng.f() * 255.0f), (unsigned char)(rng.r(0.6f, 1.0f) * 255.0f) };
+        for (int k = 0; k < 3; k++) { P.push_back(c); N.push_back(o[k]); C.push_back(col); }
+    }
+    return MakeMesh(P, N, &C);
+}
+static void InitSand(SandField& s) {
+    s.stir.assign(SAND_N * SAND_N, 0.0f);
+    s.dent.assign(SAND_N * SAND_N, 0.0f);
+    s.dist.assign(SAND_N * SAND_N * 4, 0);
+    Image hi = { MemAlloc(SAND_N * SAND_N * sizeof(float)), SAND_N, SAND_N, 1, PIXELFORMAT_UNCOMPRESSED_R32 };
+    s.heightTex = LoadTextureFromImage(hi); UnloadImage(hi);
+    Image ci = { MemAlloc(SAND_N * SAND_N * 4), SAND_N, SAND_N, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 };
+    s.colorTex = LoadTextureFromImage(ci); UnloadImage(ci);
+    Image si = { MemAlloc(SAND_N * SAND_N * 4), SAND_N, SAND_N, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 };
+    s.stirTex = LoadTextureFromImage(si); UnloadImage(si);
+    for (Texture2D* t : { &s.heightTex, &s.colorTex, &s.stirTex }) { SetTextureFilter(*t, TEXTURE_FILTER_BILINEAR); SetTextureWrap(*t, TEXTURE_WRAP_CLAMP); }
+    s.patch[0] = BuildGrainPatch(4000, 1);     // ~1000 grains per square metre right around you
+    s.patch[1] = BuildGrainPatch(1600, 2);
+    s.patch[2] = BuildGrainPatch(600, 3);
+}
+static void UnloadSand(SandField& s) {
+    if (s.busy) s.job.wait();
+    for (Texture2D t : { s.heightTex, s.colorTex, s.stirTex }) if (t.id > 0) UnloadTexture(t);
+    for (Mesh& m : s.patch) if (m.vertexCount > 0) UnloadMesh(m);
+    s = SandField();
+}
+
+static void ApplySandBake(SandField& s, SandBake b) {
+    const float cell = SAND_SPAN / SAND_N;
+    int di = (int)roundf((b.cx - s.cx) / cell), dj = (int)roundf((b.cz - s.cz) / cell);   // keep your footprints
+    std::vector<float> st(SAND_N * SAND_N, 0.0f), de(SAND_N * SAND_N, 0.0f);
+    if (s.ready)
+        for (int j = 0; j < SAND_N; j++)
+            for (int i = 0; i < SAND_N; i++) {
+                int oi = i + di, oj = j + dj;
+                if (oi < 0 || oj < 0 || oi >= SAND_N || oj >= SAND_N) continue;
+                st[j * SAND_N + i] = s.stir[oj * SAND_N + oi]; de[j * SAND_N + i] = s.dent[oj * SAND_N + oi];
+            }
+    s.stir = st; s.dent = de;
+    s.cx = b.cx; s.cz = b.cz;
+    UpdateTexture(s.heightTex, b.height.data());
+    UpdateTexture(s.colorTex, b.color.data());
+    s.groundColor = std::move(b.color);
+    s.ready = true;
+}
+
 struct World {
     int loc = -1;
     std::vector<Mesh> terrain, islandPatches, vegetation;
     std::vector<CoralChunk> chunks;
     std::vector<FarTile> tiles;                   // low-detail seabed life out to 2 km
+    std::vector<LandTile> landTiles;              // plants, buildings and piers on land (see UpdateLand)
+    std::vector<LandSuper> landSupers;
+    std::vector<LandJob> landJobs;                // being built on worker threads
+    std::deque<LandUpload> landUploads;           // built, waiting to go to the graphics card
+    std::vector<Creature> creatures;              // people and land animals
+    std::vector<Mesh> creatureMesh[CK_COUNT];     // colour variants of each kind
+    Mesh boatMesh[BOAT_COUNT] = {};
+    SandField sand;                               // sand grains around you
+    std::vector<Particle> silt;                   // clouds of silt you kick up
+    bool onLand = false;                          // standing on a beach
     std::unordered_set<long long> tileKeys;
     Texture2D shoreTex = {};
     std::vector<Mesh> bergs;
@@ -1901,7 +3744,14 @@ static float RandRange(float a, float b) { return a + (b - a) * Rand01(); }
 
 static void UnloadMeshes(std::vector<Mesh>& v) { for (Mesh& m : v) UnloadMesh(m); v.clear(); }
 static void UnloadFarTile(FarTile& t);
+static void UnloadParts(std::vector<Mesh>& v);
 static void UnloadWorld(World& w) {
+    for (LandJob& j : w.landJobs) j.fut.wait();       // worker threads read the world: let them finish first
+    for (LandTile& t : w.landTiles) { UnloadParts(t.lod0); UnloadParts(t.lod1); UnloadParts(t.pending0); UnloadParts(t.pending1); }
+    for (LandSuper& s : w.landSupers) UnloadParts(s.far);
+    for (int k = 0; k < CK_COUNT; k++) UnloadParts(w.creatureMesh[k]);
+    for (Mesh& m : w.boatMesh) if (m.vertexCount > 0) UnloadMesh(m);
+    UnloadSand(w.sand);
     UnloadMeshes(w.terrain); UnloadMeshes(w.islandPatches); UnloadMeshes(w.vegetation); UnloadMeshes(w.bergs); UnloadMeshes(w.fishMesh);
     for (CoralChunk& c : w.chunks) if (c.mesh.vertexCount > 0) UnloadMesh(c.mesh);
     for (FarTile& t : w.tiles) UnloadFarTile(t);
@@ -2035,39 +3885,6 @@ static void FarLump(MeshBuilder& mb, Vector3 c, float r, float h, Color col, flo
         mb.triIn(a, b, top, col, c);                      // cap
         mb.triIn(a0, b0, b, Shade(col, 0.85f), { c.x, c.y + h * 0.3f, c.z });   // skirt down to the ground
         mb.triIn(a0, b, a, Shade(col, 0.85f), { c.x, c.y + h * 0.3f, c.z });
-    }
-}
-// Kelp: two crossed ribbons that follow the same curve and sway the same way as the real stalks
-static void FarKelp(MeshBuilder& mb, Rng& rng, Vector3 base, float maxHeight) {
-    float water = -0.4f - base.y, height = fminf(water, maxHeight);
-    if (height < 3.0f) return;
-    bool canopy = height >= water - 0.01f;
-    float k = fmaxf(2.5f, height / 40.0f) / 2.5f;
-    float ang = rng.r(0, 2.0f * PI), lean = fminf(height * 0.12f, 25.0f), wd = 0.9f * sqrtf(k) + 0.4f;
-    Vector3 drift = { cosf(ang), 0, sinf(ang) };
-    Color col = ToColor(Mix3({ 0.58f, 0.47f, 0.15f }, { 0.48f, 0.40f, 0.12f }, rng.f()));
-    int segs = height > 60.0f ? 8 : 4;
-    for (int rib = 0; rib < 2; rib++) {
-        Vector3 side = rib == 0 ? Vector3{ -drift.z, 0, drift.x } : drift;
-        for (int i = 0; i < segs; i++) {
-            float t0 = (float)i / segs, t1 = (float)(i + 1) / segs;
-            Vector3 p0 = Vector3Add(base, Vector3Add(Vector3Scale(UP, height * t0), Vector3Scale(drift, lean * t0 * t0)));
-            Vector3 p1 = Vector3Add(base, Vector3Add(Vector3Scale(UP, height * t1), Vector3Scale(drift, lean * t1 * t1)));
-            float w0 = wd * (i == 0 ? 0.4f : 1.0f);
-            Color c0 = WithTallSway(Shade(col, 0.8f + 0.2f * t0), t0), c1 = WithTallSway(Shade(col, 0.8f + 0.2f * t1), t1);
-            Vector3 a0 = Vector3Add(p0, Vector3Scale(side, w0)), a1 = Vector3Subtract(p0, Vector3Scale(side, w0));
-            Vector3 b0 = Vector3Add(p1, Vector3Scale(side, wd)), b1 = Vector3Subtract(p1, Vector3Scale(side, wd));
-            Vector3 n = Vector3CrossProduct(side, UP);
-            mb.tri(a0, a1, b1, c0, c0, c1, n);
-            mb.tri(a0, b1, b0, c0, c1, c1, n);
-        }
-    }
-    if (canopy) {                                         // the mat of fronds floating at the surface
-        Vector3 top = Vector3Add(base, Vector3Add(Vector3Scale(UP, height), Vector3Scale(drift, lean)));
-        top.y = -0.4f;
-        Vector3 side = { -drift.z, 0, drift.x }, far = Vector3Add(top, Vector3Scale(drift, 4.5f * k));
-        Color cc = WithTallSway(col, 1.0f);
-        mb.tri(Vector3Add(top, Vector3Scale(side, 1.2f * k)), Vector3Subtract(top, Vector3Scale(side, 1.2f * k)), far, cc, UP);
     }
 }
 // Sargassum: three fronds, each a bent strip
@@ -2225,8 +4042,7 @@ static void FillSeabedChunk(MeshBuilder& mb, int loc, const GroundSampler& gs, i
                 if (-h <= 35.0f) { if (roll >= 0.75f * m) continue; maxH = 1e9f; }   // shelf: up to the surface
                 else             { if (roll >= 0.12f * m) continue; maxH = tall; }   // deep: 100-500 m giants
                 Rng ir(seed);
-                if (far) FarKelp(mb, ir, { x, h - 0.05f, z }, maxH);
-                else     AddKelp(mb, ir, { x, h - 0.05f, z }, maxH);
+                AddKelp(mb, ir, { x, h - 0.05f, z }, maxH, !far ? 0 : minSize > 0.0f ? 2 : 1);
             }
     }
     if (loc == 1 || loc == 2) {   // deep-sea gardens on the canyon floor / Arctic bottom
@@ -2461,46 +4277,7 @@ static void BuildReefIslands(World& w) {
     for (int k = 0; k < REEF_ISLAND_COUNT; k++) {
         const ReefIsland& I = REEF_ISLANDS[k];
         Rng rng(1000 + k);
-        MeshBuilder mb;
         bool close = (k == 0);
-        float cell = close ? 3.5f : I.cay ? 6.0f : fmaxf(12.0f, I.r / 40.0f);
-        float ext = I.r * 1.25f;
-        for (float gz = -ext; gz <= ext; gz += cell)
-            for (float gx = -ext; gx <= ext; gx += cell) {
-                float x = I.x + gx + rng.r(-0.45f, 0.45f) * cell, z = I.z + gz + rng.r(-0.45f, 0.45f) * cell;
-                float r = rng.f(), r2 = rng.f();
-                float h = ReefHeight(x, z);
-                if (h < 0.7f) continue;
-                float gxh = (ReefHeight(x + 1.0f, z) - ReefHeight(x - 1.0f, z)) * 0.5f;
-                float gzh = (ReefHeight(x, z + 1.0f) - ReefHeight(x, z - 1.0f)) * 0.5f;
-                float slope = sqrtf(gxh * gxh + gzh * gzh);
-                Vector3 downhill = slope > 1e-4f ? Vector3{ -gxh / slope, 0, -gzh / slope } : Vector3{ 1, 0, 0 };
-                float gy = w.ground.at(x, z);                 // the ground as drawn (can differ from the exact shape)
-                if (gy < 0.4f) continue;
-                Vector3 p = { x, gy - 0.25f, z };
-                float forest = Fbm2(x * 0.01f + k * 7.0f, z * 0.01f, 3);
-                if (h < 3.2f) {                                                    // beach
-                    if (r < (I.cay ? 0.22f : 0.10f)) AddPalm(mb, rng, p, downhill, rng.r(6.0f, 11.0f));
-                    else if (close && r < 0.27f) AddFern(mb, rng, p, rng.r(0.6f, 1.2f));
-                    else if (close && r < 0.30f) AddBlob(mb, rng, { x, gy, z }, { 0.5f, 0.3f, 0.4f }, 2, 5, ToColor({ 0.55f, 0.52f, 0.5f }), 0.25f, 0.2f);
-                } else if (slope < 1.1f) {
-                    if (I.cay || h < 10.0f) {                                      // low island / coastal strip
-                        if (r < 0.30f)      AddPalm(mb, rng, p, downhill, rng.r(7.0f, 12.0f));
-                        else if (r < 0.50f) AddBush(mb, rng, p, rng.r(0.8f, 1.8f), r2 < 0.35f);
-                        else if (r < 0.62f && close) AddFern(mb, rng, p, rng.r(0.8f, 1.4f));
-                        else if (r < 0.85f) AddJungleTree(mb, rng, p, rng.r(3.0f, 5.0f), true);
-                    } else {                                                       // forested hills
-                        if (h > 60.0f && r < 0.25f) AddHoopPine(mb, rng, p, rng.r(14.0f, 24.0f));
-                        else if (r < 0.35f + 0.6f * SmoothStepF(0.35f, 0.55f, forest))
-                            AddJungleTree(mb, rng, p, fmaxf(cell * 0.55f, 5.0f) * rng.r(0.8f, 1.2f), cell < 12.0f);
-                        else if (r < 0.95f) AddBush(mb, rng, p, rng.r(1.5f, 3.0f), false);
-                    }
-                } else if (r < 0.3f) {
-                    AddBush(mb, rng, p, rng.r(1.0f, 2.2f), false);                // cliffs: a few shrubs
-                }
-            }
-        if (!mb.empty()) w.vegetation.push_back(mb.build());
-
         // Animals: turtles + crabs on the beach, seabirds circling overhead
         int nT = I.cay ? 10 : 4, nC = close ? 16 : I.cay ? 8 : 4, nB = 8 + (int)(I.r / 50.0f);
         for (int i = 0; i < nT * 4 && (int)w.turtles.size() < 100; i++) {
@@ -2521,6 +4298,353 @@ static void BuildReefIslands(World& w) {
     w.crabMesh   = BuildCrabMesh();
     w.birdBody   = BuildBirdBodyMesh();
     w.birdWing   = BuildBirdWingMesh();
+}
+
+// ---------------- Land tile manager ----------------
+static void UnloadParts(std::vector<Mesh>& v) { for (Mesh& m : v) if (m.vertexCount > 0) UnloadMesh(m); v.clear(); }
+static float RectDist(float px, float pz, float x0, float z0, float size) {   // flat distance from a point to a square
+    float dx = fmaxf(fmaxf(x0 - px, px - (x0 + size)), 0.0f), dz = fmaxf(fmaxf(z0 - pz, pz - (z0 + size)), 0.0f);
+    return hypotf(dx, dz);
+}
+// Which 128 m squares have something on them (land, or a pier)
+static void FindLandTiles(World& w) {
+    int loc = w.loc;
+    std::vector<std::pair<int, int>> cand;
+    std::unordered_set<long long> seen;
+    for (const LandRegion& R : LandRegions(loc)) {
+        int ax = (int)floorf((R.cx - R.hx) / LAND_TILE), bx = (int)floorf((R.cx + R.hx) / LAND_TILE);
+        int az = (int)floorf((R.cz - R.hz) / LAND_TILE), bz = (int)floorf((R.cz + R.hz) / LAND_TILE);
+        for (int tz = az; tz <= bz; tz++)
+            for (int tx = ax; tx <= bx; tx++)
+                if (seen.insert(((long long)tx << 32) ^ (uint32_t)tz).second) cand.push_back({ tx, tz });
+    }
+    for (const Pier& p : GetSettlements(loc).piers)
+        for (float t = 0; t <= 1.0f; t += 0.02f) {
+            Vector3 q = Vector3Lerp(p.a, p.b, t);
+            int tx = (int)floorf(q.x / LAND_TILE), tz = (int)floorf(q.z / LAND_TILE);
+            if (seen.insert(((long long)tx << 32) ^ (uint32_t)tz).second) cand.push_back({ tx, tz });
+        }
+    std::vector<char> keep(cand.size(), 0);
+    const Settlements& S = GetSettlements(loc);
+    ParallelFor((int)cand.size(), [&](int i) {
+        float x0 = cand[i].first * LAND_TILE, z0 = cand[i].second * LAND_TILE;
+        for (int j = 0; j <= 8 && !keep[i]; j++)
+            for (int k = 0; k <= 8 && !keep[i]; k++)
+                if (LocationHeight(loc, x0 + k * 16.0f, z0 + j * 16.0f) > 0.4f) keep[i] = 1;
+        for (const Pier& p : S.piers)
+            for (float t = 0; t <= 1.0f && !keep[i]; t += 0.02f) {
+                Vector3 q = Vector3Lerp(p.a, p.b, t);
+                if (q.x >= x0 && q.x < x0 + LAND_TILE && q.z >= z0 && q.z < z0 + LAND_TILE) keep[i] = 1;
+            }
+    });
+    std::unordered_map<long long, int> superIdx;
+    for (size_t i = 0; i < cand.size(); i++) {
+        if (!keep[i]) continue;
+        LandTile t;
+        t.tx = cand[i].first; t.tz = cand[i].second;
+        int sx = FloorDiv(t.tx, SUPER_N), sz = FloorDiv(t.tz, SUPER_N);
+        long long key = ((long long)sx << 32) ^ (uint32_t)sz;
+        auto it = superIdx.find(key);
+        if (it == superIdx.end()) {
+            LandSuper s; s.sx = sx; s.sz = sz;
+            it = superIdx.emplace(key, (int)w.landSupers.size()).first;
+            w.landSupers.push_back(s);
+        }
+        w.landSupers[it->second].tiles.push_back((int)w.landTiles.size());
+        w.landTiles.push_back(t);
+    }
+}
+static std::vector<Mesh> UploadParts(const LandResult& r) {
+    std::vector<Mesh> v;
+    for (const MeshBuilder& p : r.parts) v.push_back(p.build());
+    return v;
+}
+static void SetBounds(Vector3* centre, float* radius, const LandResult& r) {
+    *centre = Vector3Scale(Vector3Add(r.lo, r.hi), 0.5f);
+    *radius = 0.5f * Vector3Distance(r.lo, r.hi) + 2.0f;
+}
+// Builds the far-away version of everything, plus detailed versions around where you start
+static void BuildLand(World& w) {
+    FindLandTiles(w);
+    std::vector<LandResult> far(w.landSupers.size());
+    ParallelFor((int)w.landSupers.size(), [&](int i) {
+        std::vector<std::pair<int, int>> tl;
+        for (int t : w.landSupers[i].tiles) tl.push_back({ w.landTiles[t].tx, w.landTiles[t].tz });
+        far[i] = GenLandResult(w.loc, &w.ground, tl, 2);
+    });
+    for (size_t i = 0; i < w.landSupers.size(); i++) {
+        w.landSupers[i].far = UploadParts(far[i]);
+        if (far[i].any) SetBounds(&w.landSupers[i].centre, &w.landSupers[i].radius, far[i]);
+        else { w.landSupers[i].centre = { (w.landSupers[i].sx + 0.5f) * LAND_TILE * SUPER_N, 0, (w.landSupers[i].sz + 0.5f) * LAND_TILE * SUPER_N }; w.landSupers[i].radius = LAND_TILE * SUPER_N; }
+    }
+    // medium + full detail near you, right away (so nothing pops in on the first frames)
+    std::vector<std::pair<int, int>> need;            // (tile, lod)
+    for (LandSuper& s : w.landSupers) {
+        if (RectDist(w.pos.x, w.pos.z, s.sx * LAND_TILE * SUPER_N, s.sz * LAND_TILE * SUPER_N, LAND_TILE * SUPER_N) > LOD1_DIST) continue;
+        s.split = true;
+        for (int t : s.tiles) {
+            need.push_back({ t, 1 });
+            if (RectDist(w.pos.x, w.pos.z, w.landTiles[t].tx * LAND_TILE, w.landTiles[t].tz * LAND_TILE, LAND_TILE) < LOD0_DIST) need.push_back({ t, 0 });
+        }
+    }
+    std::vector<LandResult> res(need.size());
+    ParallelFor((int)need.size(), [&](int i) {
+        const LandTile& t = w.landTiles[need[i].first];
+        res[i] = GenLandResult(w.loc, &w.ground, { { t.tx, t.tz } }, need[i].second);
+    });
+    for (size_t i = 0; i < need.size(); i++) {
+        LandTile& t = w.landTiles[need[i].first];
+        if (need[i].second == 0) { t.lod0 = UploadParts(res[i]); t.has0 = true; t.obs = res[i].obs; }
+        else                     { t.lod1 = UploadParts(res[i]); t.has1 = true; }
+        if (res[i].any) SetBounds(&t.centre, &t.radius, res[i]);
+    }
+}
+// Every frame: start building detail that's now needed, upload finished work, drop detail that's far away
+static void UpdateLand(World& w) {
+    const int MAX_JOBS = std::max(1, std::min(4, (int)std::thread::hardware_concurrency() - 1));
+    // finished jobs -> upload queue
+    for (size_t i = 0; i < w.landJobs.size();) {
+        if (w.landJobs[i].fut.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            LandUpload up;
+            up.tile = w.landJobs[i].tile; up.lod = w.landJobs[i].lod; up.res = w.landJobs[i].fut.get(); up.next = 0;
+            w.landUploads.push_back(std::move(up));
+            w.landJobs[i] = std::move(w.landJobs.back()); w.landJobs.pop_back();
+        } else i++;
+    }
+    // upload a limited amount per frame (big uploads would make the frame stutter)
+    size_t budget = 150000;
+    while (!w.landUploads.empty() && budget > 0) {
+        LandUpload& up = w.landUploads.front();
+        LandTile& t = w.landTiles[up.tile];
+        std::vector<Mesh>& dst = up.lod == 0 ? t.pending0 : t.pending1;
+        while (up.next < up.res.parts.size() && budget > 0) {
+            size_t tris = up.res.parts[up.next].triangles();
+            dst.push_back(up.res.parts[up.next].build());
+            up.res.parts[up.next] = MeshBuilder();
+            up.next++;
+            budget = tris >= budget ? 0 : budget - tris;
+        }
+        if (up.next < up.res.parts.size()) break;
+        if (up.lod == 0) { UnloadParts(t.lod0); t.lod0 = std::move(t.pending0); t.pending0.clear(); t.has0 = true; t.busy0 = false; t.obs = up.res.obs; }
+        else             { UnloadParts(t.lod1); t.lod1 = std::move(t.pending1); t.pending1.clear(); t.has1 = true; t.busy1 = false; }
+        if (up.res.any) SetBounds(&t.centre, &t.radius, up.res);
+        w.landUploads.pop_front();
+    }
+    // what each square wants now
+    struct Req { float d; int tile, lod; };
+    std::vector<Req> reqs;
+    for (LandSuper& s : w.landSupers) {
+        float ds = RectDist(w.pos.x, w.pos.z, s.sx * LAND_TILE * SUPER_N, s.sz * LAND_TILE * SUPER_N, LAND_TILE * SUPER_N);
+        if (ds < LOD1_DIST) {
+            bool all = true;
+            for (int ti : s.tiles) {
+                LandTile& t = w.landTiles[ti];
+                if (!t.has1) { all = false; if (!t.busy1) reqs.push_back({ ds, ti, 1 }); }
+            }
+            if (all) s.split = true;                     // switch only once every square has its medium version
+        } else if (ds > LOD1_DIST + 150.0f && s.split) {
+            s.split = false;
+            for (int ti : s.tiles) {
+                LandTile& t = w.landTiles[ti];
+                if (!t.busy1) { UnloadParts(t.lod1); t.has1 = false; }
+                if (!t.busy0) { UnloadParts(t.lod0); t.has0 = false; t.obs.clear(); }
+            }
+        }
+        if (!s.split) {                                  // detail that arrived after you left
+            if (ds > LOD1_DIST + 150.0f)
+                for (int ti : s.tiles) {
+                    LandTile& t = w.landTiles[ti];
+                    if (t.has1 && !t.busy1) { UnloadParts(t.lod1); t.has1 = false; }
+                    if (t.has0 && !t.busy0) { UnloadParts(t.lod0); t.has0 = false; t.obs.clear(); }
+                }
+            continue;
+        }
+        for (int ti : s.tiles) {
+            LandTile& t = w.landTiles[ti];
+            float dt = RectDist(w.pos.x, w.pos.z, t.tx * LAND_TILE, t.tz * LAND_TILE, LAND_TILE);
+            if (dt < LOD0_DIST && !t.has0 && !t.busy0) reqs.push_back({ dt, ti, 0 });
+            else if (dt > LOD0_DIST + 90.0f && t.has0 && !t.busy0) { UnloadParts(t.lod0); t.has0 = false; t.obs.clear(); }
+        }
+    }
+    std::sort(reqs.begin(), reqs.end(), [](const Req& a, const Req& b) { return a.d < b.d; });
+    for (const Req& r : reqs) {
+        if ((int)w.landJobs.size() >= MAX_JOBS) break;
+        LandTile& t = w.landTiles[r.tile];
+        (r.lod == 0 ? t.busy0 : t.busy1) = true;
+        LandJob j;
+        j.tile = r.tile; j.lod = r.lod;
+        int loc = w.loc, tx = t.tx, tz = t.tz, lod = r.lod;
+        const GroundSampler* gs = &w.ground;
+        j.fut = std::async(std::launch::async, [loc, gs, tx, tz, lod]() { return GenLandResult(loc, gs, { { tx, tz } }, lod); });
+        w.landJobs.push_back(std::move(j));
+    }
+}
+static bool SphereOnScreen(Vector3 c, float r, Vector3 camPos, Vector3 fwd, float halfDiag) {
+    Vector3 to = Vector3Subtract(c, camPos);
+    float dist = Vector3Length(to);
+    if (dist <= r) return true;
+    float ang = acosf(Clamp(Vector3DotProduct(to, fwd) / dist, -1.0f, 1.0f));
+    return ang <= halfDiag + asinf(r / dist);
+}
+
+// ---------------- People and animals: where they live and how they wander ----------------
+static bool InsideBuilding(const Settlements& S, int village, float x, float z, float pad) {
+    for (const Building& b : S.buildings) {
+        if (village >= 0 && b.village != village) continue;
+        float r = 0.6f * fmaxf(b.w, b.d) + pad;
+        if (fabsf(x - b.x) < r && fabsf(z - b.z) < r && hypotf(x - b.x, z - b.z) < r) return true;
+    }
+    return false;
+}
+static bool GoodGround(int loc, float x, float z, float hMin, float hMax, float maxSlope) {
+    float h = LocationHeight(loc, x, z);
+    if (h < hMin || h > hMax) return false;
+    float gx = LocationHeight(loc, x + 1.0f, z) - h, gz = LocationHeight(loc, x, z + 1.0f) - h;
+    return gx * gx + gz * gz < maxSlope * maxSlope;
+}
+// A new place to walk to: on good ground, and no building in the way
+static bool PickCreatureTarget(const World& w, Creature& c, Rng& rng) {
+    const Settlements& S = GetSettlements(w.loc);
+    float hMin = c.kind == CK_HUMAN ? 0.5f : 1.5f;
+    for (int t = 0; t < 8; t++) {
+        float a = rng.r(0, 2.0f * PI), d = c.range * sqrtf(rng.f());
+        Vector3 q = { c.home.x + cosf(a) * d, 0, c.home.z + sinf(a) * d };
+        float len = hypotf(q.x - c.pos.x, q.z - c.pos.z);
+        if (len < 2.0f) continue;
+        bool ok = true;
+        for (float s = 0.0f; s <= 1.0f && ok; s += fminf(1.0f, 3.0f / len)) {
+            float x = Lerp(c.pos.x, q.x, s), z = Lerp(c.pos.z, q.z, s);
+            ok = GoodGround(w.loc, x, z, hMin, 600.0f, 0.65f) && !InsideBuilding(S, c.village, x, z, 0.6f);
+        }
+        if (!ok) continue;
+        c.target = q;
+        return true;
+    }
+    return false;
+}
+static void AddCreatures(World& w, Rng& rng, int kind, int count, Vector3 home, float spread, float range, float hMin, float hMax, int village, int variants) {
+    const Settlements& S = GetSettlements(w.loc);
+    for (int i = 0, tries = 0; i < count && tries < count * 30; tries++) {
+        float a = rng.r(0, 2.0f * PI), d = spread * sqrtf(rng.f());
+        float x = home.x + cosf(a) * d, z = home.z + sinf(a) * d;
+        if (!GoodGround(w.loc, x, z, hMin, hMax, 0.6f) || InsideBuilding(S, village, x, z, 0.8f)) continue;
+        Creature c = {};
+        c.kind = kind; c.variant = rng.i(0, variants - 1); c.village = village;
+        c.pos = { x, w.ground.at(x, z), z }; c.home = village >= 0 ? home : c.pos; c.target = c.pos;
+        c.yaw = rng.r(0, 2.0f * PI); c.phase = rng.r(0, 10.0f); c.timer = rng.r(0.0f, 8.0f);
+        c.range = range; c.scale = rng.r(0.9f, 1.1f);
+        w.creatures.push_back(c);
+        i++;
+    }
+}
+static void SpawnCreatures(World& w) {
+    Rng rng(4242 + w.loc);
+    int loc = w.loc;
+    const Settlements& S = GetSettlements(loc);
+    // meshes for every kind (variants differ in colours)
+    for (int k = 0; k < CK_COUNT; k++) w.creatureMesh[k].clear();
+    for (int i = 0; i < 12; i++) { Rng r(300 + loc * 50 + i); w.creatureMesh[CK_HUMAN].push_back(BuildHumanMesh(loc, r)); }
+    Color white = ToColor({ 0.92f, 0.92f, 0.90f }), black = ToColor({ 0.15f, 0.14f, 0.14f }), grey = ToColor({ 0.55f, 0.55f, 0.56f }), tan = ToColor({ 0.70f, 0.52f, 0.32f });
+    QuadSpec husky = { 0.9f, 0.2f, 0.42f, 0.05f, 0.25f, 0.6f, 0.12f, 0.1f, 0.1f, 0.35f, 0.05f, 0.8f, grey, white, white, black, false, false, false };
+    QuadSpec dogs[3] = { husky, husky, husky };
+    dogs[1].body = black; dogs[2].body = tan; dogs[2].belly = ToColor({ 0.85f, 0.75f, 0.6f }); dogs[2].legs = tan;
+    for (int i = 0; i < 3; i++) { Rng r(500 + i); w.creatureMesh[CK_DOG].push_back(BuildQuadMesh(dogs[i], r)); }
+    QuadSpec deer = { 1.3f, 0.25f, 0.82f, 0.045f, 0.5f, 0.85f, 0.13f, 0.14f, 0.16f, 0.15f, 0.05f, 0.3f, ToColor({ 0.52f, 0.40f, 0.28f }), ToColor({ 0.80f, 0.72f, 0.60f }), ToColor({ 0.48f, 0.37f, 0.26f }), black, false, false, false };
+    { Rng r(600); w.creatureMesh[CK_DEER].push_back(BuildQuadMesh(deer, r)); deer.antlers = true; Rng r2(601); w.creatureMesh[CK_DEER].push_back(BuildQuadMesh(deer, r2)); }
+    { Rng r(700); w.creatureMesh[CK_WALLABY].push_back(BuildWallabyMesh(r)); }
+    QuadSpec fox = { 0.55f, 0.13f, 0.26f, 0.03f, 0.15f, 0.6f, 0.09f, 0.09f, 0.08f, 0.4f, 0.08f, -0.1f, white, white, white, black, false, false, false };
+    { Rng r(800); w.creatureMesh[CK_FOX].push_back(BuildQuadMesh(fox, r)); fox.body = ToColor({ 0.45f, 0.38f, 0.32f }); fox.legs = fox.body; Rng r2(801); w.creatureMesh[CK_FOX].push_back(BuildQuadMesh(fox, r2)); }
+    QuadSpec ox = { 1.9f, 0.55f, 0.55f, 0.1f, 0.3f, 0.1f, 0.25f, 0.15f, 0.06f, 0.0f, 0.0f, 0.0f, ToColor({ 0.25f, 0.18f, 0.13f }), ToColor({ 0.32f, 0.24f, 0.18f }), ToColor({ 0.60f, 0.55f, 0.48f }), black, true, false, true };
+    { Rng r(850); w.creatureMesh[CK_MUSKOX].push_back(BuildQuadMesh(ox, r)); }
+    { Rng r(860); w.creatureMesh[CK_SEALION].push_back(BuildPinnipedMesh(r, false)); }
+    { Rng r(870); w.creatureMesh[CK_SEAL].push_back(BuildPinnipedMesh(r, true)); }
+    for (int k = 0; k < BOAT_COUNT; k++) w.boatMesh[k] = BuildBoatMesh(k);
+
+    // people in every village (about one per building), and their dogs
+    for (size_t v = 0; v < S.villages.size(); v++) {
+        const Village& V = S.villages[v];
+        int nb = 0;
+        for (const Building& b : S.buildings) nb += b.village == (int)v;
+        Vector3 c = { V.x, 0, V.z };
+        AddCreatures(w, rng, CK_HUMAN, std::min(140, std::max(4, nb)), c, V.r * 0.95f, V.r * 1.05f, 0.5f, 300.0f, (int)v, 12);
+        if (loc == 2) {                                 // sled dogs, chained up in teams at the edge of the village
+            for (int t = 0; t < 4; t++) {
+                float a = rng.r(0, 2.0f * PI);
+                Vector3 team = { V.x + cosf(a) * V.r * 0.9f, 0, V.z + sinf(a) * V.r * 0.9f };
+                AddCreatures(w, rng, CK_DOG, 8, team, 8.0f, 2.5f, 1.0f, 300.0f, -1, 3);
+            }
+        } else if (loc == 1) AddCreatures(w, rng, CK_DOG, 10, c, V.r * 0.8f, V.r, 0.5f, 300.0f, (int)v, 3);
+        else if (V.style == VS_THATCH) AddCreatures(w, rng, CK_DOG, 4, c, V.r * 0.8f, V.r, 0.5f, 300.0f, (int)v, 3);
+    }
+    // wildlife
+    if (loc == 0) {
+        for (int k : { 1, 2, 5 }) {                     // rock wallabies on the big islands
+            const ReefIsland& I = REEF_ISLANDS[k];
+            for (int g = 0; g < 4; g++) {
+                float a = rng.r(0, 2.0f * PI);
+                Vector3 at = { I.x + cosf(a) * I.r * 0.45f, 0, I.z + sinf(a) * I.r * 0.45f };
+                AddCreatures(w, rng, CK_WALLABY, 5, at, 60.0f, 80.0f, 4.0f, 120.0f, -1, 1);
+            }
+        }
+    } else if (loc == 1) {
+        for (const Village& V : S.villages) {           // deer in the hills behind each town, sea lions on the beaches
+            Vector3 inland = { V.x - V.seaward.x * V.r * 2.0f, 0, V.z - V.seaward.z * V.r * 2.0f };
+            AddCreatures(w, rng, CK_DEER, 12, inland, 350.0f, 120.0f, 15.0f, 400.0f, -1, 2);
+            Vector3 beach = { V.shore.x + V.seaward.x * -5.0f, 0, V.shore.z + V.seaward.z * -5.0f };
+            AddCreatures(w, rng, CK_SEALION, 10, beach, V.r * 1.2f, 0.0f, 0.2f, 2.2f, -1, 1);
+        }
+    } else {
+        for (int g = 0; g < 3; g++) {                   // muskox herds and arctic foxes on the tundra
+            Vector3 at = { 3600.0f + rng.r(-300.0f, 300.0f), 0, rng.r(-2500.0f, 2500.0f) };
+            AddCreatures(w, rng, CK_MUSKOX, 9, at, 80.0f, 60.0f, 10.0f, 300.0f, -1, 1);
+        }
+        for (int g = 0; g < 12; g++) {
+            Vector3 at = { 3400.0f + rng.r(-400.0f, 500.0f), 0, rng.r(-3000.0f, 3000.0f) };
+            AddCreatures(w, rng, CK_FOX, 1, at, 200.0f, 150.0f, 3.0f, 300.0f, -1, 2);
+        }
+        for (size_t i = 0; i < w.floes.size() && i < 50; i += 3) {   // seals hauled out on the sea ice
+            Creature c = {};
+            c.kind = CK_SEAL; c.pos = { w.floes[i].x, 0.0f, w.floes[i].z }; c.home = c.pos;
+            c.yaw = rng.r(0, 2.0f * PI); c.phase = rng.r(0, 10.0f); c.timer = rng.r(0.0f, 8.0f); c.scale = rng.r(0.9f, 1.1f); c.village = -1;
+            w.creatures.push_back(c);
+        }
+    }
+}
+static void UpdateCreatures(World& w, float dt) {
+    static Rng rng(99);
+    for (Creature& c : w.creatures) {
+        if (fabsf(c.pos.x - w.pos.x) > 1500.0f || fabsf(c.pos.z - w.pos.z) > 1500.0f) continue;   // far away: frozen
+        const CreatureType& T = CREATURE_TYPES[c.kind];
+        if (T.speed <= 0.0f) {                          // lying down: now and then lifts its head and looks around
+            c.timer -= dt;
+            if (c.timer <= 0.0f) { c.walking = !c.walking; c.timer = c.walking ? rng.r(1.5f, 3.0f) : rng.r(T.idleMin, T.idleMax); }
+            c.phase += dt * (c.walking ? 3.0f : 0.3f);
+            if (c.kind == CK_SEAL) c.pos.y = Gerstner(w.waves, c.pos.x, c.pos.z, w.time, nullptr).y + 0.3f;   // riding its ice floe
+            else c.pos.y = w.ground.at(c.pos.x, c.pos.z);
+            continue;
+        }
+        if (c.walking) {
+            float dx = c.target.x - c.pos.x, dz = c.target.z - c.pos.z, d = hypotf(dx, dz);
+            float sp = T.speed * c.scale;
+            if (d < 0.4f) { c.walking = false; c.timer = rng.r(T.idleMin, T.idleMax); }
+            else {
+                float step = fminf(sp * dt, d);
+                c.pos.x += dx / d * step; c.pos.z += dz / d * step;
+                float want = atan2f(dx, dz), diff = atan2f(sinf(want - c.yaw), cosf(want - c.yaw));
+                c.yaw += diff * fminf(1.0f, dt * 6.0f);
+                c.phase += dt * 2.0f * PI * sp / (T.stride * c.scale);
+            }
+        } else {
+            c.timer -= dt;
+            c.phase += dt * 4.0f;                       // keeps tails wagging
+            if (c.timer <= 0.0f) {
+                if (c.range > 0.0f && PickCreatureTarget(w, c, rng)) c.walking = true;
+                else c.timer = rng.r(T.idleMin, T.idleMax);
+            }
+        }
+        c.pos.y = w.ground.at(c.pos.x, c.pos.z) - 0.02f;
+        if (c.kind == CK_WALLABY && c.walking) c.pos.y += 0.3f * fabsf(sinf(c.phase * 0.5f));   // hop
+    }
 }
 
 // Water depth around the islands, baked into a small texture the water shader reads
@@ -2772,19 +4896,16 @@ static void BuildWorld(World& w, int loc) {
     w.ground.global.ax = ax; w.ground.global.az = ax;
     MakeWaves(e, w.waves, &w.waveAmp);
 
-    if (loc == 0) {   // Great Barrier Reef: detailed islands, plants, animals, coral
-        for (int k = 0; k < REEF_ISLAND_COUNT; k++) {
-            const ReefIsland& I = REEF_ISLANDS[k];
-            float half = I.r * ISLAND_PATCH;
-            int cells = (k == 0) ? 252 : 180;   // finest patch on the island next to you
-            std::vector<float> px = UniformAxis(I.x - half, I.x + half, cells), pz = UniformAxis(I.z - half, I.z + half, cells);
-            TerrainGrid grid;
-            BuildTiledGrid(w.islandPatches, px, pz,
-                           [](float x, float z) { return LocationHeight(0, x, z); },
-                           [](float x, float z, float h, float ny) { return TerrainColor(0, x, z, h, ny); }, true, &grid.H);
-            grid.ax = px; grid.az = pz;
-            w.ground.patches.push_back(grid);
-        }
+    for (const LandRegion& R : LandRegions(loc)) {   // detailed land: islands and coasts
+        std::vector<float> px = CoreAxis(R.cx, R.hx, R.coreHx, R.cell), pz = CoreAxis(R.cz, R.hz, R.coreHz, R.cell);
+        TerrainGrid grid;
+        BuildTiledGrid(w.islandPatches, px, pz,
+                       [loc](float x, float z) { return LocationHeight(loc, x, z); },
+                       [loc](float x, float z, float h, float ny) { return TerrainColor(loc, x, z, h, ny); }, R.skirt, &grid.H);
+        grid.ax = px; grid.az = pz;
+        w.ground.patches.push_back(grid);
+    }
+    if (loc == 0) {   // Great Barrier Reef: beach animals, birds, shore foam map
         BuildReefIslands(w);
         w.shoreTex = BuildShoreMap();
     }
@@ -2852,6 +4973,10 @@ static void BuildWorld(World& w, int loc) {
     w.under = false; w.bobVel = 0; w.bubbles.clear();
     w.ripple.reset(0, 0);
     w.lookSkip = 3;
+    BuildLand(w);
+    SpawnCreatures(w);
+    InitSand(w.sand);
+    ApplySandBake(w.sand, BakeSand(loc, &w.ground, roundf(w.pos.x / 8.0f) * 8.0f, roundf(w.pos.z / 8.0f) * 8.0f));
     UpdateCoralChunks(w, 1000);
     UpdateFarTiles(w, 100000);
     SpawnLife(w);
@@ -2865,8 +4990,75 @@ static float WrapAxis(float p, float c, float half) {
 }
 
 // Pushes (x, z) back out to sea whenever the ground there is too close to the surface (islands, beaches, coast)
+// Every frame: keep the window centred on you, let the sand settle, and stir it where you touch it
+static void UpdateSand(World& w, float dt, float groundY, float contact, float speed, bool underwater) {
+    SandField& s = w.sand;
+    const float cell = SAND_SPAN / SAND_N;
+    float tcx = roundf(w.pos.x / 8.0f) * 8.0f, tcz = roundf(w.pos.z / 8.0f) * 8.0f;
+    if (!s.busy && (fabsf(tcx - s.cx) > 8.5f || fabsf(tcz - s.cz) > 8.5f)) {
+        int loc = w.loc;
+        const GroundSampler* gs = &w.ground;
+        s.job = std::async(std::launch::async, [loc, gs, tcx, tcz]() { return BakeSand(loc, gs, tcx, tcz); });
+        s.busy = true;
+    }
+    if (s.busy && s.job.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        s.busy = false;
+        ApplySandBake(s, s.job.get());
+    }
+    float ks = expf(-dt * 0.8f), kd = expf(-dt / 40.0f);   // stirred sand settles in a few seconds; footprints last ~a minute
+    bool any = false;
+    for (int k = 0; k < SAND_N * SAND_N; k++) {
+        s.stir[k] *= ks; s.dent[k] *= kd;
+        if (s.stir[k] < 0.003f) s.stir[k] = 0.0f;
+        if (s.dent[k] < 0.003f) s.dent[k] = 0.0f;
+        any |= s.stir[k] > 0.0f || s.dent[k] > 0.0f;
+    }
+    if (contact > 0.0f) {
+        float fx = (w.pos.x - (s.cx - 0.5f * SAND_SPAN)) / cell - 0.5f, fz = (w.pos.z - (s.cz - 0.5f * SAND_SPAN)) / cell - 0.5f;
+        int ci = (int)roundf(fx), cj = (int)roundf(fz);
+        for (int j = cj - 3; j <= cj + 3; j++)
+            for (int i = ci - 3; i <= ci + 3; i++) {
+                if (i < 0 || j < 0 || i >= SAND_N || j >= SAND_N) continue;
+                float d = hypotf(i - fx, j - fz) * cell, fall = 1.0f - SmoothStepF(0.3f, 1.4f, d);
+                if (fall <= 0.0f) continue;
+                int k = j * SAND_N + i;
+                s.stir[k] = fminf(1.0f, s.stir[k] + contact * fall * (0.08f + 0.35f * speed) * dt * (underwater ? 6.0f : 2.5f));
+                s.dent[k] = fminf(1.0f, s.dent[k] + contact * fall * (0.4f + speed) * dt * 2.0f);
+            }
+        any = true;
+        if (underwater && contact > 0.3f && speed > 0.3f && w.silt.size() < 300 && Rand01() < dt * 25.0f * contact) {   // little clouds of silt
+            Particle p = {};
+            p.p = { w.pos.x + RandRange(-0.6f, 0.6f), groundY + 0.1f, w.pos.z + RandRange(-0.6f, 0.6f) };
+            p.v = { RandRange(-0.25f, 0.25f), RandRange(0.1f, 0.35f), RandRange(-0.25f, 0.25f) };
+            p.maxLife = p.life = RandRange(2.5f, 5.0f);
+            p.size = RandRange(0.3f, 0.6f);
+            int k = Clamp(cj, 0, SAND_N - 1) * SAND_N + Clamp(ci, 0, SAND_N - 1);
+            p.seed = (float)k;
+            w.silt.push_back(p);
+        }
+    }
+    for (size_t i = 0; i < w.silt.size();) {
+        Particle& p = w.silt[i];
+        p.p = Vector3Add(p.p, Vector3Scale(p.v, dt));
+        p.v = Vector3Scale(p.v, expf(-dt * 0.8f));
+        p.v.y -= 0.03f * dt;
+        p.size += dt * 0.35f;
+        p.life -= dt;
+        if (p.life <= 0.0f) { w.silt[i] = w.silt.back(); w.silt.pop_back(); } else i++;
+    }
+    if (any) {
+        for (int k = 0; k < SAND_N * SAND_N; k++) {
+            s.dist[k * 4 + 0] = (unsigned char)(s.stir[k] * 255.0f);
+            s.dist[k * 4 + 1] = (unsigned char)(s.dent[k] * 255.0f);
+        }
+        UpdateTexture(s.stirTex, s.dist.data());
+    }
+}
+
+// You can wade out onto a beach, but not climb further inland (the forest, cliffs and towns stay scenery)
+static const float WALK_LIMIT[3] = { 2.6f, 4.0f, 0.8f };
 static void PushOutOfLand(int loc, Vector3& pos, Vector3& vel) {
-    const float LIMIT = -0.6f;
+    const float LIMIT = WALK_LIMIT[loc];
     for (int it = 0; it < 4; it++) {
         float h = LocationHeight(loc, pos.x, pos.z);
         if (h <= LIMIT) return;
@@ -2954,6 +5146,18 @@ static void UpdateOcean(World& w, Camera3D& cam, float dt) {
     if (r > 5500.0f) { w.pos.x *= 5500.0f / r; w.pos.z *= 5500.0f / r; }
 
     PushOutOfLand(w.loc, w.pos, w.vel);
+    // trunks, rocks and buildings on the beach are solid
+    for (const LandTile& t : w.landTiles) {
+        if (!t.has0 || fabsf((t.tx + 0.5f) * LAND_TILE - w.pos.x) > LAND_TILE || fabsf((t.tz + 0.5f) * LAND_TILE - w.pos.z) > LAND_TILE) continue;
+        for (const Obstacle& o : t.obs) {
+            float dx = w.pos.x - o.x, dz = w.pos.z - o.z, d = sqrtf(dx * dx + dz * dz), pen = o.r + 0.35f - d;
+            if (pen <= 0.0f || w.pos.y > o.top + 1.0f) continue;
+            Vector3 n = d > 1e-3f ? Vector3{ dx / d, 0, dz / d } : Vector3{ 1, 0, 0 };
+            w.pos.x += n.x * pen; w.pos.z += n.z * pen;
+            float vn = w.vel.x * n.x + w.vel.z * n.z;
+            if (vn < 0) { w.vel.x -= vn * n.x; w.vel.z -= vn * n.z; }
+        }
+    }
 
     // ---- Height: ride the waves at the surface, or swim freely below ----
     w.ripple.follow(w.pos.x, w.pos.z);
@@ -2967,6 +5171,10 @@ static void UpdateOcean(World& w, Camera3D& cam, float dt) {
         eye = surf * expf(-w.dive / 2.0f) + EYE - w.dive;
         if (w.vel.y < 0) w.vel.y = 0;
     }
+    float groundY = ground - 1.0f;
+    float stand = groundY + 1.7f;                    // eye height standing on the sand
+    w.onLand = stand > eye && groundY > surf - 0.5f; // out of the water, on a beach: walk on it (never on the seabed)
+    if (w.onLand) { eye = stand; w.dive = 0.0f; if (w.vel.y < 0) w.vel.y = 0; }
     if (w.loc == 0 && w.dive > 1.0f) {               // bump into coral
         int ccx = (int)floorf(w.pos.x / CHUNK), ccz = (int)floorf(w.pos.z / CHUNK);
         for (CoralChunk& c : w.chunks) {
@@ -2988,7 +5196,10 @@ static void UpdateOcean(World& w, Camera3D& cam, float dt) {
             }
         }
     }
-    if (w.dive < 0.3f && w.lookSkip == 0) {         // floating: a buoyant body lags behind the waves and settles with a bounce
+    if (w.onLand) {                                  // walking: follow the ground smoothly
+        w.pos.y = w.lookSkip > 0 ? eye : Lerp(w.pos.y, eye, 1.0f - expf(-dt * 14.0f));
+        w.bobVel = 0.0f;
+    } else if (w.dive < 0.3f && w.lookSkip == 0) {  // floating: a buoyant body lags behind the waves and settles with a bounce
         w.bobVel += ((eye - w.pos.y) * 30.0f - w.bobVel * 7.0f) * dt;
         w.pos.y  += w.bobVel * dt;
     } else {
@@ -3009,6 +5220,13 @@ static void UpdateOcean(World& w, Camera3D& cam, float dt) {
     }
     w.under = underNow;
 
+    // ---- Sand: your body (or feet, on a beach) stirs it up and leaves prints ----
+    {
+        float lowest = w.onLand ? w.pos.y - 1.7f : w.pos.y - 1.0f;
+        float contact = 1.0f - Clamp((lowest - groundY) / 0.8f, 0.0f, 1.0f);
+        UpdateSand(w, dt, groundY, contact, speedH, underNow);
+    }
+
     Vector3 upTarget = Vector3Normalize(Vector3Lerp({ 0, 1, 0 }, wn, 0.3f * bob));
     w.up = Vector3Normalize(Vector3Lerp(w.up, upTarget, 1.0f - expf(-dt * 4.0f)));
     cam.position = w.pos;
@@ -3017,6 +5235,8 @@ static void UpdateOcean(World& w, Camera3D& cam, float dt) {
 
     UpdateCoralChunks(w, 1);
     UpdateFarTiles(w, 1);
+    UpdateLand(w);
+    UpdateCreatures(w, dt);
     UpdateLife(w, dt);
 
     // ---- Particles ----
@@ -3117,8 +5337,8 @@ static void BeginMode3DFar(Camera3D cam, float nearP, float farP, float aspect) 
 }
 
 struct OceanGfx {
-    Shader sky, world, water, fish;
-    Material skyMat, worldMat, waterMat, fishMat;
+    Shader sky, world, water, fish, creature, sand;
+    Material skyMat, worldMat, waterMat, fishMat, creatureMat, sandMat;
     Mesh skyMesh;
     std::vector<Mesh> waterMesh;
     Texture2D dot, ray, whiteTex, rippleTex;
@@ -3276,6 +5496,87 @@ static void DrawSeabed(const World& w, Camera3D cam, float aspect, OceanGfx& g) 
     }
 }
 
+// Plants, buildings and piers: merged far-away meshes, or square by square close up
+static void DrawLand(const World& w, Camera3D cam, float aspect, OceanGfx& g) {
+    Vector3 fwd = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
+    float halfDiag = atanf(tanf(cam.fovy * 0.5f * DEG2RAD) * sqrtf(1.0f + aspect * aspect));
+    for (const LandSuper& s : w.landSupers) {
+        if (!SphereOnScreen(s.centre, s.radius, cam.position, fwd, halfDiag)) continue;
+        if (!s.split) { for (const Mesh& m : s.far) DrawMesh(m, g.worldMat, MatrixIdentity()); continue; }
+        for (int ti : s.tiles) {
+            const LandTile& t = w.landTiles[ti];
+            if (!SphereOnScreen(t.centre, t.radius, cam.position, fwd, halfDiag)) continue;
+            for (const Mesh& m : (t.has0 ? t.lod0 : t.lod1)) DrawMesh(m, g.worldMat, MatrixIdentity());
+        }
+    }
+}
+
+// Sand grains: 2 x 2 m patches around you, denser close up. Beyond SAND_FADE it's just the ground as before.
+static void DrawSand(const World& w, Camera3D cam, OceanGfx& g) {
+    const SandField& s = w.sand;
+    if (!s.ready) return;
+    float groundHere = w.ground.at(cam.position.x, cam.position.z);
+    if (cam.position.y - groundHere > SAND_FADE) return;          // too high above the bottom to see grains
+    static std::vector<Matrix> batch[3];
+    for (auto& b : batch) b.clear();
+    Vector3 fwd = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
+    float x0 = s.cx - 0.5f * SAND_SPAN, z0 = s.cz - 0.5f * SAND_SPAN;
+    int ia = (int)floorf((cam.position.x - SAND_FADE) / SAND_PATCH), ib = (int)floorf((cam.position.x + SAND_FADE) / SAND_PATCH);
+    int ja = (int)floorf((cam.position.z - SAND_FADE) / SAND_PATCH), jb = (int)floorf((cam.position.z + SAND_FADE) / SAND_PATCH);
+    for (int j = ja; j <= jb; j++)
+        for (int i = ia; i <= ib; i++) {
+            float px = i * SAND_PATCH, pz = j * SAND_PATCH;
+            if (px < x0 || pz < z0 || px + SAND_PATCH > x0 + SAND_SPAN || pz + SAND_PATCH > z0 + SAND_SPAN) continue;
+            Vector3 c = { px + 0.5f * SAND_PATCH, groundHere, pz + 0.5f * SAND_PATCH };
+            float d = hypotf(c.x - cam.position.x, c.z - cam.position.z);
+            if (d > SAND_FADE + 1.5f) continue;
+            if (d > 2.0f && Vector3DotProduct(Vector3Subtract(c, cam.position), fwd) < -1.5f) continue;   // behind you
+            batch[d < 5.0f ? 0 : d < 9.0f ? 1 : 2].push_back(MatrixTranslate(px, 0, pz));
+        }
+    g.sandMat.maps[MATERIAL_MAP_DIFFUSE].texture  = s.heightTex;
+    g.sandMat.maps[MATERIAL_MAP_SPECULAR].texture = s.colorTex;
+    g.sandMat.maps[MATERIAL_MAP_NORMAL].texture   = s.stirTex;
+    SetU2(g.sand, "sandOrigin", { x0, z0 });
+    SetU1(g.sand, "sandSpan", SAND_SPAN);
+    SetU1(g.sand, "fadeEnd", SAND_FADE);
+    for (int k = 0; k < 3; k++)
+        if (!batch[k].empty()) DrawMeshInstanced(s.patch[k], g.sandMat, batch[k].data(), (int)batch[k].size());
+}
+
+// People and animals (one instanced call per kind and colour), and the boats at their moorings
+static void DrawCreatures(const World& w, Camera3D cam, OceanGfx& g) {
+    static std::vector<Matrix> batch[CK_COUNT][16];
+    for (int k = 0; k < CK_COUNT; k++) for (int v = 0; v < 16; v++) batch[k][v].clear();
+    Vector3 fwd = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
+    for (const Creature& c : w.creatures) {
+        const CreatureType& T = CREATURE_TYPES[c.kind];
+        Vector3 to = Vector3Subtract(c.pos, cam.position);
+        float d = Vector3Length(to);
+        if (d > T.drawDist || Vector3DotProduct(to, fwd) < -3.0f) continue;
+        if (w.creatureMesh[c.kind].empty()) continue;
+        Matrix m = MatrixMultiply(MatrixMultiply(MatrixScale(c.scale, c.scale, c.scale), MatrixRotateY(c.yaw)), MatrixTranslate(c.pos.x, c.pos.y, c.pos.z));
+        m.m3 = c.phase;
+        m.m7 = c.walking ? T.swing : 0.0f;
+        batch[c.kind][c.variant % (int)w.creatureMesh[c.kind].size()].push_back(m);
+    }
+    for (int k = 0; k < CK_COUNT; k++) {
+        const CreatureType& T = CREATURE_TYPES[k];
+        SetShaderValue(g.creature, GetShaderLocation(g.creature, "pivots"), &T.pivots, SHADER_UNIFORM_VEC4);
+        SetShaderValue(g.creature, GetShaderLocation(g.creature, "gait"), &T.gait, SHADER_UNIFORM_VEC4);
+        SetShaderValue(g.creature, GetShaderLocation(g.creature, "extra"), &T.extra, SHADER_UNIFORM_VEC4);
+        for (size_t v = 0; v < w.creatureMesh[k].size() && v < 16; v++)
+            if (!batch[k][v].empty()) DrawMeshInstanced(w.creatureMesh[k][v], g.creatureMat, batch[k][v].data(), (int)batch[k][v].size());
+    }
+    for (const Mooring& b : GetSettlements(w.loc).boats) {          // boats rocking on the waves
+        if (fabsf(b.x - cam.position.x) > 3000.0f || fabsf(b.z - cam.position.z) > 3000.0f) continue;
+        Vector3 n;
+        float y = Gerstner(w.waves, b.x, b.z, w.time, &n).y;
+        Matrix tilt = MatrixRotateXYZ({ n.z * 0.6f, 0.0f, -n.x * 0.6f });
+        Matrix m = MatrixMultiply(MatrixMultiply(MatrixRotateY(b.yaw), tilt), MatrixTranslate(b.x, y - 0.1f, b.z));
+        DrawMesh(w.boatMesh[b.boat], g.worldMat, m);
+    }
+}
+
 static void DrawAnimals(const World& w, Camera3D cam, OceanGfx& g) {
     float t = w.time;
     for (const Critter& c : w.turtles) {        // crawl slowly up and down the beach
@@ -3353,6 +5654,8 @@ static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh)
     SetEnvUniforms(g.sky, w, cam.position);
     SetEnvUniforms(g.world, w, cam.position);
     SetEnvUniforms(g.fish, w, cam.position);
+    SetEnvUniforms(g.creature, w, cam.position);
+    SetEnvUniforms(g.sand, w, cam.position);
     SetEnvUniforms(g.water, w, cam.position);
     g.waterMat.maps[MATERIAL_MAP_DIFFUSE].texture  = w.shoreTex.id > 0 ? w.shoreTex : g.whiteTex;
     UpdateTexture(g.rippleTex, w.ripple.cur.data());
@@ -3381,8 +5684,11 @@ static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh)
         // Plants, coral, animals, ice (two-sided)
         rlDisableBackfaceCulling();
         for (const Mesh& m : w.vegetation) DrawMesh(m, g.worldMat, MatrixIdentity());
+        DrawLand(w, cam, aspect, g);
+        DrawSand(w, cam, g);
         DrawSeabed(w, cam, aspect, g);
         DrawAnimals(w, cam, g);
+        DrawCreatures(w, cam, g);
         for (size_t i = 0; i < w.bergs.size(); i++)
             DrawMesh(w.bergs[i], g.worldMat, MatrixTranslate(w.bergPos[i].x, 0, w.bergPos[i].z));
         for (const Floe& f : w.floes) {
@@ -3403,6 +5709,15 @@ static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh)
             }
             for (const Particle& p : w.bubbles)
                 DrawBillboard(cam, g.dot, p.p, p.size * 2.5f, Fade({ 220, 245, 255, 255 }, 0.55f));
+            EndBlendMode();
+            BeginBlendMode(BLEND_ALPHA);                 // silt you kicked up, the colour of the sand
+            for (const Particle& p : w.silt) {
+                int k = (int)p.seed;
+                Color c = (k >= 0 && k < (int)w.sand.groundColor.size()) ? w.sand.groundColor[k] : Color{ 200, 190, 170, 255 };
+                c.a = 255;
+                float a = 0.35f * (p.life / p.maxLife) * fminf(1.0f, (p.maxLife - p.life) * 3.0f);
+                DrawBillboard(cam, g.dot, p.p, p.size, Fade(c, a));
+            }
             EndBlendMode();
             rlDrawRenderBatchActive(); rlEnableDepthMask();
         };
@@ -3561,6 +5876,20 @@ int main() {
     gfx.fish.locs[SHADER_LOC_MATRIX_MODEL] = GetShaderLocationAttrib(gfx.fish, "instanceTransform");
 #endif
     gfx.fishMat  = LoadMaterialDefault(); gfx.fishMat.shader  = gfx.fish;
+    gfx.creature = LoadShaderParts({ CREATURE_VS }, { GLSL_COMMON, WORLD_FS }, "Creature");
+#if RAYLIB_VERSION_MAJOR >= 6
+    gfx.creature.locs[SHADER_LOC_VERTEX_INSTANCETRANSFORM] = GetShaderLocationAttrib(gfx.creature, "instanceTransform");
+#else
+    gfx.creature.locs[SHADER_LOC_MATRIX_MODEL] = GetShaderLocationAttrib(gfx.creature, "instanceTransform");
+#endif
+    gfx.creatureMat = LoadMaterialDefault(); gfx.creatureMat.shader = gfx.creature;
+    gfx.sand = LoadShaderParts({ SAND_VS }, { GLSL_COMMON, WORLD_FS }, "Sand");
+#if RAYLIB_VERSION_MAJOR >= 6
+    gfx.sand.locs[SHADER_LOC_VERTEX_INSTANCETRANSFORM] = GetShaderLocationAttrib(gfx.sand, "instanceTransform");
+#else
+    gfx.sand.locs[SHADER_LOC_MATRIX_MODEL] = GetShaderLocationAttrib(gfx.sand, "instanceTransform");
+#endif
+    gfx.sandMat = LoadMaterialDefault(); gfx.sandMat.shader = gfx.sand;
     gfx.waterMat = LoadMaterialDefault(); gfx.waterMat.shader = gfx.water;
     gfx.whiteTex = gfx.waterMat.maps[MATERIAL_MAP_DIFFUSE].texture;
     gfx.skyMesh  = GenMeshSphere(1.0f, 24, 32);
