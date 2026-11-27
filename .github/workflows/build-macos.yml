@@ -54,11 +54,11 @@ jobs:
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
           cp Trajectory "$APP/Contents/MacOS/"
           cp "$SRC_DIR"/*.png "$APP/Contents/Resources/"
-          if [ -f "$SRC_DIR/AppIcon.png" ]; then          # optional: a 1024x1024 AppIcon.png becomes the app icon
+          if [ -f "$SRC_DIR/icon.png" ]; then             # icon.png (square, ideally 1024 x 1024) becomes the app icon
             mkdir AppIcon.iconset
             for s in 16 32 128 256 512; do
-              sips -z $s $s "$SRC_DIR/AppIcon.png" --out AppIcon.iconset/icon_${s}x${s}.png >/dev/null
-              sips -z $((s*2)) $((s*2)) "$SRC_DIR/AppIcon.png" --out AppIcon.iconset/icon_${s}x${s}@2x.png >/dev/null
+              sips -s format png -z $s $s "$SRC_DIR/icon.png" --out AppIcon.iconset/icon_${s}x${s}.png >/dev/null
+              sips -s format png -z $((s*2)) $((s*2)) "$SRC_DIR/icon.png" --out AppIcon.iconset/icon_${s}x${s}@2x.png >/dev/null
             done
             iconutil -c icns AppIcon.iconset -o "$APP/Contents/Resources/AppIcon.icns"
           fi
