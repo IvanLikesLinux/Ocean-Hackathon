@@ -13,5 +13,24 @@ and the current year and observe what the effect is on the marine life.
 # How to run the project: 
 This is not a website, it is an application for a desktop computer. To run it, you need
 either a computer running MacOS or a computer running Windows. 
-## Windows
-1. Go 
+### Windows
+1. Go to the [Releases](../../releases) page of this repository.
+2. Download **OceanHackathon-Windows.zip**.
+3. Right-click the file and choose **Extract All**.
+4. Open the extracted folder and double-click **Trajectory.exe**.
+
+Windows Defender may warn you that the file could be unsafe. That's only because the app isn't
+signed with a paid developer certificate. Click **More info**, then **Run anyway**.
+
+### MacOS
+1. Go to the [Releases](../../releases) page of this repository.
+2. Download **OceanHackathon-macOS.dmg** and open it.
+3. Drag **Trajectory** into your **Applications** folder.
+4. The first time, **right-click** the app, choose **Open**, then click **Open** again.
+   If it's still blocked, go to **System Settings → Privacy & Security** and click **Open Anyway**.
+
+Again, I am not signed developer, so MacOS still dosen't trust the file. 
+
+# Credits: 
+Group Coder: Maxim Costev 
+Graphic Designed: Yaashini Sreenivasan
