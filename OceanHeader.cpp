@@ -2673,18 +2673,17 @@ static void FarSargassum(MeshBuilder& mb, Rng& rng, Vector3 base, float h) {
     }
     ClampToSeaweedTop(mb, first);
 }
+static Vector3 ReefColor(Rng& rng, int family);
 static void FarCoralCluster(MeshBuilder& mb, Rng& rng, const GroundSampler& gs, float cx, float cz, float S) {
-    float back = rng.r(0, 2.0f * PI);
-    Vector3 bdir = { cosf(back), 0, sinf(back) };
-    FarLump(mb, { cx + bdir.x * 0.4f * S, gs.at(cx + bdir.x * 0.4f * S, cz + bdir.z * 0.4f * S), cz + bdir.z * 0.4f * S },
-            0.9f * S, 0.9f * S, PastelColor(rng));
-    for (int i = 0; i < 2; i++) {                        // the vase / branching corals standing up out of it
-        float a = back + (i == 0 ? 0.7f : -0.7f), off = 0.5f * S;
+    // seen from far off a bommie is a mottled mound with blotches of coral colour on top
+    float gy = gs.at(cx, cz);
+    FarLump(mb, { cx, gy - 0.3f, cz }, 0.9f * S, 0.55f * S, ToColor(ReefColor(rng, 6 /*RF_ROCK*/)));
+    for (int i = 0; i < 7; i++) {
+        float a = rng.r(0, 2.0f * PI), off = rng.r(0.05f, 0.7f) * S;
         float bx = cx + cosf(a) * off, bz = cz + sinf(a) * off;
-        FarSpire(mb, { bx, gs.at(bx, bz), bz }, 1.4f * S, 0.35f * S, CoralColor(rng));
+        static const int fams[7] = { 0, 2, 3, 4, 0, 2, 5 };      // acropora, massive, pocillopora, soft, ..., fan
+        FarLump(mb, { bx, gy + (0.45f - 0.4f * off / S) * S * 0.9f, bz }, rng.r(0.22f, 0.4f) * S, rng.r(0.25f, 0.45f) * S, ToColor(ReefColor(rng, fams[i])));
     }
-    float bx = cx - bdir.x * 0.6f * S, bz = cz - bdir.z * 0.6f * S;   // tube coral in front
-    FarLump(mb, { bx, gs.at(bx, bz), bz }, 0.4f * S, 0.9f * S, CoralColor(rng));
 }
 
 // ---------------- One 40 x 40 m chunk of seabed life ----------------
@@ -2940,6 +2939,546 @@ static void AddHausgarten(MeshBuilder& mb, const GroundSampler& gs, int cx, int 
     }
 }
 
+// =====================================================================
+//  GREAT BARRIER REEF CORAL (detailed)
+//  The reef grows as "bommies": mounds of old reef rock crusted in purple-pink coralline algae and turf,
+//  every surface taken over by corals - table and branching Acropora with pale growing tips, cauliflower
+//  Pocillopora, big lumpy Porites, brain corals, plate corals, leather and finger soft corals, sea fans -
+//  with anemones, giant clams, sponges and green algae tucked in between, and rubble on the sand around.
+//  How fine the detail goes (tips, tentacles, branch depth) follows the quality setting.
+// =====================================================================
+static inline Vector3 vadd(Vector3 a, Vector3 b) { return { a.x + b.x, a.y + b.y, a.z + b.z }; }
+static inline Vector3 vsub(Vector3 a, Vector3 b) { return { a.x - b.x, a.y - b.y, a.z - b.z }; }
+static inline Vector3 vmul(Vector3 a, float k) { return { a.x * k, a.y * k, a.z * k }; }
+static inline Vector3 vmad(Vector3 a, Vector3 b, float k) { return { a.x + b.x * k, a.y + b.y * k, a.z + b.z * k }; }
+static float g_coralDetScale = 1.0f;   // set while building a chunk: full detail right around you, lighter further out
+static float CoralDet() { static const float d[Q_COUNT] = { 0.4f, 0.7f, 1.0f, 1.5f }; return d[g_quality] * g_coralDetScale; }
+static int DetCount(float n) { return std::max(1, (int)roundf(n * CoralDet())); }
+static Color ShadeV(Vector3 v, float k) { return ToColor(Vector3Scale(v, k)); }
+
+enum ReefFamily { RF_ACRO, RF_TIP, RF_MASSIVE, RF_POCILLO, RF_SOFT, RF_FAN, RF_ROCK, RF_SPONGE };
+static Vector3 ReefColor(Rng& rng, int family) {
+    static const Vector3 acro[]    = { { 0.74f, 0.48f, 0.30f }, { 0.82f, 0.56f, 0.34f }, { 0.64f, 0.44f, 0.52f }, { 0.88f, 0.42f, 0.30f },
+                                       { 0.58f, 0.62f, 0.42f }, { 0.52f, 0.58f, 0.72f }, { 0.80f, 0.62f, 0.46f }, { 0.92f, 0.34f, 0.28f } };
+    static const Vector3 tips[]    = { { 0.96f, 0.93f, 0.86f }, { 0.70f, 0.84f, 0.98f }, { 0.84f, 0.66f, 0.95f }, { 0.98f, 0.86f, 0.70f } };
+    static const Vector3 massive[] = { { 0.82f, 0.74f, 0.56f }, { 0.70f, 0.60f, 0.42f }, { 0.62f, 0.66f, 0.46f }, { 0.58f, 0.48f, 0.54f },
+                                       { 0.86f, 0.80f, 0.66f }, { 0.76f, 0.62f, 0.46f } };
+    static const Vector3 pocillo[] = { { 0.90f, 0.56f, 0.66f }, { 0.86f, 0.78f, 0.62f }, { 0.64f, 0.46f, 0.34f }, { 0.68f, 0.46f, 0.74f },
+                                       { 0.96f, 0.68f, 0.60f } };
+    static const Vector3 soft[]    = { { 0.78f, 0.62f, 0.84f }, { 0.94f, 0.66f, 0.72f }, { 0.96f, 0.76f, 0.56f }, { 0.88f, 0.80f, 0.54f },
+                                       { 0.66f, 0.74f, 0.58f } };
+    static const Vector3 fan[]     = { { 0.86f, 0.26f, 0.24f }, { 0.96f, 0.56f, 0.22f }, { 0.62f, 0.30f, 0.66f }, { 0.96f, 0.84f, 0.36f } };
+    static const Vector3 rock[]    = { { 0.56f, 0.42f, 0.60f }, { 0.70f, 0.48f, 0.56f }, { 0.42f, 0.44f, 0.27f }, { 0.34f, 0.31f, 0.34f },
+                                       { 0.62f, 0.52f, 0.62f } };
+    static const Vector3 sponge[]  = { { 0.62f, 0.32f, 0.62f }, { 0.40f, 0.52f, 0.80f }, { 0.72f, 0.36f, 0.26f }, { 0.86f, 0.66f, 0.30f } };
+    const Vector3* p; int n;
+    switch (family) {
+        case RF_ACRO: p = acro; n = 8; break;          case RF_TIP: p = tips; n = 4; break;
+        case RF_MASSIVE: p = massive; n = 6; break;    case RF_POCILLO: p = pocillo; n = 5; break;
+        case RF_SOFT: p = soft; n = 5; break;          case RF_FAN: p = fan; n = 4; break;
+        case RF_ROCK: p = rock; n = 5; break;          default: p = sponge; n = 4; break;
+    }
+    return Vector3Scale(p[rng.i(0, n - 1)], rng.r(0.9f, 1.08f));
+}
+
+// A tiny 3-sided cone: one corallite / growing tip / tentacle stub
+static void AddSpike(MeshBuilder& mb, Vector3 p, Vector3 dir, float len, float r, Color c0, Color c1, float sway = 0.0f) {
+    Vector3 u, v; Basis(dir, &u, &v);
+    Vector3 tip = vmad(p, dir, len);
+    Vector3 b[3];
+    for (int i = 0; i < 3; i++) { float a = i * 2.0944f; b[i] = vadd(p, vadd(vmul(u, cosf(a) * r), vmul(v, sinf(a) * r))); }
+    Color ct = sway > 0.0f ? WithSway(c1, sway) : c1;
+    for (int i = 0; i < 3; i++) mb.tri(b[i], b[(i + 1) % 3], tip, c0, c0, ct, vsub(vmul(vadd(b[i], b[(i + 1) % 3]), 0.5f), p));
+}
+
+// ---- Table coral (Acropora hyacinthus): a flat, lobed plate on a short stalk, its top bristling with tips ----
+static void AddTableCoral(MeshBuilder& mb, Rng& rng, Vector3 base, float R, Vector3 col, Vector3 tipC, float maxY) {
+    float stalkH = R * rng.r(0.22f, 0.45f);
+    Vector3 top = vmad(base, UP, stalkH);
+    if (top.y > maxY - 0.15f) { top.y = maxY - 0.15f; stalkH = top.y - base.y; if (stalkH < 0.05f) return; }
+    AddTube(mb, vmad(base, UP, -0.1f), top, R * 0.13f, R * 0.09f, 6, ShadeV(col, 0.55f), ShadeV(col, 0.7f), ShadeV(col, 0.7f), CAP_NONE);
+    Vector3 n = Vector3Normalize({ rng.r(-0.12f, 0.12f), 1.0f, rng.r(-0.12f, 0.12f) });
+    Vector3 u, v; Basis(n, &u, &v);
+    int SL = std::max(16, DetCount(34)), RG = std::max(3, DetCount(6));
+    float ph1 = rng.r(0, 6.28f), ph2 = rng.r(0, 6.28f), curl = rng.r(0.04f, 0.12f);
+    float thick = R * 0.05f;
+    auto P = [&](int k, int s, bool bottom) {
+        float t = (float)k / RG, th = 2.0f * PI * s / SL;
+        float rr = R * t * (1.0f + 0.13f * sinf(5.0f * th + ph1) * t + 0.05f * sinf(13.0f * th + ph2) * t);
+        float h = R * curl * t * t * t - (bottom ? thick * (1.0f - 0.5f * t) : 0.0f);
+        return vmad(vadd(top, vadd(vmul(u, cosf(th) * rr), vmul(v, sinf(th) * rr))), n, h);
+    };
+    Vector3 dark = Vector3Scale(col, 0.62f);
+    for (int k = 0; k < RG; k++)
+        for (int s = 0; s < SL; s++) {
+            float t0 = (float)k / RG, t1 = (float)(k + 1) / RG;
+            Color c0 = ToColor(Mix3(col, Mix3(col, tipC, 0.75f), SmoothStepF(0.65f, 1.0f, t0)));
+            Color c1 = ToColor(Mix3(col, Mix3(col, tipC, 0.75f), SmoothStepF(0.65f, 1.0f, t1)));
+            Vector3 a = P(k, s, false), b = P(k, s + 1, false), c = P(k + 1, s, false), d = P(k + 1, s + 1, false);
+            mb.tri(a, c, d, c0, c1, c1, n); mb.tri(a, d, b, c0, c1, c0, n);
+            Vector3 a2 = P(k, s, true), b2 = P(k, s + 1, true), c2 = P(k + 1, s, true), d2 = P(k + 1, s + 1, true);
+            Color cb = ToColor(dark);
+            mb.tri(a2, c2, d2, cb, Vector3Negate(n)); mb.tri(a2, d2, b2, cb, Vector3Negate(n));
+            if (k == RG - 1) {                                                   // the rim, pale where it's growing
+                Color cr = ToColor(Mix3(col, tipC, 0.85f));
+                Vector3 out = vsub(vmul(vadd(c, d), 0.5f), top);
+                mb.tri(c, d, d2, cr, out); mb.tri(c, d2, c2, cr, out);
+            }
+        }
+    int tips = std::min(320, DetCount(60.0f * R * R));                         // the bristly top: little upright branchlets
+    for (int i = 0; i < tips; i++) {
+        float t = sqrtf(rng.f()) * 0.97f, th = rng.r(0, 2.0f * PI);
+        float rr = R * t * (1.0f + 0.13f * sinf(5.0f * th + ph1) * t + 0.05f * sinf(13.0f * th + ph2) * t);
+        Vector3 p = vmad(vadd(top, vadd(vmul(u, cosf(th) * rr), vmul(v, sinf(th) * rr))), n, R * curl * t * t * t);
+        Vector3 d = Vector3Normalize(vadd(n, { rng.r(-0.3f, 0.3f), 0, rng.r(-0.3f, 0.3f) }));
+        Vector3 cc = Mix3(col, tipC, SmoothStepF(0.55f, 1.0f, t) * 0.9f + rng.r(0.0f, 0.15f));
+        AddSpike(mb, p, d, R * rng.r(0.035f, 0.07f), R * 0.018f, ShadeV(col, 0.9f), ToColor(cc));
+    }
+}
+
+// ---- Branching Acropora (staghorn / bushy): forking branches, darker at the base, pale at the growing tips ----
+static void AcroBranch(MeshBuilder& mb, Rng& rng, Vector3 p, Vector3 dir, float len, float r, int depth, int maxDepth,
+                       Vector3 col, Vector3 tipC, float maxY) {
+    Vector3 e = vmad(p, dir, len);
+    if (e.y > maxY) { len = fmaxf(0.04f, (maxY - p.y) / fmaxf(dir.y, 0.25f)); e = vmad(p, dir, len); }
+    float t0 = 1.0f - (float)depth / maxDepth, t1 = 1.0f - (float)(depth - 1) / maxDepth;
+    Color c0 = ToColor(Mix3(Vector3Scale(col, 0.7f), col, t0)), c1 = ToColor(Mix3(Vector3Scale(col, 0.7f), col, fminf(t1, 1.0f)));
+    bool leaf = depth == 0;
+    Color tipCol = ToColor(tipC);
+    AddTube(mb, p, e, r, r * 0.82f, r > 0.035f ? 5 : 4, c0, leaf ? ToColor(Mix3(col, tipC, 0.7f)) : c1, tipCol, leaf ? CAP_SOLID : CAP_NONE);
+    if (CoralDet() >= 0.7f) {                                                    // little side corallites
+        int nc = (int)(len / (r * 3.0f) * CoralDet());
+        for (int i = 0; i < std::min(nc, 6); i++) {
+            Vector3 u, v; Basis(dir, &u, &v);
+            float a = rng.r(0, 6.28f);
+            Vector3 side = vadd(vmul(u, cosf(a)), vmul(v, sinf(a)));
+            Vector3 at = vmad(vmad(p, dir, len * rng.r(0.15f, 0.9f)), side, r * 0.8f);
+            AddSpike(mb, at, Vector3Normalize(vadd(side, vmul(dir, 0.9f))), r * 0.9f, r * 0.35f, c1, ToColor(Mix3(col, tipC, 0.5f)));
+        }
+    }
+    if (leaf) return;
+    int n = rng.f() < 0.35f ? 3 : 2;
+    for (int i = 0; i < n; i++) {
+        Vector3 u, v; Basis(dir, &u, &v);
+        float around = rng.r(0, 2.0f * PI);
+        Vector3 axis = vadd(vmul(u, cosf(around)), vmul(v, sinf(around)));
+        Vector3 nd = RotateAxis(dir, axis, rng.r(0.3f, 0.75f));
+        nd = Vector3Normalize(vmad(nd, UP, 0.35f));
+        AcroBranch(mb, rng, vmad(e, nd, -r * 0.4f), nd, len * rng.r(0.68f, 0.88f), r * 0.76f, depth - 1, maxDepth, col, tipC, maxY);
+    }
+}
+static void AddAcroBush(MeshBuilder& mb, Rng& rng, Vector3 base, float S, Vector3 col, Vector3 tipC, float maxY) {
+    int stems = std::max(3, DetCount(rng.r(4.0f, 6.0f)));
+    int depth = CoralDet() >= 1.0f ? 3 : 2;
+    for (int i = 0; i < stems; i++) {
+        float a = rng.r(0, 6.28f), spread = rng.r(0.15f, 0.7f);
+        Vector3 d = Vector3Normalize({ cosf(a) * spread, 1.0f, sinf(a) * spread });
+        Vector3 p = vadd(base, { cosf(a) * S * 0.12f, -0.05f, sinf(a) * S * 0.12f });
+        AcroBranch(mb, rng, p, d, S * rng.r(0.28f, 0.4f), S * 0.045f, depth, depth, col, tipC, maxY);
+    }
+}
+
+// ---- Digitate Acropora: a low crust with a crowd of short upright fingers ----
+static void AddDigitate(MeshBuilder& mb, Rng& rng, Vector3 base, float S, Vector3 col, Vector3 tipC, float maxY) {
+    AddBlob(mb, rng, base, { S * 0.5f, S * 0.12f, S * 0.5f }, 2, 9, ShadeV(col, 0.75f), 0.2f, 0.1f, true);
+    int n = std::max(8, DetCount(rng.r(18.0f, 32.0f)));
+    for (int i = 0; i < n; i++) {
+        float rr = S * 0.45f * sqrtf(rng.f()), a = rng.r(0, 6.28f);
+        Vector3 p = vadd(base, { cosf(a) * rr, S * 0.06f, sinf(a) * rr });
+        float h = fminf(S * rng.r(0.22f, 0.42f) * (1.0f - 0.5f * rr / S), maxY - p.y);
+        if (h < 0.03f) continue;
+        Vector3 d = Vector3Normalize({ cosf(a) * 0.15f, 1.0f, sinf(a) * 0.15f });
+        float r = S * rng.r(0.035f, 0.05f);
+        AddTube(mb, p, vmad(p, d, h), r, r * 0.8f, 5, ShadeV(col, 0.85f), ToColor(Mix3(col, tipC, 0.5f)), ToColor(tipC), CAP_SOLID);
+        if (CoralDet() >= 1.0f)
+            for (int k = 0; k < 3; k++) {
+                Vector3 u, v; Basis(d, &u, &v); float b = rng.r(0, 6.28f);
+                Vector3 side = vadd(vmul(u, cosf(b)), vmul(v, sinf(b)));
+                AddSpike(mb, vmad(vmad(p, d, h * rng.r(0.3f, 0.85f)), side, r * 0.8f), Vector3Normalize(vadd(side, d)), r * 0.9f, r * 0.35f,
+                         ShadeV(col, 0.9f), ToColor(Mix3(col, tipC, 0.6f)));
+            }
+    }
+}
+
+// ---- Cauliflower coral (Pocillopora): a compact, rounded bush of stubby knobbly branches ----
+static void AddPocillopora(MeshBuilder& mb, Rng& rng, Vector3 base, float S, Vector3 col, float maxY) {
+    int n = std::max(6, DetCount(rng.r(12.0f, 20.0f)));
+    Color dark = ShadeV(col, 0.7f), c = ToColor(col), light = ToColor(Mix3(col, { 1, 1, 1 }, 0.25f));
+    for (int i = 0; i < n; i++) {
+        float a = rng.r(0, 6.28f), e = rng.r(0.25f, 1.4f);
+        Vector3 d = Vector3Normalize({ cosf(a) * cosf(e), sinf(e) + 0.4f, sinf(a) * cosf(e) });
+        Vector3 p = vadd(base, { 0, S * 0.05f, 0 });
+        float L = S * rng.r(0.25f, 0.38f), r = S * 0.07f;
+        Vector3 m = vmad(p, d, L);
+        if (m.y > maxY) continue;
+        AddTube(mb, p, m, r, r * 0.85f, 5, dark, c, c, CAP_NONE);
+        int kids = rng.i(2, 3);
+        for (int k = 0; k < kids; k++) {
+            Vector3 u, v; Basis(d, &u, &v); float b = rng.r(0, 6.28f);
+            Vector3 d2 = Vector3Normalize(vadd(d, vmul(vadd(vmul(u, cosf(b)), vmul(v, sinf(b))), 0.6f)));
+            Vector3 e2 = vmad(m, d2, L * rng.r(0.4f, 0.6f));
+            if (e2.y > maxY) continue;
+            AddTube(mb, m, e2, r * 0.8f, r * 0.75f, 5, c, c, c, CAP_NONE);
+            AddBlob(mb, rng, e2, { r * 1.15f, r * 1.0f, r * 1.15f }, 2, 6, light, 0.35f, 0.1f);   // the knobbly end
+        }
+    }
+}
+
+// ---- Massive Porites: huge, smooth-ish lumpy boulders that grow a centimetre a year ----
+static void AddPorites(MeshBuilder& mb, Rng& rng, Vector3 base, float R, Vector3 col, float maxY) {
+    int lobes = rng.i(1, 4);
+    for (int l = 0; l < lobes; l++) {
+        float a = rng.r(0, 6.28f), off = l == 0 ? 0.0f : R * rng.r(0.35f, 0.6f), rr = l == 0 ? R : R * rng.r(0.45f, 0.7f);
+        Vector3 c = vadd(base, { cosf(a) * off, -rr * 0.15f, sinf(a) * off });
+        float ry = fminf(rr * rng.r(0.7f, 0.95f), maxY - c.y);
+        if (ry < 0.1f) continue;
+        Vector3 cv = Vector3Scale(col, rng.r(0.92f, 1.06f));
+        int RI = std::max(3, DetCount(7)), SL = std::max(8, DetCount(18));
+        float seed = rng.r(0, 50);
+        auto P = [&](int k, int s) {
+            float e = (float)k / RI * PI * 0.5f, th = 2.0f * PI * s / SL;
+            float bump = 1.0f + 0.10f * (Fbm2(cosf(th) * 2.0f + seed, e * 3.0f + sinf(th) * 2.0f, 3) - 0.5f) * 2.0f
+                              + 0.035f * sinf(th * 9.0f + e * 7.0f + seed);
+            return vadd(c, { cosf(e) * cosf(th) * rr * bump, sinf(e) * ry * bump, cosf(e) * sinf(th) * rr * bump });
+        };
+        for (int k = 0; k < RI; k++)
+            for (int s = 0; s < SL; s++) {
+                Vector3 p00 = P(k, s), p01 = P(k, s + 1), p10 = P(k + 1, s), p11 = P(k + 1, s + 1);
+                float sh = 0.82f + 0.25f * (float)k / RI + rng.r(-0.04f, 0.04f);
+                Color q = ShadeV(cv, sh);
+                mb.triIn(p00, p10, p11, q, c); mb.triIn(p00, p11, p01, q, c);
+            }
+    }
+}
+
+// ---- Brain coral: a dome covered in winding ridges and valleys ----
+static void AddBrainCoral(MeshBuilder& mb, Rng& rng, Vector3 base, float R, Vector3 col, float maxY) {
+    float ry = fminf(R * rng.r(0.55f, 0.8f), maxY - base.y);
+    if (ry < 0.08f) return;
+    Vector3 c = vadd(base, { 0, -R * 0.08f, 0 });
+    Vector3 ridgeC = Mix3(col, { 0.95f, 0.92f, 0.80f }, 0.35f), valleyC = Vector3Scale(Mix3(col, { 0.35f, 0.45f, 0.25f }, 0.3f), 0.7f);
+    int RI = std::max(4, DetCount(12)), SL = std::max(10, DetCount(30));
+    float seed = rng.r(0, 50), freq = 22.0f / fmaxf(R, 0.3f) * 0.6f;
+    auto meander = [&](Vector3 d) {       // winding grooves: stripes whose direction wanders with noise
+        float w = Fbm2(d.x * 2.5f + seed, d.z * 2.5f + d.y * 2.0f, 3) * 6.0f;
+        return sinf((d.x * cosf(w) + d.z * sinf(w) + d.y * 0.7f) * freq * R);
+    };
+    auto P = [&](int k, int s, float* m) {
+        float e = (float)k / RI * PI * 0.5f, th = 2.0f * PI * s / SL;
+        Vector3 d = { cosf(e) * cosf(th), sinf(e), cosf(e) * sinf(th) };
+        *m = meander(d);
+        float bump = 1.0f + 0.03f * (*m) + 0.06f * (Noise2(th * 2.0f + seed, e * 3.0f) - 0.5f);
+        return vadd(c, { d.x * R * bump, d.y * ry * bump, d.z * R * bump });
+    };
+    for (int k = 0; k < RI; k++)
+        for (int s = 0; s < SL; s++) {
+            float m00, m01, m10, m11;
+            Vector3 p00 = P(k, s, &m00), p01 = P(k, s + 1, &m01), p10 = P(k + 1, s, &m10), p11 = P(k + 1, s + 1, &m11);
+            auto cc = [&](float m) { return ToColor(Mix3(valleyC, ridgeC, m * 0.5f + 0.5f)); };
+            mb.tri(p00, p10, p11, cc(m00), cc(m10), cc(m11), vsub(p00, c));
+            mb.tri(p00, p11, p01, cc(m00), cc(m11), cc(m01), vsub(p00, c));
+        }
+}
+
+// ---- Plate / foliose coral (Turbinaria, Montipora): curled overlapping plates in a whorl ----
+static void AddFoliose(MeshBuilder& mb, Rng& rng, Vector3 base, float S, Vector3 col, Vector3 tipC, float maxY) {
+    int petals = rng.i(4, 7);
+    int GU = std::max(3, DetCount(6)), GV = std::max(2, DetCount(4));
+    for (int p = 0; p < petals; p++) {
+        float a0 = 2.0f * PI * p / petals + rng.r(-0.3f, 0.3f), span = rng.r(0.9f, 1.4f), L = S * rng.r(0.5f, 0.8f);
+        float tiltUp = rng.r(0.25f, 0.7f), y0 = rng.r(0.0f, 0.35f) * S;
+        Vector3 pc = Mix3(col, tipC, 0.0f);
+        for (int i = 0; i < GU; i++)
+            for (int j = 0; j < GV; j++) {
+                auto Q = [&](int ii, int jj) {
+                    float t = (float)ii / GU, w = ((float)jj / GV - 0.5f) * span;
+                    float rr = L * t, ang = a0 + w;
+                    float y = y0 + rr * tiltUp + rr * rr / L * 0.35f * S / L - fabsf(w) * 0.15f * S * t;
+                    return vadd(base, { cosf(ang) * rr, fminf(y, maxY - base.y), sinf(ang) * rr });
+                };
+                Vector3 a = Q(i, j), b = Q(i + 1, j), c = Q(i, j + 1), d = Q(i + 1, j + 1);
+                Color ca = ToColor(Mix3(pc, tipC, SmoothStepF(0.6f, 1.0f, (float)i / GU))), cb = ToColor(Mix3(pc, tipC, SmoothStepF(0.6f, 1.0f, (float)(i + 1) / GU)));
+                mb.tri(a, b, d, ca, cb, cb, UP); mb.tri(a, d, c, ca, cb, ca, UP);
+            }
+    }
+}
+
+// ---- Leather coral (Sarcophyton): a thick stalk under a big, ruffled mushroom cap ----
+static void AddLeatherCoral(MeshBuilder& mb, Rng& rng, Vector3 base, float S, Vector3 col, float maxY) {
+    float H = fminf(S * rng.r(0.3f, 0.5f), maxY - base.y - S * 0.1f);
+    if (H < 0.05f) return;
+    Vector3 top = vmad(base, UP, H);
+    Color stem = ToColor(Mix3(col, { 0.95f, 0.92f, 0.8f }, 0.3f));
+    AddTube(mb, base, top, S * 0.16f, S * 0.12f, 8, stem, stem, stem, CAP_NONE);
+    int SL = std::max(14, DetCount(32)), RG = std::max(2, DetCount(4));
+    float ph = rng.r(0, 6.28f), R = S * rng.r(0.4f, 0.55f);
+    auto P = [&](int k, int s) {
+        float t = (float)k / RG, th = 2.0f * PI * s / SL;
+        float rr = R * (0.15f + 0.85f * t);
+        float y = R * 0.15f * t * sinf(th * 6.0f + ph) * t + R * 0.12f * t;
+        return vadd(top, { cosf(th) * rr, y, sinf(th) * rr });
+    };
+    for (int k = 0; k < RG; k++)
+        for (int s = 0; s < SL; s++) {
+            Vector3 a = P(k, s), b = P(k, s + 1), c = P(k + 1, s), d = P(k + 1, s + 1);
+            Color q = WithSway(ShadeV(col, 0.9f + 0.12f * k / RG + rng.r(-0.04f, 0.04f)), 0.08f * k / RG);
+            mb.tri(a, c, d, q, UP); mb.tri(a, d, b, q, UP);
+        }
+}
+// ---- Finger leather / Sinularia: a clump of fat, soft, bendy fingers (they sway) ----
+static void AddFingerSoftCoral(MeshBuilder& mb, Rng& rng, Vector3 base, float S, Vector3 col, float maxY) {
+    int n = std::max(5, DetCount(rng.r(10.0f, 20.0f)));
+    Color c0 = ShadeV(col, 0.8f), c1 = ToColor(col), tip = ToColor(Mix3(col, { 1, 1, 1 }, 0.3f));
+    for (int i = 0; i < n; i++) {
+        float a = rng.r(0, 6.28f), rr = S * 0.3f * sqrtf(rng.f());
+        Vector3 p = vadd(base, { cosf(a) * rr, -0.03f, sinf(a) * rr });
+        Vector3 d = Vector3Normalize({ cosf(a) * rng.r(0.1f, 0.5f), 1.0f, sinf(a) * rng.r(0.1f, 0.5f) });
+        float L = fminf(S * rng.r(0.35f, 0.7f), maxY - p.y), r = S * rng.r(0.05f, 0.08f);
+        if (L < 0.05f) continue;
+        Vector3 m = vmad(p, d, L * 0.55f);
+        Vector3 d2 = Vector3Normalize(vadd(d, { rng.r(-0.4f, 0.4f), 0.1f, rng.r(-0.4f, 0.4f) }));
+        Vector3 e = vmad(m, d2, L * 0.45f);
+        AddTube(mb, p, m, r, r * 0.9f, 6, c0, WithSway(c1, 0.15f), c1, CAP_NONE);
+        AddTube(mb, m, e, r * 0.9f, r * 0.75f, 6, WithSway(c1, 0.15f), WithSway(tip, 0.35f), WithSway(tip, 0.35f), CAP_SOLID);
+    }
+}
+
+// ---- Sea fan (gorgonian): a flat lace of thin branches facing across the current ----
+static void FanBranch(MeshBuilder& mb, Rng& rng, Vector3 p, Vector3 dir, Vector3 planeN, float len, float r, int depth, Color c, float maxY, float sway) {
+    Vector3 e = vmad(p, dir, len);
+    if (e.y > maxY) return;
+    AddTube(mb, p, e, r, r * 0.8f, 3, WithSway(c, sway), WithSway(c, fminf(sway + 0.12f, 0.6f)), c, CAP_NONE);
+    if (depth == 0) return;
+    for (int s = -1; s <= 1; s += 2) {
+        if (rng.f() < 0.15f) continue;
+        Vector3 nd = Vector3Normalize(RotateAxis(dir, planeN, s * rng.r(0.25f, 0.6f)));
+        FanBranch(mb, rng, e, nd, planeN, len * rng.r(0.7f, 0.9f), r * 0.75f, depth - 1, c, maxY, fminf(sway + 0.12f, 0.6f));
+    }
+}
+static void AddSeaFan(MeshBuilder& mb, Rng& rng, Vector3 base, float S, Vector3 col, float maxY) {
+    float a = rng.r(0, 6.28f);
+    Vector3 planeN = { cosf(a), 0, sinf(a) };
+    Color c = ToColor(col);
+    int depth = CoralDet() >= 1.0f ? 5 : CoralDet() >= 0.7f ? 4 : 3;
+    int stems = rng.i(2, 3);
+    for (int i = 0; i < stems; i++) {
+        Vector3 d = Vector3Normalize(RotateAxis(UP, planeN, rng.r(-0.5f, 0.5f)));
+        FanBranch(mb, rng, base, d, planeN, S * rng.r(0.22f, 0.3f), S * 0.025f, depth, c, maxY, 0.0f);
+    }
+}
+
+// ---- Magnificent sea anemone (Heteractis): a magenta column with a carpet of tentacles (home to clownfish) ----
+static void AddReefAnemone(MeshBuilder& mb, Rng& rng, Vector3 base, float S, float maxY) {
+    static const Vector3 colm[] = { { 0.80f, 0.20f, 0.50f }, { 0.85f, 0.35f, 0.25f }, { 0.55f, 0.30f, 0.65f } };
+    static const Vector3 tent[] = { { 0.75f, 0.82f, 0.50f }, { 0.86f, 0.74f, 0.55f }, { 0.60f, 0.80f, 0.72f } };
+    Vector3 cc = colm[rng.i(0, 2)], tc = tent[rng.i(0, 2)];
+    float H = fminf(S * 0.25f, maxY - base.y - 0.1f);
+    if (H < 0.02f) return;
+    AddTube(mb, base, vmad(base, UP, H), S * 0.35f, S * 0.42f, 10, ShadeV(cc, 0.8f), ToColor(cc), ShadeV(cc, 0.9f), CAP_SOLID);
+    int n = std::min(180, DetCount(110.0f * S * S + 30.0f));
+    for (int i = 0; i < n; i++) {
+        float rr = S * 0.4f * sqrtf(rng.f()), a = rng.r(0, 6.28f);
+        Vector3 p = vadd(base, { cosf(a) * rr, H, sinf(a) * rr });
+        Vector3 d = Vector3Normalize({ cosf(a) * (rr / S) * 1.5f + rng.r(-0.3f, 0.3f), 1.0f, sinf(a) * (rr / S) * 1.5f + rng.r(-0.3f, 0.3f) });
+        AddSpike(mb, p, d, S * rng.r(0.12f, 0.2f), S * 0.025f, ToColor(tc), ToColor(Mix3(tc, { 1, 1, 1 }, 0.35f)), 0.35f);
+    }
+}
+// ---- Giant clam (Tridacna): wavy shell lips and a brilliant patterned mantle ----
+static void AddGiantClam(MeshBuilder& mb, Rng& rng, Vector3 base, float S) {
+    static const Vector3 mant[] = { { 0.20f, 0.55f, 0.85f }, { 0.25f, 0.75f, 0.65f }, { 0.55f, 0.35f, 0.80f }, { 0.75f, 0.70f, 0.30f } };
+    Vector3 mc = mant[rng.i(0, 3)];
+    float a = rng.r(0, 6.28f);
+    Vector3 f = { cosf(a), 0, sinf(a) }, s = { -sinf(a), 0, cosf(a) };
+    AddBlob(mb, rng, base, { S * 0.55f, S * 0.35f, S * 0.55f }, 2, 8, { 205, 200, 185, 255 }, 0.08f, 0.1f, true);   // shell
+    int N = std::max(8, DetCount(20));
+    Vector3 top = vmad(base, UP, S * 0.33f);
+    for (int i = 0; i < N; i++) {                                     // mantle: an oval with a wavy edge, spotted
+        float t0 = 2.0f * PI * i / N, t1 = 2.0f * PI * (i + 1) / N;
+        auto E = [&](float t) { float w = 1.0f + 0.12f * sinf(t * 7.0f); return vadd(top, vadd(vmul(f, cosf(t) * S * 0.5f * w), vmul(s, sinf(t) * S * 0.22f * w))); };
+        Color c0 = ToColor(Vector3Scale(mc, 0.6f)), c1 = ToColor(rng.f() < 0.3f ? Mix3(mc, { 1, 1, 1 }, 0.5f) : mc);
+        mb.tri(top, E(t0), E(t1), c0, c1, c1, UP);
+    }
+}
+// ---- Sponges: purple tube sponges and big barrel sponges ----
+static void AddReefSponge(MeshBuilder& mb, Rng& rng, Vector3 base, float S, float maxY) {
+    Vector3 col = ReefColor(rng, RF_SPONGE);
+    if (rng.f() < 0.5f) {
+        int n = rng.i(3, 6);
+        for (int i = 0; i < n; i++) {
+            float a = rng.r(0, 6.28f), off = S * rng.r(0.0f, 0.2f);
+            Vector3 p = vadd(base, { cosf(a) * off, -0.03f, sinf(a) * off });
+            Vector3 d = Vector3Normalize({ cosf(a) * 0.25f, 1.0f, sinf(a) * 0.25f });
+            float L = fminf(S * rng.r(0.4f, 0.9f), maxY - p.y), r = S * rng.r(0.07f, 0.11f);
+            if (L < 0.05f) continue;
+            AddTube(mb, p, vmad(p, d, L), r, r * 1.15f, 8, ShadeV(col, 0.8f), ToColor(col), ShadeV(col, 0.5f), CAP_HOLLOW);
+        }
+    } else {                                                          // barrel: ridged, hollow, wider at the top
+        float H = fminf(S * rng.r(0.6f, 0.9f), maxY - base.y);
+        int SL = std::max(10, DetCount(20)), RG = 4;
+        for (int k = 0; k < RG; k++)
+            for (int sI = 0; sI < SL; sI++) {
+                auto P = [&](int kk, int ss) {
+                    float t = (float)kk / RG, th = 2.0f * PI * ss / SL;
+                    float r = S * (0.28f + 0.14f * t) * (1.0f + 0.08f * ((ss % 2) ? 1.0f : -1.0f));
+                    return vadd(base, { cosf(th) * r, t * H, sinf(th) * r });
+                };
+                Vector3 a = P(k, sI), b = P(k, sI + 1), c = P(k + 1, sI), d = P(k + 1, sI + 1);
+                Color q = ShadeV(col, 0.75f + 0.2f * k / RG);
+                Vector3 ax = { base.x, (a.y + d.y) * 0.5f, base.z };
+                mb.triIn(a, c, d, q, ax); mb.triIn(a, d, b, q, ax);
+            }
+    }
+}
+// ---- Green bubble algae / Halimeda: a lime-green clump ----
+static void AddGreenAlgae(MeshBuilder& mb, Rng& rng, Vector3 base, float S) {
+    Color c = ToColor(Mix3({ 0.55f, 0.78f, 0.20f }, { 0.35f, 0.62f, 0.25f }, rng.f()));
+    int n = std::max(3, DetCount(9));
+    for (int i = 0; i < n; i++) {
+        float a = rng.r(0, 6.28f), rr = S * 0.3f * sqrtf(rng.f());
+        AddBlob(mb, rng, vadd(base, { cosf(a) * rr, S * rng.r(0.05f, 0.25f), sinf(a) * rr }), { S * 0.18f, S * 0.15f, S * 0.18f }, 2, 6, c, 0.2f, 0.15f);
+    }
+}
+// ---- Mushroom coral (Fungia): a free-living disc on the sand, ridged like the underside of a mushroom ----
+static void AddMushroomCoral(MeshBuilder& mb, Rng& rng, Vector3 base, float S) {
+    Vector3 col = ReefColor(rng, RF_MASSIVE);
+    int N = std::max(12, DetCount(28));
+    Vector3 top = vmad(base, UP, S * 0.12f);
+    for (int i = 0; i < N; i++) {
+        float t0 = 2.0f * PI * i / N, t1 = 2.0f * PI * (i + 1) / N;
+        float h0 = (i % 2) ? 0.02f : 0.0f;
+        Vector3 e0 = vadd(base, { cosf(t0) * S * 0.5f, h0 * S, sinf(t0) * S * 0.32f }), e1 = vadd(base, { cosf(t1) * S * 0.5f, (0.02f - h0) * S, sinf(t1) * S * 0.32f });
+        mb.tri(top, e0, e1, ShadeV(col, 1.0f), ShadeV(col, (i % 2) ? 1.05f : 0.8f), ShadeV(col, (i % 2) ? 0.8f : 1.05f), UP);
+    }
+}
+
+// One coral, picked by kind, sized by S
+enum ReefKind { RK_TABLE, RK_BUSH, RK_DIGITATE, RK_POCILLO, RK_PORITES, RK_BRAIN, RK_FOLIOSE, RK_LEATHER, RK_FINGER, RK_FAN,
+                RK_ANEMONE, RK_CLAM, RK_SPONGE, RK_ALGAE, RK_MUSHROOM, RK_COUNT };
+static float AddReefCoral(MeshBuilder& mb, Rng& rng, int kind, Vector3 p, float S, float maxY) {   // returns its height
+    switch (kind) {
+        case RK_TABLE:    AddTableCoral(mb, rng, p, S * 0.8f, ReefColor(rng, RF_ACRO), ReefColor(rng, RF_TIP), maxY); return S * 0.45f;
+        case RK_BUSH:     AddAcroBush(mb, rng, p, S, ReefColor(rng, RF_ACRO), ReefColor(rng, RF_TIP), maxY); return S * 0.8f;
+        case RK_DIGITATE: AddDigitate(mb, rng, p, S * 0.8f, ReefColor(rng, RF_ACRO), ReefColor(rng, RF_TIP), maxY); return S * 0.35f;
+        case RK_POCILLO:  AddPocillopora(mb, rng, p, S * 0.8f, ReefColor(rng, RF_POCILLO), maxY); return S * 0.55f;
+        case RK_PORITES:  AddPorites(mb, rng, p, S * 0.6f, ReefColor(rng, RF_MASSIVE), maxY); return S * 0.55f;
+        case RK_BRAIN:    AddBrainCoral(mb, rng, p, S * 0.45f, ReefColor(rng, RF_MASSIVE), maxY); return S * 0.35f;
+        case RK_FOLIOSE:  AddFoliose(mb, rng, p, S * 0.7f, ReefColor(rng, RF_ACRO), ReefColor(rng, RF_TIP), maxY); return S * 0.5f;
+        case RK_LEATHER:  AddLeatherCoral(mb, rng, p, S * 0.8f, ReefColor(rng, RF_SOFT), maxY); return S * 0.5f;
+        case RK_FINGER:   AddFingerSoftCoral(mb, rng, p, S * 0.8f, ReefColor(rng, RF_SOFT), maxY); return S * 0.55f;
+        case RK_FAN:      AddSeaFan(mb, rng, p, S * 1.3f, ReefColor(rng, RF_FAN), maxY); return S * 1.1f;
+        case RK_ANEMONE:  AddReefAnemone(mb, rng, p, S * 0.5f, maxY); return S * 0.2f;
+        case RK_CLAM:     AddGiantClam(mb, rng, p, S * 0.4f); return S * 0.15f;
+        case RK_SPONGE:   AddReefSponge(mb, rng, p, S * 0.7f, maxY); return S * 0.6f;
+        case RK_ALGAE:    AddGreenAlgae(mb, rng, p, S * 0.4f); return S * 0.15f;
+        default:          AddMushroomCoral(mb, rng, p, S * 0.3f); return S * 0.05f;
+    }
+}
+static int PickReefKind(Rng& rng, float elev) {     // elev: 0 = low on the sides / sand .. 1 = on top
+    struct W { int kind; float w; };
+    static const W top[]  = { { RK_TABLE, 26 }, { RK_DIGITATE, 16 }, { RK_BUSH, 14 }, { RK_PORITES, 12 }, { RK_BRAIN, 10 },
+                              { RK_POCILLO, 10 }, { RK_FOLIOSE, 6 }, { RK_ALGAE, 6 } };                      // tops catch the most light
+    static const W side[] = { { RK_BUSH, 20 }, { RK_POCILLO, 12 }, { RK_FOLIOSE, 12 }, { RK_BRAIN, 10 }, { RK_FAN, 9 },
+                              { RK_TABLE, 9 }, { RK_FINGER, 8 }, { RK_SPONGE, 7 }, { RK_CLAM, 6 }, { RK_ALGAE, 7 } };
+    static const W foot[] = { { RK_FINGER, 18 }, { RK_LEATHER, 14 }, { RK_ANEMONE, 12 }, { RK_SPONGE, 10 }, { RK_PORITES, 10 },
+                              { RK_CLAM, 10 }, { RK_BRAIN, 10 }, { RK_BUSH, 8 }, { RK_ALGAE, 4 }, { RK_MUSHROOM, 4 } };
+    const W* t = elev > 0.65f ? top : elev > 0.25f ? side : foot;
+    int n = elev > 0.65f ? 8 : 10;
+    float sum = 0; for (int i = 0; i < n; i++) sum += t[i].w;
+    float r = rng.f() * sum;
+    for (int i = 0; i < n; i++) { r -= t[i].w; if (r <= 0.0f) return t[i].kind; }
+    return t[n - 1].kind;
+}
+
+// A bommie: a rock mound crusted in coralline algae, completely covered in coral
+static void AddBommie(MeshBuilder& mb, Rng& rng, const GroundSampler& gs, float cx, float cz, float h0, float S,
+                      std::vector<Obstacle>* obs) {
+    const float maxY = -0.8f;
+    float R = S * rng.r(0.75f, 1.0f);
+    float H = fminf(R * rng.r(0.45f, 0.7f), (maxY - h0) * 0.6f);      // a rounded mound (flatter only where it's shallow)
+    if (H < 0.2f) H = 0.2f;
+    float gy = gs.at(cx, cz) - 0.3f;
+    Vector3 c = { cx, gy, cz };
+    float seed = rng.r(0, 100);
+    auto shape = [&](float e, float th) {          // radius multiplier of the mound in this direction
+        return 1.0f + 0.28f * (Fbm2(cosf(th) * 1.8f + seed, sinf(th) * 1.8f + e * 1.5f, 3) - 0.5f) * 2.0f
+                    + 0.08f * (Noise2(th * 4.0f + seed, e * 6.0f) - 0.5f);
+    };
+    auto surf = [&](float e, float th) {
+        float k = shape(e, th);
+        return vadd(c, { cosf(e) * cosf(th) * R * k, sinf(e) * H * k + 0.0f, cosf(e) * sinf(th) * R * k });
+    };
+    // the rock: coralline crust (dusky purple and pink) blending into olive turf and dark crevices, colour per corner
+    auto rockCol = [&](Vector3 p) {
+        float m = Fbm2(p.x * 0.9f + seed, p.z * 0.9f + p.y * 1.1f, 4), f = Noise2(p.x * 3.1f - seed, p.z * 3.1f + p.y * 2.7f);
+        Vector3 purple = { 0.38f, 0.30f, 0.40f }, pink = { 0.54f, 0.38f, 0.45f }, turf = { 0.34f, 0.36f, 0.22f }, dark = { 0.22f, 0.20f, 0.22f };
+        Vector3 col = Mix3(purple, pink, SmoothStepF(0.35f, 0.6f, m));
+        col = Mix3(col, turf, SmoothStepF(0.55f, 0.75f, m) * 0.85f);
+        col = Mix3(col, dark, SmoothStepF(0.65f, 0.9f, f) * 0.6f);
+        return ToColor(Vector3Scale(col, 0.9f + 0.2f * f));
+    };
+    int RI = std::max(5, DetCount(11)), SL = std::max(14, DetCount(36));
+    for (int k = 0; k < RI; k++)
+        for (int s = 0; s < SL; s++) {
+            float e0 = (float)k / RI * PI * 0.5f, e1 = (float)(k + 1) / RI * PI * 0.5f, t0 = 2.0f * PI * s / SL, t1 = 2.0f * PI * (s + 1) / SL;
+            Vector3 a = surf(e0, t0), b = surf(e0, t1), d = surf(e1, t0), f = surf(e1, t1);
+            Vector3 mid = vmul(vadd(vadd(a, b), vadd(d, f)), 0.25f);
+            Vector3 out = vsub(mid, c);
+            mb.tri(a, d, f, rockCol(a), rockCol(d), rockCol(f), out);
+            mb.tri(a, f, b, rockCol(a), rockCol(f), rockCol(b), out);
+        }
+    // corals all over it, biggest first so the small ones fill the gaps
+    struct Placed { Vector3 p; float r; };
+    std::vector<Placed> placed;
+    int want = std::max(8, DetCount(10.0f + 4.5f * S));
+    float topY = gy + H;
+    for (int tries = 0; tries < want * 4 && (int)placed.size() < want; tries++) {
+        float frac = (float)placed.size() / want;
+        float sz = S * Lerp(0.62f, 0.22f, frac) * rng.r(0.75f, 1.2f);
+        float e = rng.f() < 0.6f ? rng.r(0.55f, 1.5f) : rng.r(0.0f, 0.7f), th = rng.r(0, 2.0f * PI);
+        Vector3 p = surf(e, th);
+        bool clash = false;
+        for (const Placed& q : placed) if (Vector3Distance(q.p, p) < (q.r + sz * 0.45f) * 0.62f) { clash = true; break; }   // (corals crowd and overlap)
+        if (clash) continue;
+        int kind = PickReefKind(rng, e / 1.45f);
+        if (p.y > maxY - 0.3f) continue;
+        float h = AddReefCoral(mb, rng, kind, vmad(p, UP, -0.05f), sz, maxY);
+        placed.push_back({ p, sz * 0.5f });
+        topY = fmaxf(topY, fminf(p.y + h, maxY));
+    }
+    // then a carpet of small corals into every gap that's left, so hardly any bare rock shows
+    static const int carpetKinds[6] = { RK_DIGITATE, RK_POCILLO, RK_BRAIN, RK_ALGAE, RK_PORITES, RK_BUSH };
+    int carpet = DetCount(18.0f + 6.0f * S);
+    for (int tries = 0, done = 0; tries < carpet * 3 && done < carpet; tries++) {
+        float e = rng.r(0.15f, 1.5f), th = rng.r(0, 2.0f * PI);
+        Vector3 p = surf(e, th);
+        float sz = S * rng.r(0.09f, 0.17f);
+        bool clash = false;
+        for (const Placed& q : placed) if (Vector3Distance(q.p, p) < (q.r + sz * 0.45f) * 0.55f) { clash = true; break; }
+        if (clash || p.y > maxY - 0.2f) continue;
+        AddReefCoral(mb, rng, carpetKinds[rng.i(0, 5)], vmad(p, UP, -0.04f), sz, maxY);
+        placed.push_back({ p, sz * 0.5f });
+        done++;
+    }
+    // around the foot: a ring of corals, soft corals and clams on the sand, and coral rubble
+    int ring = std::max(4, DetCount(5.0f + 1.5f * S));
+    for (int i = 0; i < ring; i++) {
+        float th = rng.r(0, 6.28f), rr = R * rng.r(1.0f, 1.6f);
+        float x = cx + cosf(th) * rr, z = cz + sinf(th) * rr;
+        Vector3 p = { x, gs.at(x, z) - 0.05f, z };
+        float sz = S * rng.r(0.15f, 0.35f);
+        AddReefCoral(mb, rng, PickReefKind(rng, 0.0f), p, sz, maxY);
+    }
+    int rubble = DetCount(14.0f + 4.0f * S);
+    for (int i = 0; i < rubble; i++) {
+        float th = rng.r(0, 6.28f), rr = R * rng.r(0.9f, 2.0f);
+        float x = cx + cosf(th) * rr, z = cz + sinf(th) * rr;
+        float s = rng.r(0.05f, 0.2f);
+        Color rc = ToColor(Mix3({ 0.88f, 0.85f, 0.78f }, { 0.62f, 0.58f, 0.55f }, rng.f()));
+        AddBlob(mb, rng, { x, gs.at(x, z) - 0.02f, z }, { s, s * 0.5f, s * rng.r(0.5f, 1.5f) }, 1, 4, rc, 0.3f, 0.1f);
+    }
+    if (obs) obs->push_back({ cx, cz, R * 1.15f, topY });
+}
+
 static void FillSeabedChunk(MeshBuilder& mb, int loc, const GroundSampler& gs, int cx, int cz, bool far, float minSize, std::vector<Obstacle>* obs) {
     float x0 = cx * CHUNK, z0 = cz * CHUNK;
     if (loc == 1) {   // Monterey: kelp forests on the shelf (4-35 m) and scattered giants in the canyon, all capped at 25 m below the surface
@@ -2995,7 +3534,7 @@ static void FillSeabedChunk(MeshBuilder& mb, int loc, const GroundSampler& gs, i
             if (S < 0.35f || (far && 2.5f * S < minSize)) continue;
             Rng ir(seed);
             if (far) FarCoralCluster(mb, ir, gs, x, z, S);
-            else     AddCoralCluster(mb, ir, gs, x, z, h, S, obs);
+            else     AddBommie(mb, ir, gs, x, z, h, S, obs);
         }
     Rng sr(HashCell(cx, cz) ^ 0x6F66u);
     for (int k = 0; k < 14; k++) {   // single corals scattered over the sand
@@ -3005,23 +3544,17 @@ static void FillSeabedChunk(MeshBuilder& mb, int loc, const GroundSampler& gs, i
         float h = gs.at(x, z) - 0.1f;
         if (h > -2.0f || roll > 0.15f + 0.5f * ReefCoralDensity(x, z)) continue;
         Rng ir(seed);
-        Color c = CoralColor(ir);
         float room = -0.8f - h;
-        if (t < 0.45f) {
-            float r = fminf(Lerp(0.2f, 0.45f, sz) * CORAL_SCALE, room);
-            if (far) { if (2.0f * r >= minSize) FarLump(mb, { x, h, z }, r, 0.8f * r, c); }
-            else { AddDomeCoral(mb, ir, { x, h, z }, r, c); if (obs) obs->push_back({ x, z, r, h + 0.8f * r }); }
-        } else if (t < 0.75f) {
-            float len = fminf(Lerp(0.25f, 0.4f, sz) * CORAL_SCALE, room / 2.5f);
-            if (far) { if (2.5f * len >= minSize) FarSpire(mb, { x, h, z }, 2.5f * len, 0.7f * len, c); }
-            else {
-                AddBranch(mb, ir, { x, h - 0.05f, z }, UP, len, 0.06f * CORAL_SCALE, 2, c, Shade(c, 1.25f), -0.8f);
-                if (obs) obs->push_back({ x, z, len * 1.2f, fminf(h + 2.5f * len, -0.8f) });
-            }
+        float S = fminf(Lerp(0.6f, 1.6f, sz) * 1.6f, room);
+        if (S < 0.3f) continue;
+        static const int sandKinds[8] = { RK_PORITES, RK_BRAIN, RK_POCILLO, RK_BUSH, RK_FINGER, RK_ANEMONE, RK_CLAM, RK_MUSHROOM };
+        int kind = sandKinds[(int)(t * 8.0f) % 8];
+        if (far) {
+            Color c = ToColor(ReefColor(ir, kind == RK_POCILLO ? RF_POCILLO : kind == RK_BUSH ? RF_ACRO : kind == RK_FINGER ? RF_SOFT : RF_MASSIVE));
+            if (S * 0.8f >= minSize) FarLump(mb, { x, h, z }, 0.4f * S, 0.45f * S, c);
         } else {
-            float S = fminf(Lerp(0.4f, 0.7f, sz) * CORAL_SCALE, room);
-            if (far) { if (S >= minSize) FarLump(mb, { x, h, z }, 0.5f * S, S, c); }
-            else { AddTubeCoral(mb, ir, { x, h, z }, S, c, -0.8f); if (obs) obs->push_back({ x, z, 0.5f * S, h + S }); }
+            float hh = AddReefCoral(mb, ir, kind, { x, h, z }, S, -0.8f);
+            if (obs && hh > 0.3f) obs->push_back({ x, z, S * 0.4f, h + hh });
         }
     }
     if (!far) {                      // seagrass meadows (too fine to see from far away; the sand there is tinted green)
@@ -3058,11 +3591,13 @@ static void FillSeabedChunk(MeshBuilder& mb, int loc, const GroundSampler& gs, i
         else     AddSargassum(mb, ir, base, height);
     }
 }
-static CoralChunk BuildSeabedChunk(int loc, const GroundSampler& gs, int cx, int cz) {
+static CoralChunk BuildSeabedChunk(int loc, const GroundSampler& gs, int cx, int cz, int level = 0) {
     CoralChunk ch = {};
-    ch.cx = cx; ch.cz = cz;
+    ch.cx = cx; ch.cz = cz; ch.level = level;
     MeshBuilder mb;
+    g_coralDetScale = level == 0 ? 1.0f : 0.45f;     // (the same corals in the same places either way, just fewer tips and tentacles)
     FillSeabedChunk(mb, loc, gs, cx, cz, false, 0.0f, &ch.obs);
+    g_coralDetScale = 1.0f;
     if (!mb.empty()) ch.mesh = mb.build();
     return ch;
 }
@@ -3082,6 +3617,18 @@ static void UpdateCoralChunks(World& w, int maxBuild) {
             w.chunks.pop_back();
         } else i++;
     }
+    if (w.loc == 0) {   // reef coral: full detail in the 3 x 3 squares around you, lighter beyond (with some slack)
+        int rebuilt = 0;
+        for (CoralChunk& c : w.chunks) {
+            int cheb = std::max(abs(c.cx - ccx), abs(c.cz - ccz));
+            int want = cheb <= 1 ? 0 : cheb >= 3 ? 1 : c.level;
+            if (want != c.level && rebuilt < maxBuild) {
+                if (c.mesh.vertexCount > 0) UnloadMesh(c.mesh);
+                c = BuildSeabedChunk(w.loc, w.ground, c.cx, c.cz, want);
+                rebuilt++;
+            }
+        }
+    }
     int R = ChunkRange(w.loc);
     float lim = (R + 0.5f) * (R + 0.5f);
     for (int built = 0; built < maxBuild; built++) {
@@ -3093,7 +3640,8 @@ static void UpdateCoralChunks(World& w, int maxBuild) {
                 best = d2; bx = ccx + dx; bz = ccz + dz;
             }
         if (best > 1e8f) break;
-        w.chunks.push_back(BuildSeabedChunk(w.loc, w.ground, bx, bz));
+        int lvl = (w.loc == 0 && std::max(abs(bx - ccx), abs(bz - ccz)) > 1) ? 1 : 0;
+        w.chunks.push_back(BuildSeabedChunk(w.loc, w.ground, bx, bz, lvl));
     }
 }
 
@@ -3894,55 +4442,205 @@ static void UpdatePollution(World& w, float dt) {
 //  penguins: real penguins only live in the southern hemisphere. The orcas are real visitors to these waters.)
 // =====================================================================
 static const Vector3 ISLET_POS = { -450.0f, 0.0f, 650.0f };       // ahead and to the right when you arrive
-static float IsletRadius(float y, float a) {                     // the rock's outline at height y, direction a
+// The rock under the lighthouse, below the waterline, built the way a real skerry looks:
+//  - a wave-cut platform just under the surface (waves grind the rock flat there), strewn with boulders and kelp
+//  - below it, cliffs broken into ledges (benches) and walls, split by vertical gullies and cracked into blocks
+//    along joints - like the dolerite cliffs of Svalbard
+//  - the slope gets less steep the deeper it goes, and ends in a fan of fallen rock (talus) on the seabed
+//  - what grows on it changes with depth: barnacles and weed at the waterline, kelp and pink coralline crust in
+//    the light, white anemones and sponges further down, and grey ooze settling on every ledge in the deep
+static float IsletProfile(float D) {                              // radius (m) at depth D below the surface, before the rough detail
+    float r;
+    if (D < 4.0f)        r = 55.0f + 9.0f * SmoothStepF(0.0f, 3.0f, D);              // wave-cut platform
+    else if (D < 60.0f)  r = 64.0f + 0.30f * (D - 4.0f);
+    else if (D < 300.0f) r = 80.8f + 0.42f * (D - 60.0f);
+    else if (D < 2250.0f) r = 181.6f + 0.115f * (D - 300.0f);
+    else                 r = 405.9f + 0.85f * (D - 2250.0f);                         // the talus fan at the bottom
+    // terraces: the radius grows in steps (a wall, then a ledge), with taller steps deeper down
+    float P = D < 40.0f ? 7.0f : D < 400.0f ? 28.0f : 110.0f;
+    float k = D < 40.0f ? 0.30f : D < 400.0f ? 0.42f : 0.115f;
+    float f = D / P - floorf(D / P);
+    float stepf = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f);   // smootherstep: flat-ish, then a jump
+    return r + (stepf - f) * P * k * 0.9f;
+}
+static float IsletUnderRadius(float D, float a) {
+    float r = IsletProfile(D);
+    float ca = cosf(a), sa = sinf(a);
+    // buttresses and gullies: noise that changes slowly downward, so the features run vertically
+    float big = Fbm2(ca * 2.2f + D * 0.0018f + 3.0f, sa * 2.2f - D * 0.0011f, 4) - 0.5f;
+    float gully = 1.0f - fabsf(2.0f * Noise2(ca * 6.0f + 11.0f + D * 0.004f, sa * 6.0f - 4.0f) - 1.0f);   // ridged: sharp cuts
+    float amp = 4.0f + 0.045f * D;
+    r += big * amp * 2.2f - gully * gully * gully * amp * 0.9f;
+    // jointing: blocks a few metres across, each pushed in or out a little (gives the broken, blocky cliff faces)
+    float bw = 5.0f + D * 0.01f, bh = 3.0f + D * 0.01f;
+    int cells = std::max(12, (int)roundf(2.0f * PI * r / bw));
+    int iv = (int)floorf(D / bh);
+    float u = a / (2.0f * PI) * cells + Noise2(iv * 3.71f + 0.5f, 7.5f) * 3.0f;     // each row of blocks offset (like brickwork)
+    int iu = ((int)floorf(u) % cells + cells) % cells;
+    float h = Noise2(iu * 17.31f + 0.5f, iv * 9.13f + 0.5f);
+    r += (h - 0.5f) * (0.8f + 0.005f * D);
+    return fmaxf(r, 20.0f);
+}
+static float IsletAboveRadius(float y, float a) {
     float n = 1.0f + 0.12f * (Fbm2(cosf(a) * 2.0f + 7.0f, sinf(a) * 2.0f + y * 0.002f, 3) - 0.5f) * 2.0f;
-    float r = y > 0.0f ? Lerp(55.0f, 44.0f, SmoothStepF(0.0f, 16.0f, y)) : 55.0f + 0.42f * (-y);   // a steep seamount below
-    return r * n;
+    return Lerp(55.0f, 44.0f, SmoothStepF(0.0f, 16.0f, y)) * n;
+}
+static float IsletRadius(float y, float a) {                     // the rock's outline at height y, direction a
+    if (y >= 0.0f) return IsletAboveRadius(y, a);
+    float D = -y;                                                 // blend into the cliff above over the top few metres
+    return Lerp(IsletAboveRadius(0.0f, a), IsletUnderRadius(D, a), SmoothStepF(0.0f, 4.0f, D));
+}
+static Color IsletRockColor(Vector3 c, Vector3 n) {               // c: local position, n: face normal
+    float D = -c.y;
+    float k = 0.85f + 0.3f * Noise2(c.x * 0.2f + c.y * 0.1f, c.z * 0.2f);
+    float patch = Fbm2(c.x * 0.05f + c.y * 0.02f, c.z * 0.05f - c.y * 0.03f, 3);
+    if (c.y > 5.0f && n.y > 0.75f) return ToColor(Vector3Scale({ 0.93f, 0.95f, 0.98f }, 0.95f + 0.05f * k));   // snow
+    if (c.y > 1.5f) return ToColor(Vector3Scale({ 0.36f, 0.35f, 0.34f }, k));                                   // grey rock cliffs
+    if (c.y > -1.5f) {                                                                                           // the splash zone:
+        if (Noise2(c.x * 1.3f, c.z * 1.3f + c.y) > 0.62f) return ToColor(Vector3Scale({ 0.72f, 0.70f, 0.64f }, k));   // barnacles
+        if (c.y < -0.5f) return ToColor(Vector3Scale({ 0.22f, 0.20f, 0.12f }, k));                               // wrack weed
+        return ToColor(Vector3Scale({ 0.17f, 0.16f, 0.15f }, k));                                                // wet black rock
+    }
+    bool ledge = n.y > 0.5f;
+    if (D < 25.0f) {                                                     // in the light: pink coralline crust, weedy ledges
+        if (ledge) return ToColor(Vector3Scale(patch > 0.5f ? Vector3{ 0.25f, 0.24f, 0.13f } : Vector3{ 0.42f, 0.31f, 0.32f }, k));
+        float mottle = Noise2(c.x * 0.6f + c.y * 0.4f, c.z * 0.6f - c.y * 0.3f);       // crust in blotches, bare rock between
+        Vector3 pink = Vector3Lerp({ 0.44f, 0.31f, 0.34f }, { 0.34f, 0.27f, 0.29f }, mottle);
+        return ToColor(Vector3Scale(patch > 0.52f || mottle > 0.72f ? Vector3{ 0.24f, 0.22f, 0.21f } : pink, k));
+    }
+    if (D < 150.0f) {                                                    // twilight: grey rock with patches of sponge and crust
+        if (ledge) return ToColor(Vector3Scale(Vector3Lerp({ 0.34f, 0.32f, 0.29f }, { 0.44f, 0.42f, 0.38f }, SmoothStepF(25.0f, 150.0f, D)), k));
+        if (patch > 0.72f) return ToColor(Vector3Scale({ 0.62f, 0.46f, 0.30f }, k));    // orange encrusting sponge
+        if (patch < 0.26f) return ToColor(Vector3Scale({ 0.56f, 0.54f, 0.51f }, k));    // white crust
+        return ToColor(Vector3Scale(Vector3Lerp({ 0.33f, 0.31f, 0.29f }, { 0.27f, 0.26f, 0.26f }, patch), k));
+    }
+    // the deep: dark basalt, every ledge draped in pale grey ooze (more of it the deeper you go)
+    float ooze = SmoothStepF(0.3f, 0.7f, n.y + 0.15f * SmoothStepF(150.0f, 2000.0f, D));
+    Vector3 rock = Vector3Lerp({ 0.24f, 0.23f, 0.22f }, { 0.18f, 0.18f, 0.20f }, patch);
+    return ToColor(Vector3Scale(Vector3Lerp(rock, { 0.50f, 0.48f, 0.44f }, ooze), k));
+}
+// Arctic kelp (Laminaria / Alaria): a short stalk and one long, broad, ruffled blade that streams with the water
+static void AddArcticKelp(MeshBuilder& mb, Rng& rng, Vector3 base, Vector3 out) {
+    float stalk = rng.r(0.4f, 1.4f), L = rng.r(1.5f, 3.5f), W = rng.r(0.18f, 0.4f);
+    Vector3 dir = Vector3Normalize(Vector3Add(Vector3Scale(out, 0.35f), { rng.r(-0.2f, 0.2f), 1.0f, rng.r(-0.2f, 0.2f) }));
+    Vector3 top = Vector3Add(base, Vector3Scale(dir, stalk));
+    Color sc = { 95, 75, 30, 255 };
+    AddTube(mb, base, top, 0.035f, 0.025f, 3, WithTallSway(sc, 0.0f), WithTallSway(sc, 0.2f), sc, CAP_NONE);
+    Vector3 stream = Vector3Normalize(Vector3Add(dir, { rng.r(-0.6f, 0.6f), 0.15f, rng.r(-0.6f, 0.6f) }));
+    Vector3 side = Vector3Normalize(Vector3CrossProduct(stream, { 0.3f, 1.0f, 0.2f }));
+    Color bc = ToColor(Mix3({ 0.38f, 0.30f, 0.11f }, { 0.30f, 0.24f, 0.09f }, rng.f()));
+    const int S = 6;
+    Vector3 prevL = Vector3Add(top, Vector3Scale(side, -0.02f)), prevR = Vector3Add(top, Vector3Scale(side, 0.02f));
+    for (int s = 1; s <= S; s++) {
+        float t = (float)s / S;
+        float wdt = W * sinf(fminf(t * 1.3f, 1.0f) * PI * 0.5f) * (1.0f - 0.6f * t * t) * 0.5f;
+        Vector3 c = Vector3Add(top, Vector3Add(Vector3Scale(stream, L * t), { 0, -0.35f * L * t * t, 0 }));   // droops as it gets longer
+        float ruffle = 0.08f * sinf(t * 11.0f + rng.f() * 2.0f);
+        Vector3 l = Vector3Add(c, Vector3Add(Vector3Scale(side, -wdt), { 0, ruffle, 0 }));
+        Vector3 r = Vector3Add(c, Vector3Add(Vector3Scale(side, wdt), { 0, -ruffle, 0 }));
+        Color cc = WithTallSway(Shade(bc, 0.9f + 0.2f * t), 0.2f + 0.8f * t);
+        mb.tri(prevL, prevR, r, cc, UP); mb.tri(prevL, r, l, cc, UP);
+        prevL = l; prevR = r;
+    }
+}
+// Frilled anemone (Metridium): a white column with a fluffy crown of tentacles
+static void AddFrilledAnemone(MeshBuilder& mb, Rng& rng, Vector3 base, Vector3 out, float s) {
+    Vector3 dir = Vector3Normalize(Vector3Add(out, { 0, 1.2f, 0 }));
+    Vector3 top = Vector3Add(base, Vector3Scale(dir, 0.35f * s));
+    Color col = rng.f() < 0.75f ? Color{ 235, 232, 222, 255 } : Color{ 240, 170, 120, 255 };
+    AddTube(mb, base, top, 0.07f * s, 0.09f * s, 5, Shade(col, 0.8f), col, col, CAP_NONE);
+    AddBlob(mb, rng, Vector3Add(top, Vector3Scale(dir, 0.06f * s)), { 0.16f * s, 0.09f * s, 0.16f * s }, 2, 7, col, 0.35f, 0.15f);
 }
 static void BuildLighthouse(World& w) {
     const int A = BergShape::A;
-    std::vector<float> ly = { 14.0f, 9.0f, 4.0f, 1.0f, -2.0f, -12.0f, -40.0f, -120.0f, -300.0f, -700.0f, -1300.0f, -1900.0f, -2520.0f };
+    // ---- collision: the outline sampled every 48th of a turn at these heights (above the water as before) ----
+    std::vector<float> ly = { 14.0f, 9.0f, 4.0f, 1.0f };
+    for (float D = 0.5f; D < 2620.0f; D += D < 30.0f ? 2.0f : D < 300.0f ? 10.0f : 50.0f) ly.push_back(-D);
     BergShape& sh = w.isletShape;
     sh.levelY = ly; sh.R.assign(ly.size() * A, 0.0f); sh.pos = ISLET_POS; sh.top = 16.0f;
-    std::vector<Vector3> ring(ly.size() * A);
     for (size_t l = 0; l < ly.size(); l++)
-        for (int i = 0; i < A; i++) {
-            float a = 2.0f * PI * i / A, r = IsletRadius(ly[l], a);
-            float y = ly[l] + (l == 0 ? 2.0f * (Noise2(i * 0.7f, 3.0f) - 0.5f) : 0.0f);
-            ring[l * A + i] = { cosf(a) * r, y, sinf(a) * r };
-            sh.R[l * A + i] = r;
+        for (int i = 0; i < A; i++) sh.R[l * A + i] = IsletRadius(ly[l], 2.0f * PI * i / A);
+
+    // ---- the rock itself: finer rings (every half metre near the surface, wider apart deeper down) ----
+    const int AM = 144;
+    std::vector<float> my = { 14.0f, 9.0f, 4.0f, 1.0f, 0.3f };
+    for (float D = 0.4f; D < 2620.0f; D += D < 25.0f ? 0.6f : D < 120.0f ? 1.5f : D < 600.0f ? 4.0f : 12.0f) my.push_back(-D);
+    std::vector<Vector3> ring(my.size() * AM);
+    for (size_t l = 0; l < my.size(); l++)
+        for (int i = 0; i < AM; i++) {
+            float a = 2.0f * PI * i / AM, r = IsletRadius(my[l], a);
+            float y = my[l] + (l == 0 ? 2.0f * (Noise2(i * 0.35f, 3.0f) - 0.5f) : 0.0f);
+            ring[l * AM + i] = { cosf(a) * r, y, sinf(a) * r };
         }
     MeshBuilder mb;
-    auto rockCol = [&](Vector3 c, Vector3 n) {
-        float k = 0.85f + 0.3f * Noise2(c.x * 0.2f + c.y * 0.1f, c.z * 0.2f);
-        if (c.y > 5.0f && n.y > 0.75f) return ToColor(Vector3Scale({ 0.93f, 0.95f, 0.98f }, 0.95f + 0.05f * k));   // snow
-        if (c.y > 1.5f) return ToColor(Vector3Scale({ 0.36f, 0.35f, 0.34f }, k));                                   // grey rock cliffs
-        if (c.y > -1.5f) return ToColor(Vector3Scale({ 0.20f, 0.19f, 0.18f }, k));                                  // wet black rock
-        if (c.y > -40.0f) return ToColor(Vector3Scale({ 0.42f, 0.30f, 0.32f }, k));                                 // pink coralline crust
-        return ToColor(Vector3Scale({ 0.30f, 0.29f, 0.28f }, k));
-    };
-    Vector3 centre = { 0, -300, 0 };
-    for (size_t l = 0; l + 1 < ly.size(); l++)
-        for (int i = 0; i < A; i++) {
-            int j = (i + 1) % A;
-            Vector3 a = ring[l * A + i], b = ring[l * A + j], c = ring[(l + 1) * A + i], d = ring[(l + 1) * A + j];
+    for (size_t l = 0; l + 1 < my.size(); l++)
+        for (int i = 0; i < AM; i++) {
+            int j = (i + 1) % AM;
+            Vector3 a = ring[l * AM + i], b = ring[l * AM + j], c = ring[(l + 1) * AM + i], d = ring[(l + 1) * AM + j];
             Vector3 mid = Vector3Scale(Vector3Add(Vector3Add(a, b), Vector3Add(c, d)), 0.25f);
             Vector3 out = Vector3Subtract(mid, { 0, mid.y, 0 });
-            Vector3 n = Vector3Normalize(Vector3CrossProduct(Vector3Subtract(b, a), Vector3Subtract(c, a)));
-            if (Vector3DotProduct(n, out) < 0) n = Vector3Negate(n);
-            Color col = rockCol(mid, n);
-            mb.tri(a, b, d, col, out); mb.tri(a, d, c, col, out);
+            Vector3 n1 = Vector3Normalize(Vector3CrossProduct(Vector3Subtract(b, a), Vector3Subtract(d, a)));
+            if (Vector3DotProduct(n1, out) < 0) n1 = Vector3Negate(n1);
+            Vector3 n2 = Vector3Normalize(Vector3CrossProduct(Vector3Subtract(d, a), Vector3Subtract(c, a)));
+            if (Vector3DotProduct(n2, out) < 0) n2 = Vector3Negate(n2);
+            Color qc = IsletRockColor(mid, Vector3Normalize(Vector3Add(n1, n2)));   // one colour per quad: no zig-zag stripes
+            mb.tri(a, b, d, qc, out);
+            mb.tri(a, d, c, qc, out);
         }
     Vector3 cap = { 0, 16.0f, 0 };                                    // the top: a snowy dome of rock
-    for (int i = 0; i < A; i++) {
-        int j = (i + 1) % A;
+    for (int i = 0; i < AM; i++) {
+        int j = (i + 1) % AM;
         Vector3 a = ring[i], b = ring[j];
         Vector3 m1 = Vector3Lerp(cap, a, 0.55f), m2 = Vector3Lerp(cap, b, 0.55f);
         m1.y += 0.8f; m2.y += 0.8f;
-        mb.tri(cap, m1, m2, rockCol({ 0, 15, 0 }, UP), UP);
-        mb.tri(m1, a, b, rockCol(Vector3Lerp(m1, b, 0.5f), UP), UP); mb.tri(m1, b, m2, rockCol(Vector3Lerp(m1, b, 0.5f), UP), UP);
+        mb.tri(cap, m1, m2, IsletRockColor({ 0, 15, 0 }, UP), UP);
+        mb.tri(m1, a, b, IsletRockColor(Vector3Lerp(m1, b, 0.5f), UP), UP); mb.tri(m1, b, m2, IsletRockColor(Vector3Lerp(m1, b, 0.5f), UP), UP);
     }
-    (void)centre;
+
+    // ---- things lying on and growing from the rock ----
+    Rng rng(0x5ECA11u);
+    auto surfaceAt = [&](float D, float a, float inset) {             // a point on the rock face (local), and which way is out
+        float r = IsletRadius(-D, a) - inset;
+        return Vector3{ cosf(a) * r, -D, sinf(a) * r };
+    };
+    auto isLedge = [&](float D, float a) { return IsletUnderRadius(D + 1.0f, a) - IsletUnderRadius(D, a) > 0.9f; };   // steps outward below
+    Color boulderCols[3] = { { 70, 66, 62, 255 }, { 55, 53, 52, 255 }, { 88, 80, 72, 255 } };
+    // boulders: on the wave-cut platform, on ledges all the way down, and piled up in the talus at the bottom
+    for (int b = 0; b < 520; b++) {
+        float a = rng.r(0.0f, 2.0f * PI), D, s;
+        int zone = b < 120 ? 0 : b < 400 ? 1 : 2;
+        if (zone == 0)      { D = rng.r(2.5f, 5.0f); s = rng.r(0.6f, 2.2f); }
+        else if (zone == 1) { D = rng.r(6.0f, 2200.0f) * rng.f(); s = rng.r(0.8f, 3.0f) * (1.0f + D * 0.002f); if (!isLedge(D, a)) continue; }
+        else                { D = rng.r(2280.0f, 2470.0f); s = rng.r(3.0f, 9.0f); }
+        Vector3 p = surfaceAt(D, a, -s * 0.5f);
+        if (zone == 2) {                                              // resting on the seabed around the foot
+            float gx = ISLET_POS.x + p.x, gz = ISLET_POS.z + p.z;
+            p.y = fmaxf(p.y, FramHeight(gx, gz) + s * 0.3f);    // never buried in the mud
+        }
+        Color c = boulderCols[rng.i(0, 2)];
+        if (D > 150.0f) c = ColorLerp(c, { 150, 146, 135, 255 }, 0.45f);   // ooze-dusted
+        else if (D < 25.0f && rng.f() < 0.5f) c = { 140, 85, 95, 255 };     // coralline-covered
+        AddBlob(mb, rng, p, { s, s * rng.r(0.55f, 0.85f), s * rng.r(0.7f, 1.0f) }, 3, 7, c, 0.3f, 0.15f);
+    }
+    // kelp: thick on the shallow platform, thinning out to 25 m
+    for (int k = 0; k < 900; k++) {
+        float a = rng.r(0.0f, 2.0f * PI), D = 1.5f + 23.0f * powf(rng.f(), 1.6f);
+        if (D > 4.5f && !isLedge(D, a) && rng.f() < 0.7f) continue;
+        Vector3 p = surfaceAt(D, a, 0.15f);
+        AddArcticKelp(mb, rng, p, Vector3Normalize({ cosf(a), 0, sinf(a) }));
+    }
+    // frilled anemones on the walls of the twilight zone
+    for (int k = 0; k < 450; k++) {
+        float a = rng.r(0.0f, 2.0f * PI), D = rng.r(18.0f, 140.0f);
+        Vector3 p = surfaceAt(D, a, 0.1f);
+        AddFrilledAnemone(mb, rng, p, Vector3Normalize({ cosf(a), 0, sinf(a) }), rng.r(0.8f, 2.2f));
+    }
+    // green sea urchins grazing on the platform
+    for (int k = 0; k < 160; k++) {
+        float a = rng.r(0.0f, 2.0f * PI), D = rng.r(2.0f, 12.0f);
+        Vector3 p = surfaceAt(D, a, -0.05f);
+        AddBlob(mb, rng, p, { 0.07f, 0.05f, 0.07f }, 2, 6, { 70, 95, 45, 255 }, 0.5f, 0.2f, true);
+    }
     w.isletMesh = mb.build();
     // the lighthouse: a red-and-white striped tower, a gallery, the lantern, and a keeper's hut
     MeshBuilder tb;

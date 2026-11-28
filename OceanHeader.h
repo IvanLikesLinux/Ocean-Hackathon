@@ -256,7 +256,7 @@ struct Orca { Vector3 pos, vel; float phase, breath, seed; int pod; Vector3 slot
 // A penguin: standing on a floe (floe >= 0), on an iceberg (berg >= 0), or swimming (both -1)
 struct Penguin { int floe, berg; Vector3 at; float yaw, seed; bool walker; };
 
-struct CoralChunk { int cx, cz; Mesh mesh; std::vector<Obstacle> obs; };
+struct CoralChunk { int cx, cz; Mesh mesh; std::vector<Obstacle> obs; int level = 0; };   // level: 0 = full detail, 1 = lighter (reef, further out)
 
 struct FarTile {                   // low-detail seabed life for a 200 x 200 m square (see UpdateFarTiles)
     int tx, tz;
