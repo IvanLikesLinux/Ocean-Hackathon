@@ -37,4 +37,4 @@ Again, I am not signed developer, so MacOS still dosen't trust the file.
 
 # Credits: 
 Group Coder: Maxim Costev 
-Graphic Designed: Yaashini Sreenivasan
+Graphic Designer: Yaashini Sreenivasan
