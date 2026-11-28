@@ -10,6 +10,9 @@ harm.
 The user is given the ability to choose between three, real life, locations: The Great 
 Barrier Reef, Monterey's Canyon and the Fram Strait. They can manipulate the time of day,
 and the current year and observe what the effect is on the marine life. 
+## Data we are visualizing: 
+The amount of fish in the water, the state of the coral reefs in the water, the amount of 
+garbage and trash in the water, the visibility of the water, and the color of the water.
 # How to run the project: 
 This is not a website, it is an application for a desktop computer. To run it, you need
 either a computer running MacOS or a computer running Windows. 
