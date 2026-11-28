@@ -1,35 +1,9 @@
-#include <iostream>
-#include <cmath>
-#include <cstdint>
-#include <cstring>
-#include <cstdlib>
-#include <string>
-#include <vector>
-#include <functional>
-#include <algorithm>
-#include <unordered_set>
-#include <unordered_map>
-#include "raylib.h"
-#include "raymath.h"
-#include "rlgl.h"
-
-// ---- Build ----
-// Linux:
-//   g++ -std=c++17 -O2 OceanHackathon.cpp -o Trajectory $(pkg-config --cflags --libs raylib)
-// macOS: built as a double-clickable app on GitHub by .github/workflows/build-macos.yml
-
-enum Screen { SCREEN_START, SCREEN_LOCATIONS, SCREEN_CREDITS, SCREEN_LOADING, SCREEN_OCEAN };
-
 // =====================================================================
-//  CREDITS  (opened from the "Credits" circle on the location screen)
-//  Put the names in here. Add or remove lines freely: { "Role", "Name" },
+//  OceanHeader.cpp - all the functions (world building, simulation,
+//  shaders, drawing). Types are in OceanHeader.h; main() is in OceanMain.cpp.
 // =====================================================================
-static const char* CREDITS[][2] = {
-    { "Coder",           "[insert name]" },
-    { "Visual Designer", "[insert name]" },
-    // { "Built with help from", "Claude (Anthropic)" },   // uncomment if you want to credit AI help
-};
-static const int CREDIT_COUNT = sizeof(CREDITS) / sizeof(CREDITS[0]);
+#include "OceanHeader.h"
+
 
 // =====================================================================
 //  2D UI HELPERS (unchanged)
@@ -97,31 +71,12 @@ Rectangle CoverSource(Texture2D tex, int sw, int sh, float focusY) {
 //    Great Barrier Reef  Davies Reef, off Townsville (18.8 S)  UTC+10  sun 88.3 deg up, compass 220 deg (SW)  facing N
 //    Monterey Canyon     middle of Monterey Bay (36.8 N)       UTC-8   sun 33.0 deg up, compass 182 deg (S)   facing W, out to sea
 //    Fram Strait         HAUSGARTEN station HG-IV (79.07 N, 4.10 E), the deep gateway between Greenland and Svalbard
-//                        UTC+1 (Svalbard time)   sun 9.1 deg BELOW the horizon at noon, compass 173 deg (S)   facing W
-//                        (polar night: in late November the sun never rises this far north, noon is only a blue twilight)
+//                        set on 8 October 2026 (in late November it would be polar night here - no sun at all)
+//                        UTC+2 (Svalbard summer time)   sun 4.5 deg up at noon, compass 157 deg (SSE)   facing W
+//                        (a low golden sun from about 09:45 to 17:15, then night and northern lights)
 // =====================================================================
-struct OceanEnv {
-    const char* name;
-    float   sunAzimuth, sunElevation;   // degrees. azimuth 0 = straight ahead at spawn, + = to your left
-    Vector3 sunColor, skyZenith, skyHorizon;
-    float   cloudCover;                 // 0..1
-    float   fogDensity;                 // distance haze per metre (bigger = hazier horizon)
-    Vector3 waterDeep;                  // colour of the water column (what the seabed fades into)
-    Vector3 waterSurface;               // colour of light scattered at the surface
-    float   clarity;                    // metres. bigger = clearer water = seabed visible from deeper.
-                                        // Deep sites are exaggerated on purpose so the bottom stays visible.
-    Vector3 absorbRatio;                // how fast red/green/blue fade underwater (real water loses red first)
-    float   waveScale;                  // wave steepness multiplier (0 = flat calm)
-    float   waveLength;                 // wavelength multiplier (bigger = longer, slower swell)
-    float   waveDir;                    // degrees, main swell direction
-    float   foam;                       // whitecaps 0..1
-    float   sprayRate;                  // spray bursts per second off the wave crests
-    int     ambientKind;                // 0 = drifting sea mist, 1 = falling snow
-    int     ambientCount;
-    Color   planktonTint;               // particles suspended in the water
-};
 
-static const OceanEnv ENVS[3] = {
+const OceanEnv ENVS[3] = {
     {   // ---- Great Barrier Reef: shallow, clear, tropical. Lagoon floor ~13-23 m ----
         "Great Barrier Reef",
         -219.9f, 88.3f,                     // 12:00: almost straight overhead, slightly to the south-west
@@ -146,8 +101,8 @@ static const OceanEnv ENVS[3] = {
         // Measured here: the HG-IV lander sits at 2,452 m and the HG-IV moorings at ~2,480 m (AWI). Open water over
         // the warm West Spitsbergen Current, with the sea-ice edge of the East Greenland Current off to the west.
         "Fram Strait",
-        97.1f, -9.1f,                       // 12:00: below the horizon, due south (polar night)
-        { 1.00f, 0.80f, 0.60f }, { 0.20f, 0.30f, 0.52f }, { 0.55f, 0.62f, 0.75f },
+        112.7f, 4.5f,                       // 12:00: low in the south-south-east
+        { 1.00f, 0.82f, 0.62f }, { 0.30f, 0.45f, 0.70f }, { 0.86f, 0.80f, 0.78f },
         0.55f, 0.00016f,                    // a cloudy winter sky, a bit of sea smoke
         { 0.02f, 0.12f, 0.18f }, { 0.04f, 0.18f, 0.26f },
         2600.0f, { 3.2f, 1.0f, 0.75f },     // clear Atlantic Water (exaggerated so the deep floor stays visible)
@@ -156,18 +111,18 @@ static const OceanEnv ENVS[3] = {
     },
 };
 
-static const float AIR_TEMP[3]   = { 29.0f, 16.0f, -6.7f };    // °C, typical late-November air (Fram Strait: Ny-Ålesund's November normal)
+static const float AIR_TEMP[3]   = { 29.0f, 16.0f, -4.2f };    // °C, typical air for the date (Fram Strait: Ny-Ålesund's October normal)
 static const float FACING[3]     = { 0.0f, 270.0f, 270.0f };   // compass direction you face on arrival (0 = north). Fram Strait: west, toward the ice edge
 static const float START_HOUR[3] = { 12.0f, 12.0f, 12.0f };    // clock time when you arrive: noon everywhere
-// Where each place really is, for working out the sun's position at any time of day (on 22 November 2026)
+// Where each place really is, for working out the sun's position at any time of day (22 November 2026; Fram Strait 8 October)
 static const float SITE_LAT[3] = { -18.8f, 36.8f, 79.07f };       // degrees (+ = north). Fram Strait: HAUSGARTEN HG-IV
 static const float SITE_LON[3] = { 147.65f, -121.95f, 4.10f };    // degrees (+ = east)
-static const float SITE_TZ[3]  = { 10.0f, -8.0f, 1.0f };          // hours from UTC
-static const int   DAY_OF_YEAR = 326;                             // 22 November
+static const float SITE_TZ[3]  = { 10.0f, -8.0f, 2.0f };          // hours from UTC
+static const int   SITE_DAY[3] = { 326, 326, 281 };               // day of the year: 22 November; Fram Strait 8 October
 // The sun's height above the horizon and compass direction (0 = north, 90 = east) at a local clock time.
 // NOAA's solar-position approximation, plus the bending of light near the horizon.
 static void SolarPosition(int loc, float localHours, float& elevationDeg, float& compassDeg) {
-    float g = 2.0f * PI / 365.0f * (DAY_OF_YEAR - 1 + (localHours - 12.0f) / 24.0f);
+    float g = 2.0f * PI / 365.0f * (SITE_DAY[loc] - 1 + (localHours - 12.0f) / 24.0f);
     float eqTime = 229.18f * (0.000075f + 0.001868f * cosf(g) - 0.032077f * sinf(g) - 0.014615f * cosf(2 * g) - 0.040849f * sinf(2 * g));
     float decl = 0.006918f - 0.399912f * cosf(g) + 0.070257f * sinf(g) - 0.006758f * cosf(2 * g) + 0.000907f * sinf(2 * g)
                - 0.002697f * cosf(3 * g) + 0.00148f * sinf(3 * g);
@@ -177,6 +132,49 @@ static void SolarPosition(int loc, float localHours, float& elevationDeg, float&
     if (el > -2.0f) el += (1.02f / tanf((el + 10.3f / (el + 5.11f)) * DEG2RAD)) / 60.0f;   // refraction lifts it slightly
     elevationDeg = el;
     compassDeg = fmodf(atan2f(sinf(H), cosf(H) * sinf(lat) - tanf(decl) * cosf(lat)) * RAD2DEG + 180.0f + 360.0f, 360.0f);
+}
+
+static double SiteJD(int loc, double localHours) {                // Julian date (1 Jan 2026 00:00 UTC = 2461041.5)
+    return 2461041.5 + (SITE_DAY[loc] - 1) + (localHours - SITE_TZ[loc]) / 24.0;
+}
+static SkyBody EclipticToSky(double lon, double lat, double dist) {
+    const double e = 23.4397 * DEG2RAD;
+    return { atan2(sin(lon) * cos(e) - tan(lat) * sin(e), cos(lon)), asin(sin(lat) * cos(e) + cos(lat) * sin(e) * sin(lon)), dist };
+}
+static SkyBody MoonCoords(double d) {                             // d = days since J2000
+    double L = (218.316 + 13.176396 * d) * DEG2RAD, M = (134.963 + 13.064993 * d) * DEG2RAD, F = (93.272 + 13.229350 * d) * DEG2RAD;
+    return EclipticToSky(L + 6.289 * DEG2RAD * sin(M), 5.128 * DEG2RAD * sin(F), 385001.0 - 20905.0 * cos(M));
+}
+static SkyBody SunCoords(double d) {
+    double M = (357.5291 + 0.98560028 * d) * DEG2RAD;
+    double C = (1.9148 * sin(M) + 0.02 * sin(2 * M) + 0.0003 * sin(3 * M)) * DEG2RAD;
+    return EclipticToSky(M + C + 102.9372 * DEG2RAD + PI, 0.0, 149598000.0);
+}
+static double HourAngle(const SkyBody& b, double d, int loc) {    // radians; 0 = due south (or north), highest in the sky
+    double lst = (280.16 + 360.9856235 * d + SITE_LON[loc]) * DEG2RAD;
+    return lst - b.ra;
+}
+static MoonInfo MoonAt(int loc, double localHours) {
+    double d = SiteJD(loc, localHours) - 2451545.0, lat = SITE_LAT[loc] * DEG2RAD;
+    SkyBody m = MoonCoords(d), sn = SunCoords(d);
+    double H = HourAngle(m, d, loc);
+    double alt = asin(sin(lat) * sin(m.dec) + cos(lat) * cos(m.dec) * cos(H));
+    alt -= 0.95 * DEG2RAD * cos(alt);                               // parallax: the moon is close enough to sit a bit lower
+    double az = atan2(sin(H), cos(H) * sin(lat) - tan(m.dec) * cos(lat)) * RAD2DEG + 180.0;   // compass
+    MoonInfo mi;
+    mi.altitude = (float)(alt * RAD2DEG);
+    float waz = (float)((FACING[loc] - az) * DEG2RAD);
+    mi.dir = { cosf((float)alt) * sinf(waz), sinf((float)alt), cosf((float)alt) * cosf(waz) };
+    double phi = acos(sin(sn.dec) * sin(m.dec) + cos(sn.dec) * cos(m.dec) * cos(sn.ra - m.ra));
+    double inc = atan2(sn.dist * sin(phi), m.dist - sn.dist * cos(phi));
+    double ang = atan2(cos(sn.dec) * sin(sn.ra - m.ra), sin(sn.dec) * cos(m.dec) - cos(sn.dec) * sin(m.dec) * cos(sn.ra - m.ra));
+    mi.illum = (float)((1.0 + cos(inc)) * 0.5);
+    mi.phase = (float)(0.5 + 0.5 * inc * (ang < 0 ? -1.0 : 1.0) / PI);
+    return mi;
+}
+static const char* MoonPhaseName(float ph) {
+    const char* n[8] = { "new moon", "waxing crescent", "first quarter", "waxing gibbous", "full moon", "waning gibbous", "last quarter", "waning crescent" };
+    return n[(int)floorf(fmodf(ph * 8.0f + 0.5f, 8.0f))];
 }
 static Vector3 SunDirection(const OceanEnv& e) {
     float az = e.sunAzimuth * DEG2RAD, el = e.sunElevation * DEG2RAD;
@@ -214,15 +212,6 @@ static float SmoothStepF(float e0, float e1, float x) {
     return t * t * (3 - 2 * t);
 }
 
-// Small deterministic random generator (same chunk -> same coral every time)
-struct Rng {
-    uint32_t s;
-    explicit Rng(uint32_t seed) : s(seed * 2654435761u + 0x9E3779B9u) { if (s == 0) s = 1; for (int i = 0; i < 4; i++) next(); }
-    uint32_t next() { s ^= s << 13; s ^= s >> 17; s ^= s << 5; return s; }
-    float f() { return (next() & 0xFFFFFF) / 16777216.0f; }
-    float r(float a, float b) { return a + (b - a) * f(); }
-    int   i(int a, int b) { return a + (int)(f() * (b - a + 1)); }     // inclusive
-};
 static uint32_t HashCell(int x, int z) { return (uint32_t)x * 73856093u ^ (uint32_t)z * 19349663u ^ 0x5bd1e995u; }
 
 // =====================================================================
@@ -230,8 +219,6 @@ static uint32_t HashCell(int x, int z) { return (uint32_t)x * 73856093u ^ (uint3
 // =====================================================================
 static const float TERRAIN_R = 8000.0f;   // terrain covers -R..R on both axes
 
-// ---- Great Barrier Reef islands ----
-struct ReefIsland { float x, z, r, peak; bool cay; };
 static const ReefIsland REEF_ISLANDS[] = {
     {  -250.0f,   400.0f, 120.0f,   7.0f, true  },   // small palm cay close to where you start
     { -1900.0f,   900.0f, 650.0f, 210.0f, false },   // hilly, forested continental islands
@@ -418,8 +405,6 @@ static Color TerrainColor(int loc, float x, float z, float h, float ny) {
 // =====================================================================
 //  WAVES (same Gerstner formula on the CPU and in the shader)
 // =====================================================================
-struct OceanWave { float dx, dz, steep, length; };
-static const int WAVE_COUNT = 12;
 
 // A small wave "spectrum": long swell running with the wind, plus shorter chop that is
 // smaller and scattered over more directions - the mix you see on real open water.
@@ -456,7 +441,7 @@ static Vector3 Gerstner(const OceanWave* w, float x, float z, float t, Vector3* 
 // =====================================================================
 //  SHADERS (embedded, GLSL 330)
 // =====================================================================
-static const char* GLSL_COMMON = R"(
+const char* GLSL_COMMON = R"(
 uniform vec3  sunDir;
 uniform vec3  sunColor;
 uniform vec3  skyZenith;
@@ -469,7 +454,14 @@ uniform vec3  waterDeep;
 uniform vec3  absorb;      // per-channel light loss per metre of water
 uniform float camUnder;    // 1 when the camera is below the water surface
 uniform float daylight;    // 1 = day, 0 = night (from the time of day)
-uniform float aurora;      // northern lights (Fram Strait in the polar night)
+uniform float aurora;      // northern lights (Fram Strait, at night)
+uniform vec3  moonDir;     // where the moon is
+uniform float moonOn;      // 1 = above the horizon
+uniform float moonIllum;   // how much of it is lit (0 new .. 1 full)
+uniform float moonSouth;   // 1 = southern hemisphere, where the moon looks upside down
+#ifdef MOON_PHOTO
+uniform sampler2D moonTex; // photo of the full moon
+#endif
 uniform float beaconOn;    // the lighthouse (Fram Strait)
 uniform vec3  beaconPos;   // its lamp
 uniform vec3  beaconDir;   // one of its two beams (the other points the opposite way)
@@ -509,6 +501,32 @@ vec3 skyBase(vec3 dir) {
 }
 vec3 skyColor(vec3 dir, bool sunDisk) {
     vec3 col = skyBase(dir);
+    float moonOff = acos(clamp(dot(dir, moonDir), -1.0, 1.0)), moonDiscMask = 0.0;
+    if (moonOn > 0.0) {                        // the moon: NASA's full-moon photo on a disc
+        const float R = 0.028;                 // angular radius (about 6x the real size, so you can see the craters)
+        float c = dot(dir, moonDir);
+        float off = moonOff;
+        col += vec3(0.55, 0.62, 0.78) * moonOn * moonIllum * (0.06 * exp(-max(off - R, 0.0) * 40.0) + 0.02 * exp(-off * 8.0)) * (1.0 - daylight * 0.8);
+        if (off < R * 1.1) {
+            vec3 o = dir - moonDir * c;
+            float r = length(o) / sin(R);
+            if (r < 1.0) {
+                // picture axes: "up" points toward the top of the sky; flipped in the southern hemisphere
+                vec3 side = cross(moonDir, vec3(0.0, 1.0, 0.0));
+                side = dot(side, side) < 1e-4 ? vec3(1.0, 0.0, 0.0) : normalize(side);
+                vec3 up = cross(side, moonDir);
+                vec2 p = vec2(dot(o, side), dot(o, up)) / sin(R);
+                if (moonSouth > 0.5) p = -p;
+#ifdef MOON_PHOTO
+                vec3 mc = vec3(texture(moonTex, vec2(p.x, -p.y) * 0.5 + 0.5).r) * vec3(1.02, 1.0, 0.97) * 1.12;
+#else
+                vec3 mc = vec3(0.92, 0.91, 0.88);    // reflections only need a plain disc
+#endif
+                moonDiscMask = smoothstep(1.0, 0.97, r) * moonOn;
+                col = mix(col, mc * mix(1.0, 0.45, daylight) + col * daylight * 0.5, moonDiscMask);
+            }
+        }
+    }
     if (aurora > 0.0 && dir.y > 0.0) {         // northern lights: slow green curtains with fine vertical rays (behind the clouds)
         vec2 p = dir.xz / (dir.y + 0.25);
         for (int k = 0; k < 2; k++) {
@@ -528,7 +546,9 @@ vec3 skyColor(vec3 dir, bool sunDisk) {
         float c = smoothstep(th, th + 0.18, n) * smoothstep(0.0, 0.12, dir.y);
         float sd = max(dot(dir, sunDir), 0.0);
         vec3 cloudCol = (mix(vec3(1.0), sunColor, 0.3) * (0.82 + 0.25*pow(sd, 4.0)) - 0.12*vec3(n)) * mix(0.05, 1.0, daylight);   // dark at night
-        col = mix(col, cloudCol, c*0.9);
+        // moonlit clouds: silver near the moon, which still glows through the thinner ones
+        cloudCol += vec3(0.50, 0.55, 0.65) * moonOn * moonIllum * (0.05 + 0.6 * exp(-moonOff * 18.0)) * (1.0 - daylight);
+        col = mix(col, cloudCol, c * mix(0.9, 0.45, moonDiscMask));
     }
     if (sunDisk) col += sunColor * smoothstep(0.99955, 0.99975, dot(dir, sunDir)) * 6.0;
     return col;
@@ -562,7 +582,7 @@ float underFrac(float yf) {
 }
 )";
 
-static const char* GLSL_GERSTNER = R"(
+const char* GLSL_GERSTNER = R"(
 uniform vec4 waves[12];   // xy = direction, z = steepness, w = wavelength
 // 'lod' = size (m) of one triangle (vertex shader) or one pixel (fragment shader) at this spot.
 // Waves too short to be drawn properly at that size fade out - this is what stops the shimmering.
@@ -587,7 +607,7 @@ vec3 gerstner(vec2 p, float lod, out vec3 n, out float jac) {
 )";
 
 // Water depth near the reef islands, baked into a texture (used for shoreline foam and turquoise shallows)
-static const char* GLSL_SHORE = R"(
+const char* GLSL_SHORE = R"(
 uniform sampler2D texture0;
 uniform float hasShoreMap;
 uniform float shoreExtent;
@@ -600,7 +620,7 @@ float shoreDepth(vec2 xz) {
 )";
 
 // The patch of water around you that reacts to you (see RippleSim), as a height texture
-static const char* GLSL_RIPPLE = R"(
+const char* GLSL_RIPPLE = R"(
 uniform sampler2D texture1;
 uniform vec2  rippleOrigin;   // world xz of the patch corner
 uniform float rippleSpan;     // patch size in metres
@@ -612,13 +632,13 @@ float rippleH(vec2 xz) {
 )";
 
 // ---- Sky dome ----
-static const char* SKY_VS = R"(
+const char* SKY_VS = R"(
 in vec3 vertexPosition;
 uniform mat4 mvp;
 out vec3 vDir;
 void main() { vDir = vertexPosition; gl_Position = mvp * vec4(vertexPosition, 1.0); }
 )";
-static const char* SKY_FS = R"(
+const char* SKY_FS = R"(
 in vec3 vDir;
 out vec4 finalColor;
 void main() {
@@ -640,7 +660,7 @@ void main() {
 )";
 
 // ---- Terrain, coral, plants, animals, ice (lit, with underwater absorption + caustics) ----
-static const char* WORLD_VS = R"(
+const char* WORLD_VS = R"(
 in vec3 vertexPosition;
 in vec3 vertexNormal;
 in vec4 vertexColor;
@@ -675,7 +695,7 @@ void main() {
 )";
 // Same as WORLD_VS, but for drawing every fish of one species in a single call (GPU instancing).
 // Each fish's matrix also carries its tail-beat phase and swing in two otherwise unused slots.
-static const char* WORLD_VS_INSTANCED = R"(
+const char* WORLD_VS_INSTANCED = R"(
 in vec3 vertexPosition;
 in vec3 vertexNormal;
 in vec4 vertexColor;
@@ -698,7 +718,7 @@ void main() {
     gl_Position = mvp * wp;
 }
 )";
-static const char* WORLD_FS = R"(
+const char* WORLD_FS = R"(
 in vec3 vPos;
 in vec3 vNormal;
 in vec4 vColor;
@@ -786,7 +806,7 @@ void main() {
 )";
 
 // ---- Water surface ----
-static const char* WATER_VS = R"(
+const char* WATER_VS = R"(
 in vec3 vertexPosition;
 uniform mat4 mvp;
 uniform mat4 matModel;
@@ -796,7 +816,7 @@ out vec3 vPos;
 out vec2 vXZ;
 out float vHeight;
 )";   // + GLSL_GERSTNER + GLSL_SHORE + GLSL_RIPPLE + WATER_VS_MAIN
-static const char* WATER_VS_MAIN = R"(
+const char* WATER_VS_MAIN = R"(
 void main() {
     vec3 wp = (matModel * vec4(vertexPosition, 1.0)).xyz;
     vec3 n; float jac;
@@ -813,7 +833,7 @@ void main() {
     gl_Position = mvp * vec4(vertexPosition + d, 1.0);   // model matrix is a pure translation
 }
 )";
-static const char* WATER_FS = R"(
+const char* WATER_FS = R"(
 in vec3 vPos;
 in vec2 vXZ;
 in float vHeight;
@@ -949,7 +969,353 @@ void main() {
 }
 )";
 
-static Shader LoadShaderParts(std::initializer_list<const char*> vs, std::initializer_list<const char*> fs, const char* name) {
+// The moon photo, 128 x 128 greyscale pixels (MOON_TEX_SIZE is in OceanHeader.h)
+const unsigned char MOON_PIXELS[MOON_TEX_SIZE * MOON_TEX_SIZE] = {
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,
+    1,0,0,0,0,1,5,10,18,34,43,43,55,57,61,68,69,63,59,60,51,42,44,32,16,4,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,0,0,0,0,9,20,40,53,67,75,72,72,80,83,87,89,93,94,91,
+    95,97,102,96,102,97,99,94,79,70,56,40,31,17,8,1,0,0,0,1,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,1,1,0,0,0,6,18,31,50,69,80,88,95,96,93,92,98,101,93,96,98,102,98,110,101,101,113,112,108,111,110,97,92,96,100,90,78,67,54,37,
+    26,15,6,0,0,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,5,23,45,66,81,84,
+    87,93,91,95,101,98,93,95,100,102,106,107,107,107,110,113,107,108,120,121,123,117,114,112,106,105,109,99,96,89,83,79,70,68,64,56,33,7,0,0,0,1,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,2,21,39,61,86,94,95,101,92,105,108,104,102,102,105,108,105,108,116,116,108,109,111,116,115,
+    124,129,128,133,134,125,127,128,123,122,120,113,117,112,106,98,98,93,86,95,99,72,55,28,6,0,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,1,0,0,4,28,54,66,75,90,99,100,106,99,105,111,104,108,110,113,118,115,117,120,121,122,115,117,123,127,125,130,133,135,133,132,137,136,133,127,126,125,124,115,114,131,120,
+    112,108,106,96,91,91,83,79,71,41,10,0,0,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,10,34,57,84,90,87,94,104,114,114,111,124,120,
+    117,121,122,122,123,124,121,123,121,124,129,126,128,136,137,133,133,130,132,135,138,138,139,141,142,140,139,140,132,114,112,123,127,115,111,117,112,105,97,100,99,91,82,54,12,0,0,1,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,0,6,33,69,84,93,95,97,107,128,122,120,122,134,130,121,126,129,122,122,127,129,128,125,124,127,126,132,135,137,136,133,
+    130,129,128,128,132,133,138,138,136,137,138,131,140,139,137,131,128,126,119,116,117,117,120,115,107,108,97,99,86,50,10,0,0,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,
+    24,64,75,86,94,100,104,106,118,131,129,131,135,136,137,138,133,131,126,128,131,147,139,130,132,130,134,134,135,132,129,127,120,118,117,122,126,126,131,136,144,140,145,145,140,134,134,130,
+    130,120,117,123,122,123,125,126,114,112,117,108,100,105,82,45,4,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,14,46,75,82,89,98,98,108,113,118,125,124,130,140,144,150,137,132,
+    130,136,141,133,134,135,142,138,136,134,139,136,130,122,117,118,115,111,113,112,114,122,131,136,144,149,149,146,143,141,141,139,141,130,119,121,121,112,109,124,127,96,107,112,106,113,106,90,
+    68,26,0,0,3,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,2,0,1,34,67,82,90,98,120,114,116,121,127,129,127,124,132,133,133,137,137,136,136,138,132,133,132,135,139,140,134,135,126,124,127,123,121,120,
+    120,119,119,118,119,122,138,143,147,151,151,147,147,153,158,149,153,154,144,134,126,124,119,117,122,121,111,109,115,113,116,111,101,90,58,11,0,1,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,14,56,79,81,93,
+    95,106,112,121,124,121,130,128,124,128,130,133,133,143,138,136,138,136,138,135,138,134,129,128,131,135,126,124,128,126,123,125,122,121,124,126,130,129,129,148,153,147,154,164,156,150,151,153,
+    148,157,156,139,136,140,139,135,124,125,133,124,122,116,109,116,106,96,95,85,29,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2,0,1,34,72,80,84,94,99,103,109,118,119,117,123,121,125,130,124,127,137,133,126,125,129,
+    131,143,139,139,137,139,135,130,131,133,133,130,128,128,130,134,129,128,129,136,146,136,134,147,159,152,155,159,161,156,155,152,155,154,155,150,145,142,140,149,155,141,129,131,138,131,116,111,
+    106,99,92,92,95,50,2,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,2,0,5,43,83,93,106,100,101,107,112,116,122,120,121,126,117,119,126,126,134,126,110,113,118,127,126,126,134,138,135,142,139,136,134,131,128,132,137,140,147,137,
+    136,140,137,147,149,137,138,150,164,151,152,157,156,151,153,150,152,153,152,154,155,147,135,134,146,149,145,138,140,136,123,124,114,104,103,99,95,95,63,11,0,1,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,14,55,80,90,102,108,104,109,111,
+    116,125,128,125,131,121,112,111,115,117,123,114,108,115,124,131,130,129,133,136,136,139,134,139,139,136,135,169,174,160,153,146,143,150,154,155,150,144,136,144,159,152,145,147,149,151,152,147,
+    149,151,150,166,166,158,154,143,145,144,151,144,147,151,139,133,125,115,112,111,104,96,93,74,24,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,29,69,80,89,97,102,109,113,111,114,120,121,128,120,110,110,115,118,115,115,118,115,117,120,126,135,
+    135,131,131,138,142,140,144,153,143,140,154,170,160,153,158,152,157,158,161,153,145,155,164,149,164,157,152,155,155,159,158,155,158,162,158,159,160,162,156,152,148,152,154,153,141,154,155,142,
+    134,125,125,125,117,111,110,97,88,37,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,1,0,28,72,76,89,104,103,108,116,113,111,117,117,115,106,105,113,115,116,120,115,122,132,139,137,141,146,151,148,129,124,146,151,140,151,162,152,150,153,155,160,156,158,160,
+    165,161,158,148,150,157,157,151,163,162,160,158,161,157,155,152,162,172,164,157,164,162,156,156,162,154,154,161,155,153,170,161,147,138,124,119,121,123,116,107,91,86,46,0,0,1,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,34,70,89,96,103,109,111,115,111,109,117,111,
+    113,109,110,110,116,114,115,120,127,140,143,146,144,149,151,166,172,149,142,154,164,156,146,146,147,152,154,160,157,153,160,176,183,178,175,156,146,146,148,156,174,173,166,160,160,149,148,156,
+    141,160,167,169,171,154,160,164,165,166,153,151,156,154,150,156,151,139,131,120,118,115,121,118,106,97,87,50,3,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,43,75,99,100,102,104,114,109,114,115,118,120,112,112,116,113,114,118,117,116,129,146,143,149,149,146,143,154,175,
+    176,174,172,164,163,166,160,149,153,162,166,157,159,180,195,173,170,172,167,166,167,156,154,157,167,160,153,158,158,149,138,129,129,144,173,177,171,166,170,176,168,170,163,160,156,158,163,156,
+    158,149,141,133,127,124,123,124,114,107,98,98,59,2,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    1,0,50,77,81,99,105,104,108,110,114,117,118,114,126,117,120,126,115,127,125,119,132,154,143,150,136,129,146,156,159,164,171,180,179,171,174,174,169,160,160,165,177,182,181,197,187,173,
+    176,181,177,166,162,155,145,145,157,150,140,159,165,158,152,134,130,135,153,166,163,178,178,178,173,173,171,166,166,162,159,161,156,155,146,137,137,137,132,122,123,115,110,105,95,53,1,1,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,40,77,74,91,103,106,110,117,120,126,114,121,123,126,123,
+    126,125,131,128,146,155,174,162,152,126,96,118,153,151,157,159,167,173,177,176,175,176,174,174,173,175,172,172,177,185,182,185,183,181,181,155,148,146,143,143,143,147,148,153,154,148,137,136,
+    133,133,141,150,145,149,175,189,177,172,181,175,171,166,160,166,160,166,166,152,140,145,138,141,138,129,113,113,94,103,50,0,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,36,81,71,90,107,110,112,116,125,116,107,108,110,120,135,131,127,139,130,131,147,148,155,149,156,137,130,158,159,150,156,173,
+    174,173,173,178,174,185,185,179,179,179,173,186,192,189,188,186,187,179,177,177,163,152,145,143,144,150,153,142,149,153,150,142,136,135,147,161,160,163,172,178,182,173,175,187,184,167,173,165,
+    162,167,160,155,157,155,150,126,136,130,115,124,110,109,108,47,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,31,
+    73,70,91,99,104,112,108,109,107,98,104,102,115,137,145,133,138,139,135,145,131,113,118,131,132,138,143,130,125,126,133,141,137,151,167,169,172,182,179,187,185,184,178,185,182,189,188,186,
+    188,190,184,181,179,173,150,138,138,155,146,133,143,156,164,146,146,141,146,169,179,177,181,182,183,178,184,180,184,178,179,176,165,161,146,141,151,146,139,131,125,125,130,122,122,105,104,102,
+    38,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,14,60,70,88,102,101,107,108,107,102,97,103,109,125,138,143,139,139,
+    140,137,144,134,108,104,124,136,129,132,126,123,127,128,131,132,131,143,170,177,174,175,182,187,192,197,184,185,189,188,162,176,191,195,188,183,182,173,169,164,168,147,126,131,132,147,171,175,
+    167,151,158,171,179,189,185,186,186,189,185,187,181,185,191,176,171,172,163,137,141,142,139,144,127,130,136,106,116,119,106,96,94,25,0,1,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,6,48,64,80,95,103,107,105,102,98,106,113,114,132,140,139,140,139,139,153,147,126,117,126,115,115,129,153,132,125,145,132,127,126,133,
+    136,137,140,171,193,175,174,186,178,177,183,193,201,201,195,190,171,170,167,164,165,160,156,169,159,142,130,127,134,140,165,185,191,175,166,168,182,188,188,190,190,188,189,182,182,179,192,181,
+    168,172,173,163,155,149,145,126,114,113,132,112,107,109,115,103,102,78,8,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,39,61,67,
+    85,100,99,98,91,97,118,127,117,132,148,145,137,131,140,147,153,125,116,128,125,114,114,121,128,127,124,131,125,127,126,130,134,139,147,151,165,167,176,190,185,170,176,197,195,203,188,154,
+    132,129,129,134,138,144,152,152,136,137,138,129,128,135,167,185,189,184,177,178,188,188,189,192,192,190,192,190,181,175,175,170,166,165,164,154,156,165,145,117,103,102,106,108,111,110,117,113,
+    108,95,53,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,31,65,57,76,96,98,94,98,90,99,121,125,131,138,142,136,132,136,139,143,
+    134,113,114,113,115,114,116,122,121,125,124,127,136,127,128,134,139,142,156,158,156,167,166,171,175,171,183,205,192,200,176,139,128,128,129,129,138,138,139,134,132,137,134,125,123,122,141,164,
+    174,175,174,177,184,192,193,190,192,193,188,188,175,177,182,165,166,152,160,154,155,164,135,108,109,104,93,87,88,96,109,107,115,93,81,26,0,2,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,1,0,19,66,59,59,97,98,89,84,89,91,104,119,143,144,133,157,156,147,138,148,148,120,104,107,111,114,117,121,118,117,126,133,129,128,127,127,131,
+    139,142,155,169,165,168,166,160,173,185,181,191,192,182,150,130,136,137,135,133,134,134,133,128,127,139,136,124,126,119,118,122,134,149,164,177,181,195,201,202,202,190,188,195,188,180,168,151,
+    168,164,156,161,161,148,120,113,112,109,97,89,80,74,81,112,114,108,89,67,18,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,5,57,67,54,72,82,
+    86,76,74,81,94,104,124,144,137,147,163,137,117,108,112,122,102,97,99,105,109,118,121,120,121,127,124,122,127,127,128,134,140,146,161,170,167,166,164,160,173,175,180,183,203,196,151,130,
+    141,139,136,135,132,133,127,126,127,131,136,131,132,123,115,116,115,127,150,166,182,195,198,204,215,200,193,183,181,183,170,154,169,169,160,168,161,139,117,114,111,104,96,89,84,81,77,83,
+    118,127,103,84,48,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,42,72,57,65,76,80,79,74,77,85,97,116,137,139,149,156,116,106,114,108,107,104,
+    100,97,98,100,105,116,117,118,124,129,122,119,126,124,135,139,145,148,162,162,160,159,161,157,169,167,167,177,197,196,149,132,126,130,129,128,128,128,123,123,128,131,135,131,125,125,114,111,
+    110,113,118,129,163,183,201,195,198,195,192,198,185,188,175,154,169,178,173,165,176,149,115,117,110,102,95,91,88,80,80,76,97,128,118,82,68,21,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,1,0,16,68,67,62,73,78,85,86,80,85,100,116,141,140,140,166,117,101,107,115,114,113,104,96,97,97,105,109,106,116,119,120,126,128,124,121,129,136,137,
+    139,149,154,158,161,165,173,163,168,172,159,164,166,177,155,132,126,119,121,134,128,128,126,128,125,131,132,137,129,119,119,117,107,109,122,137,161,167,186,189,186,188,176,188,186,191,182,174,
+    178,175,167,173,179,168,134,122,107,105,99,93,90,82,78,84,81,103,129,110,80,55,4,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,3,52,68,59,67,75,82,85,
+    88,84,113,127,137,137,138,147,158,111,103,104,112,116,110,99,99,101,98,105,110,108,112,120,122,126,129,126,124,132,133,136,141,139,145,162,168,180,202,179,169,170,170,167,175,163,152,135,
+    129,119,126,135,126,125,130,131,124,132,130,137,135,122,120,128,119,114,117,138,158,160,162,175,175,176,163,151,163,194,197,172,179,188,182,181,182,181,158,130,105,110,102,94,91,85,80,81,
+    100,109,120,126,98,80,34,0,2,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,24,69,54,61,69,77,81,85,99,99,123,126,135,140,130,149,152,111,103,102,104,103,99,100,
+    107,107,105,113,110,109,108,116,124,124,127,132,128,127,131,133,144,139,141,155,167,183,177,179,169,174,176,159,177,151,142,142,136,128,130,129,126,127,132,139,129,134,131,129,130,125,125,130,
+    130,120,111,120,140,162,171,168,180,169,164,142,145,175,199,190,193,195,194,198,191,193,176,156,127,111,102,94,92,89,87,78,108,134,113,124,105,100,79,20,0,1,0,0,0,0,0,0,
+    0,0,0,0,0,1,1,3,55,65,52,64,71,78,81,92,99,92,117,132,134,138,136,147,143,105,106,99,96,94,96,98,101,103,101,105,102,110,114,111,121,128,131,130,126,122,120,121,
+    150,143,135,151,154,167,176,182,181,178,170,157,160,146,141,139,139,136,137,132,126,127,134,138,130,131,136,135,134,123,120,126,129,128,116,113,135,153,173,171,178,171,170,153,142,164,164,153,
+    171,194,200,204,203,201,196,175,158,112,105,100,97,92,88,82,82,128,133,114,112,98,100,65,6,0,0,0,0,0,0,0,0,0,0,0,0,2,0,28,58,52,59,66,71,78,85,87,
+    83,87,115,127,127,131,132,148,139,118,109,97,94,93,96,97,97,99,103,105,104,116,112,114,117,125,129,128,127,120,114,116,127,132,135,146,152,169,180,186,187,187,168,159,156,143,136,134,
+    141,146,146,131,130,126,130,132,131,132,138,136,134,126,119,121,124,130,125,117,124,122,157,173,175,164,148,154,143,134,135,129,148,171,179,183,198,207,196,173,157,126,110,99,98,96,88,89,
+    88,120,141,121,116,106,101,90,36,0,1,0,0,0,0,0,0,0,0,0,0,0,8,48,47,50,60,69,69,82,83,77,81,86,109,126,128,128,135,144,132,121,106,97,97,101,98,96,
+    97,98,102,106,111,118,112,119,121,124,124,126,126,127,121,120,122,123,136,146,150,168,181,182,179,188,179,162,168,157,146,134,131,134,135,130,128,128,129,128,130,133,138,133,126,124,120,121,
+    126,130,125,125,116,116,151,169,169,163,144,133,143,131,116,130,165,172,172,174,173,184,192,186,170,142,117,106,99,98,92,92,92,126,129,129,118,101,109,94,67,8,0,0,0,0,0,0,
+    0,0,0,0,1,0,25,53,47,54,64,69,73,85,80,82,83,98,124,126,131,129,129,132,109,99,104,106,110,101,99,101,101,100,101,107,109,113,115,118,119,120,117,121,126,122,124,123,
+    123,135,154,155,163,173,176,186,195,192,181,177,182,169,155,137,129,126,131,126,127,128,128,127,126,135,140,137,128,123,122,123,126,126,125,117,113,127,145,151,168,155,156,134,133,129,114,116,
+    143,162,168,178,168,172,187,197,195,179,143,128,108,95,94,97,111,132,128,131,104,104,108,100,92,35,0,1,0,0,0,0,0,0,0,0,0,4,46,46,58,59,66,72,77,80,80,87,
+    83,98,127,130,131,136,134,116,97,103,108,107,107,98,98,105,107,102,105,106,107,112,116,124,117,114,119,123,129,123,122,130,131,150,151,148,158,159,166,183,185,187,181,186,185,169,159,137,
+    127,126,123,116,117,125,133,129,121,133,151,138,134,129,127,125,123,131,127,117,110,119,139,132,152,145,148,138,129,125,118,115,112,143,161,167,174,169,172,192,192,189,177,155,141,116,102,122,
+    142,138,125,129,108,95,97,100,99,73,5,0,0,0,0,0,0,0,0,1,0,18,53,49,54,61,66,69,77,79,83,86,81,97,125,126,120,130,146,115,100,105,106,104,109,106,108,110,
+    109,107,105,108,109,106,113,123,122,121,124,127,130,125,121,129,133,148,150,152,153,149,154,160,156,153,152,165,177,167,190,148,123,128,123,122,115,122,129,128,125,130,146,139,135,126,126,128,
+    127,130,122,115,118,117,116,115,123,129,135,139,128,117,116,116,102,121,158,168,173,165,170,172,178,183,177,173,167,165,140,149,147,145,115,121,121,86,91,93,101,99,23,0,1,0,0,0,
+    0,0,0,0,1,41,62,53,54,63,66,69,77,78,84,85,85,105,121,111,114,114,119,110,102,101,104,113,116,108,110,106,108,106,104,110,107,105,112,116,121,120,121,129,125,126,124,126,
+    143,159,157,159,161,156,154,161,157,142,147,170,185,179,174,154,118,126,122,120,117,122,128,130,126,129,136,137,138,132,125,126,127,118,114,127,133,124,119,111,112,113,117,124,124,116,112,113,
+    101,97,117,139,132,135,156,152,162,177,179,172,167,168,153,151,150,146,129,116,112,85,94,104,106,100,47,0,1,0,0,0,0,0,1,0,11,63,68,50,59,65,66,74,82,78,83,92,
+    89,108,118,115,130,124,118,104,100,102,113,118,112,108,106,109,112,105,105,107,111,115,118,120,117,118,123,126,127,131,126,134,159,167,169,174,166,165,170,157,158,161,172,194,199,201,173,152,
+    119,115,115,119,126,125,128,128,128,131,133,133,135,132,129,127,118,110,109,114,122,125,118,112,111,109,110,108,106,110,108,109,106,97,94,105,98,101,110,135,152,180,182,176,171,166,163,151,
+    148,151,150,141,122,104,102,114,112,105,80,7,0,0,0,0,0,0,0,0,31,64,59,53,60,64,70,80,84,78,87,93,91,102,114,115,108,124,108,95,101,108,117,117,112,106,105,104,
+    107,107,105,115,116,107,118,131,120,120,123,129,137,136,137,155,160,169,166,174,181,175,170,168,174,169,191,199,190,187,176,159,141,120,120,110,127,137,117,118,122,129,133,132,135,129,131,120,
+    119,114,133,126,111,116,112,117,114,112,114,110,102,101,104,98,98,100,98,115,104,118,133,147,144,146,154,163,168,166,167,156,154,152,153,144,139,112,101,112,113,99,90,28,0,1,0,0,
+    0,0,0,3,44,48,48,56,61,67,76,79,80,79,91,93,92,100,105,102,103,115,102,96,106,113,120,117,109,105,105,103,103,110,115,122,113,114,116,136,129,124,127,152,158,146,136,150,
+    168,175,165,169,179,169,171,182,183,196,217,217,197,184,172,160,150,139,152,124,115,142,134,125,128,125,128,129,121,132,144,145,142,123,155,144,109,110,112,116,117,120,122,116,106,104,105,102,
+    98,103,111,113,102,127,161,140,136,123,123,134,151,159,165,166,156,152,150,137,138,124,111,110,106,92,93,51,0,1,0,0,0,1,0,18,50,47,53,57,65,71,76,77,80,82,90,93,
+    95,99,100,100,104,108,105,99,108,113,120,120,112,111,112,115,112,113,115,122,119,116,112,124,130,123,137,167,162,149,134,134,153,169,168,176,182,169,176,179,193,195,220,221,201,183,170,160,
+    154,138,136,142,135,141,157,159,145,149,160,184,166,154,154,167,149,114,118,115,112,113,113,113,114,124,119,107,106,105,104,108,102,103,116,112,109,128,155,142,136,129,135,127,130,130,142,161,
+    152,151,151,145,128,127,104,117,116,95,97,73,7,0,0,0,0,1,0,35,49,56,57,58,68,77,76,76,80,83,89,95,95,98,97,100,104,110,108,105,109,113,113,113,113,115,114,112,
+    117,121,115,118,121,111,112,120,130,124,129,142,138,135,131,132,131,137,151,163,162,149,168,190,188,201,217,216,207,176,175,167,148,138,151,145,156,148,154,142,144,161,197,217,200,176,158,147,
+    130,112,108,109,114,114,115,118,118,124,115,101,106,110,103,108,104,99,105,109,109,139,131,129,134,142,153,137,120,111,99,127,140,154,139,133,122,128,99,103,117,106,99,87,22,0,1,0,
+    0,0,3,39,46,49,56,61,71,75,73,78,78,80,92,97,95,99,99,104,108,115,118,107,118,117,114,114,112,115,117,117,125,123,124,120,120,118,115,122,136,124,125,126,132,131,131,131,
+    123,126,135,129,129,138,154,173,177,204,206,196,198,188,156,144,153,161,146,127,135,146,152,149,148,141,154,175,166,170,165,144,112,111,110,109,111,111,117,133,129,125,113,106,110,111,105,104,
+    106,105,106,105,105,128,120,120,142,153,154,147,115,107,102,98,97,117,113,95,115,116,95,99,113,106,101,102,50,0,0,0,1,0,16,53,45,50,59,62,72,74,74,77,79,86,95,96,
+    99,103,103,106,112,113,116,109,118,120,125,117,106,109,118,121,126,117,121,118,123,125,112,112,135,127,122,125,136,134,135,128,119,128,131,128,128,130,142,178,186,194,198,190,169,176,180,163,
+    163,163,148,142,157,157,169,158,135,138,157,153,155,178,143,135,114,106,119,117,109,109,115,129,127,118,112,111,110,113,110,110,109,107,107,109,113,117,117,120,138,142,141,134,117,105,98,92,
+    90,87,90,96,111,110,106,99,105,108,103,107,71,5,0,0,1,0,28,54,41,55,68,67,74,74,76,81,82,95,93,97,107,104,102,106,106,105,105,111,124,129,121,117,110,108,107,120,
+    128,120,114,120,125,134,119,117,133,133,125,125,132,132,137,132,133,137,133,128,129,133,153,184,175,187,200,203,171,161,171,163,142,151,152,153,196,216,190,147,123,147,171,176,182,165,131,125,
+    115,108,117,117,109,108,110,109,114,112,114,112,112,107,111,111,105,112,120,124,118,117,118,119,134,137,124,125,109,107,102,95,92,90,84,91,107,115,114,108,117,120,105,100,83,22,0,1,
+    0,2,38,42,41,64,74,62,64,71,83,85,88,93,96,101,107,105,107,106,103,106,107,115,131,130,117,115,112,109,107,112,125,122,123,130,128,129,134,127,132,135,129,127,133,133,139,136,
+    137,144,131,126,138,145,173,178,183,192,181,187,175,156,140,141,135,134,138,149,194,214,184,177,159,152,169,186,191,159,137,127,114,114,113,112,107,109,118,115,109,112,114,112,120,116,114,110,
+    109,118,121,125,120,120,127,125,138,148,131,125,115,107,104,105,98,88,89,91,101,105,114,117,121,123,111,97,99,42,0,1,0,7,43,36,47,72,70,57,66,73,81,86,92,90,101,110,
+    113,118,106,109,112,107,110,116,118,116,107,112,118,112,108,112,118,121,126,130,123,121,139,140,128,142,135,127,134,139,136,135,147,145,126,137,145,160,182,176,188,193,176,167,155,146,142,139,
+    137,135,141,137,137,158,163,156,148,150,159,167,200,188,167,141,126,109,105,111,110,114,124,130,120,111,107,110,116,122,114,118,119,123,127,124,121,109,118,125,137,152,125,113,119,106,105,106,
+    98,88,96,97,99,101,109,128,127,117,115,106,102,62,2,0,0,13,45,41,51,58,59,62,67,69,73,88,96,83,93,114,114,109,106,116,119,112,112,111,110,109,103,108,116,119,116,111,
+    111,128,136,135,131,124,130,143,127,131,141,133,139,141,137,142,161,145,132,149,183,186,177,171,169,176,177,154,141,145,146,148,136,131,132,131,134,146,160,135,140,166,172,189,187,159,175,155,
+    131,113,109,113,114,117,122,127,119,116,111,108,114,117,113,123,118,119,132,125,120,111,117,125,139,136,118,107,117,113,101,101,101,92,96,102,109,106,102,116,124,115,112,103,96,79,17,0,
+    0,23,46,44,56,60,63,65,67,68,74,88,86,90,107,111,114,106,113,125,120,108,112,111,105,109,110,110,112,146,140,120,115,123,135,128,121,159,142,133,131,132,143,139,135,143,142,141,
+    156,149,143,154,179,170,177,177,164,173,162,152,148,149,153,145,136,132,122,120,118,137,152,140,143,176,194,202,188,163,168,161,130,119,116,117,126,125,125,128,113,118,119,109,118,117,125,126,
+    126,123,122,119,117,115,120,132,145,135,112,116,112,113,105,97,98,102,99,100,110,112,105,113,120,112,109,107,96,88,44,0,0,24,45,56,65,65,66,65,65,70,82,87,84,91,119,138,
+    122,113,123,126,119,110,107,114,106,104,110,115,113,145,154,132,131,130,129,122,121,144,134,139,136,139,151,142,147,151,146,151,154,158,168,170,157,156,167,168,159,149,156,154,151,149,141,137,
+    132,135,122,117,110,115,135,150,151,169,213,209,206,197,183,172,157,125,118,119,135,134,128,122,113,112,125,120,116,118,128,133,134,154,146,151,127,133,143,134,151,146,113,118,113,114,112,97,
+    100,103,100,104,110,112,104,110,121,119,115,116,99,95,69,0,2,34,50,68,72,65,64,68,68,74,80,81,86,96,118,144,126,120,117,122,123,113,103,105,110,107,115,119,124,136,144,141,
+    137,126,142,141,132,125,125,144,141,141,150,149,161,154,152,156,156,166,156,145,136,142,161,150,135,134,134,151,144,137,137,132,124,128,131,116,113,119,137,154,161,183,215,214,213,216,191,176,
+    165,148,124,125,129,128,129,120,120,117,120,123,118,121,138,129,131,184,195,174,158,166,169,167,167,146,113,119,120,112,110,101,106,102,102,105,114,114,102,117,119,120,124,118,112,93,79,7,
+    8,39,50,68,70,65,62,70,71,72,75,84,94,100,123,140,125,123,119,118,117,106,100,102,112,113,119,125,129,146,139,136,130,129,136,141,138,139,134,144,141,140,157,167,156,164,175,164,
+    171,146,139,144,144,141,137,127,112,109,120,142,153,149,147,152,144,133,137,136,138,141,150,156,158,166,194,212,213,216,197,183,172,156,135,132,131,121,126,117,119,128,125,117,120,124,124,127,
+    132,179,206,193,192,183,167,162,170,142,118,119,116,113,113,109,107,103,104,106,107,114,115,142,146,129,125,111,111,100,82,13,8,39,51,58,76,65,63,68,70,70,80,86,92,105,131,198,
+    148,126,118,112,108,111,109,115,110,123,121,123,130,139,136,135,129,141,146,149,140,132,131,147,155,153,167,175,167,174,181,167,175,162,150,154,146,138,134,130,112,101,120,141,158,176,182,178,
+    174,162,144,162,169,162,168,182,182,184,195,218,209,209,205,188,183,176,146,137,128,119,124,121,121,135,133,122,124,128,128,128,135,196,217,184,192,189,183,166,161,153,138,112,118,116,115,111,
+    107,101,103,105,108,115,127,150,167,136,126,119,105,111,89,17,16,41,52,63,63,61,61,68,69,70,79,83,90,109,144,155,126,124,123,113,109,111,111,128,113,115,116,114,119,131,123,127,
+    133,148,154,160,149,139,151,165,162,163,167,168,167,174,181,163,159,168,158,157,151,138,134,132,113,111,127,147,171,193,199,190,186,179,169,181,176,172,172,173,200,209,215,220,209,207,203,194,
+    179,181,166,157,148,124,122,125,123,130,137,129,125,127,134,127,156,186,195,184,175,184,185,172,173,164,171,142,124,113,113,111,108,104,104,112,117,120,133,147,166,142,136,121,114,106,99,32,
+    27,50,51,73,61,64,63,70,71,77,79,83,92,115,126,109,113,114,115,120,116,107,108,110,112,112,111,116,127,137,131,134,135,156,158,161,168,163,165,168,177,171,174,171,166,179,180,171,
+    172,166,152,149,149,145,138,129,117,135,150,166,187,196,197,211,197,190,197,193,179,185,173,192,218,217,229,227,217,210,197,197,179,197,217,162,168,155,141,126,132,126,132,130,128,124,134,129,
+    164,191,190,184,181,184,179,171,179,164,162,155,132,119,113,113,111,103,104,108,116,122,141,144,163,141,129,127,115,100,98,43,29,47,57,83,65,62,70,72,71,71,76,86,96,106,106,109,
+    109,108,114,118,125,122,116,116,115,110,112,116,120,135,144,150,158,173,166,162,177,184,173,172,189,186,179,177,174,175,172,179,173,162,154,151,149,136,132,134,130,142,167,176,182,187,200,211,
+    206,199,200,213,207,204,200,218,228,231,233,235,230,220,210,205,192,190,198,187,171,158,147,143,145,141,141,144,143,131,138,127,157,197,185,189,189,176,177,174,173,163,140,137,134,120,119,111,
+    112,98,101,110,123,125,136,150,154,133,126,117,111,98,98,47,40,49,70,74,61,62,75,67,68,70,74,81,89,93,100,103,108,106,105,108,126,124,114,118,117,112,122,123,124,135,150,177,
+    182,165,163,159,170,186,193,196,190,190,186,183,175,174,171,174,175,171,166,160,146,134,131,149,150,152,166,182,191,190,199,211,194,186,205,231,231,218,210,219,230,236,243,241,242,236,224,217,
+    208,198,194,201,172,167,186,188,168,181,178,172,145,139,137,137,148,185,188,186,188,185,189,186,175,171,165,154,135,134,122,111,110,109,107,118,125,124,124,139,140,127,142,118,111,100,95,53,
+    41,53,69,62,62,84,71,64,64,73,77,83,86,91,94,102,101,100,101,103,117,125,126,124,118,104,103,113,121,138,153,170,177,158,167,163,162,173,188,188,197,199,183,181,178,176,175,172,
+    167,167,159,152,144,129,123,135,137,146,164,193,206,190,190,205,194,177,205,233,229,211,211,214,229,237,242,243,243,240,228,224,222,217,207,207,199,203,209,205,204,206,202,194,163,150,141,151,
+    164,185,193,192,189,193,202,205,192,185,186,166,144,140,149,120,112,120,113,115,123,119,121,122,133,130,132,118,112,108,95,60,40,57,66,57,63,87,69,64,68,72,78,83,84,89,89,94,
+    95,97,98,107,118,122,136,139,125,115,111,123,147,136,130,151,169,176,175,177,173,175,175,190,210,226,196,178,177,168,169,179,176,171,161,156,144,127,126,123,125,143,159,184,189,188,197,198,
+    212,204,203,212,217,221,223,227,228,237,239,237,242,239,223,222,225,220,217,209,220,216,218,217,219,220,213,205,189,152,149,162,162,174,191,187,195,196,200,214,209,197,192,158,172,162,155,145,
+    119,127,119,119,127,121,125,124,133,131,127,118,109,105,104,78,53,57,62,55,57,71,67,63,65,69,75,81,83,85,86,89,94,101,98,109,119,120,130,138,147,115,110,117,143,128,146,170,
+    166,176,190,195,186,177,181,211,228,235,221,196,182,175,167,165,155,163,163,159,141,121,109,117,127,142,150,165,178,181,195,200,210,201,204,209,209,224,229,237,236,232,235,243,238,232,222,218,
+    227,226,217,218,223,218,235,239,227,224,220,184,169,156,151,159,157,163,191,189,195,193,198,207,208,195,211,187,192,155,151,151,129,123,125,128,134,117,121,128,138,125,124,124,104,105,105,87,
+    62,59,54,55,55,67,65,60,65,68,76,83,80,86,88,91,100,99,100,105,113,118,122,134,144,122,114,123,127,121,143,159,166,169,181,189,179,175,194,228,230,231,212,185,179,171,158,146,
+    144,156,153,152,124,106,100,112,131,140,146,151,167,161,161,178,178,170,189,212,222,225,227,232,232,233,231,232,237,229,227,223,226,228,223,225,224,223,239,237,231,226,207,175,158,151,165,168,
+    157,164,186,191,195,202,195,204,195,193,203,199,200,175,143,128,151,147,138,138,136,120,116,129,133,122,118,125,103,101,99,87,50,63,51,55,58,70,60,59,65,67,75,78,81,86,85,92,
+    97,95,99,99,106,119,123,131,126,138,137,123,116,118,129,143,166,179,176,172,178,182,195,216,213,211,200,166,167,170,154,149,155,150,146,153,140,107,98,117,129,142,133,132,148,160,149,156,
+    167,173,178,195,209,223,227,225,221,232,232,223,227,226,222,224,223,222,216,222,231,236,241,241,235,221,209,190,174,164,168,169,161,169,184,187,195,198,192,198,196,191,193,205,197,178,172,162,
+    163,171,160,156,146,119,115,128,127,110,115,117,102,102,104,86,49,70,52,58,59,67,59,61,65,67,69,73,80,85,82,89,95,99,99,95,107,117,125,126,129,140,147,132,118,116,125,143,
+    150,165,168,179,179,182,178,183,176,172,170,156,157,160,136,125,137,134,136,154,146,124,113,120,124,138,131,126,140,160,143,143,164,177,181,208,216,230,227,224,224,230,230,223,225,226,226,228,
+    222,227,223,221,222,239,245,245,231,222,213,198,186,177,175,170,167,169,177,182,183,176,168,164,176,189,185,196,199,172,181,174,166,167,159,172,153,122,119,134,131,111,120,114,102,108,105,73,
+    59,71,63,70,58,59,61,68,67,71,67,71,75,82,78,85,97,104,105,98,111,114,124,138,141,140,151,142,122,117,131,153,140,146,158,168,171,170,167,167,166,160,161,157,155,156,137,119,
+    125,137,134,147,149,139,138,128,139,149,146,133,148,163,142,141,151,162,189,209,218,228,230,223,225,235,237,220,224,229,225,226,214,223,228,226,226,241,248,249,235,223,207,200,188,183,196,189,
+    180,170,179,184,169,165,156,154,154,159,155,189,195,176,178,168,155,173,158,163,138,125,121,125,135,129,123,119,108,106,102,69,46,69,59,63,60,60,67,69,68,69,69,71,74,78,78,84,
+    89,105,107,100,110,112,113,139,148,147,149,147,130,131,129,135,144,143,141,151,162,177,177,166,172,162,163,157,156,156,153,129,137,145,146,150,135,138,142,138,143,144,165,160,157,171,152,140,
+    145,175,199,198,212,218,226,230,226,232,231,223,225,230,225,220,214,215,223,221,234,244,242,243,240,221,215,217,208,211,212,200,197,171,202,208,188,180,162,156,151,150,158,183,202,191,192,169,
+    171,178,147,141,138,125,135,120,140,130,124,120,107,105,101,69,41,75,60,57,58,60,66,69,70,66,67,73,75,80,88,84,87,98,94,91,102,115,113,136,158,156,154,160,139,131,128,130,
+    131,129,152,151,171,178,166,156,175,158,155,157,157,150,139,133,140,148,138,148,154,136,136,144,145,155,172,177,171,177,170,158,155,182,203,198,213,220,220,230,230,223,227,224,222,229,231,229,
+    225,222,229,222,229,234,232,231,237,235,230,227,226,231,227,217,204,185,200,195,193,177,153,153,152,154,166,192,191,193,179,168,186,163,146,137,134,124,143,151,154,136,121,118,109,104,105,66,
+    38,76,63,69,62,62,65,70,69,67,69,72,75,85,89,85,86,91,88,88,99,114,129,142,157,163,162,162,152,142,127,128,143,145,172,159,166,170,182,171,181,165,161,157,156,159,156,136,
+    130,134,136,139,147,143,139,145,157,179,205,197,188,190,203,202,189,200,205,200,213,221,218,229,231,221,228,236,229,239,235,229,228,225,229,224,222,227,231,226,232,239,225,229,236,233,226,231,
+    217,212,201,194,182,165,150,152,153,158,160,185,202,187,148,155,177,159,143,128,125,122,146,173,150,137,122,121,114,103,101,60,39,83,62,79,69,63,65,68,71,71,70,75,78,78,82,81,
+    85,86,88,93,104,115,125,143,159,171,168,173,155,149,141,144,154,155,153,166,172,170,183,176,175,175,175,171,153,150,161,150,139,137,135,138,140,145,152,149,164,180,186,189,195,197,198,198,
+    199,204,208,215,215,224,215,226,231,222,227,245,243,244,240,229,230,227,224,224,230,229,234,225,232,241,226,227,237,229,227,229,220,210,200,182,172,159,153,160,153,155,145,173,210,196,155,158,
+    170,164,153,124,125,120,147,162,152,137,126,121,109,103,98,46,25,88,73,69,67,73,67,67,71,72,71,75,77,77,81,82,87,87,85,83,100,112,125,145,155,158,169,170,148,135,135,135,
+    143,143,143,155,154,155,169,166,155,173,182,171,179,179,161,164,143,143,142,139,142,146,146,157,172,176,166,187,222,224,201,203,211,205,214,221,220,222,216,224,231,230,230,243,250,247,237,231,
+    222,221,222,222,234,244,243,236,238,234,226,232,235,238,228,229,218,214,201,175,164,161,155,150,150,143,133,156,196,187,171,161,152,168,169,141,123,126,147,157,156,143,128,119,114,104,93,34,
+    15,67,85,75,73,79,68,67,69,71,75,77,80,80,81,86,87,84,85,94,104,125,126,132,148,149,157,162,147,125,133,133,149,134,127,138,147,153,169,161,150,171,178,155,182,194,168,169,
+    162,151,148,154,152,149,147,161,183,187,192,197,224,227,209,217,218,216,217,216,221,220,223,226,224,233,229,237,246,240,230,229,221,227,231,230,236,249,241,231,230,228,228,237,240,246,238,232,
+    225,227,209,183,167,165,162,150,151,140,135,140,180,177,173,173,148,148,159,149,133,145,150,156,142,139,136,123,116,97,94,24,7,54,82,79,79,84,70,63,70,70,75,81,81,85,84,86,
+    91,92,90,100,101,104,113,118,129,140,146,173,143,122,130,142,139,139,131,129,149,154,158,157,152,166,171,152,150,168,174,169,168,156,161,168,159,169,164,178,203,219,208,199,207,204,208,220,
+    222,227,218,216,214,222,224,224,227,230,230,228,232,226,230,226,228,229,221,227,239,241,230,228,221,221,228,231,244,243,240,227,237,226,211,188,175,174,156,152,154,143,130,134,165,168,167,172,
+    172,147,166,161,151,152,154,153,143,146,139,124,117,99,91,13,5,52,75,87,87,93,79,69,69,73,85,92,79,85,89,88,89,92,93,92,96,98,114,124,122,125,126,150,141,119,124,139,
+    138,138,136,139,144,145,139,147,144,155,167,162,140,145,160,164,170,167,152,159,155,167,179,202,221,230,220,214,206,206,211,220,214,217,218,214,211,221,224,224,221,211,219,221,222,222,228,219,
+    222,224,217,222,232,235,225,229,220,218,225,228,233,236,230,237,238,230,220,199,177,178,172,149,139,142,153,153,161,162,172,178,165,170,172,166,162,154,156,157,151,152,139,133,119,103,86,9,
+    1,40,79,93,93,100,88,78,67,71,94,91,82,86,85,87,85,84,92,92,94,94,97,116,128,120,114,139,147,114,125,130,123,129,145,146,144,156,147,139,138,149,143,146,139,138,151,160,
+    171,169,163,159,152,154,156,184,204,217,218,216,205,205,213,220,213,207,203,204,202,218,217,207,201,201,208,217,220,216,214,224,224,225,234,219,216,225,233,226,214,218,228,227,227,226,225,233,
+    238,232,219,205,190,186,196,175,169,149,185,198,176,158,174,182,165,184,174,164,173,155,154,151,148,152,144,130,120,102,76,2,0,30,82,102,93,98,90,78,73,70,77,79,78,82,86,88,
+    89,85,96,98,92,92,90,99,126,127,120,137,133,126,126,128,120,132,130,125,133,149,149,146,139,140,133,133,137,137,146,159,168,172,180,171,152,150,139,153,179,198,194,204,202,204,205,210,
+    199,194,189,192,194,208,210,196,197,197,201,217,223,210,213,224,226,221,222,213,229,223,219,215,216,214,224,221,222,218,230,226,233,227,217,211,208,212,184,168,187,189,204,196,165,152,178,182,
+    174,186,174,174,177,162,156,160,154,155,139,129,116,104,64,0,0,14,70,95,98,93,105,91,77,75,74,76,76,79,82,87,88,84,96,92,86,92,90,90,109,125,123,126,123,125,123,124,
+    120,122,123,124,130,128,133,146,143,132,128,130,137,141,145,167,172,170,170,165,142,149,146,140,170,187,175,191,200,203,210,205,192,187,190,188,194,208,210,205,203,204,204,220,219,208,213,224,
+    224,218,219,216,227,224,208,213,214,220,230,220,216,213,223,226,222,220,215,216,216,209,180,171,189,202,200,196,171,173,190,186,176,186,173,176,175,171,166,160,159,143,134,131,104,100,37,0,
+    0,11,69,88,92,100,114,118,89,80,75,73,73,77,81,80,89,88,87,90,89,91,92,87,97,115,105,109,115,115,117,120,124,112,125,136,127,146,139,138,139,128,122,128,149,161,157,167,
+    174,173,170,167,162,152,137,133,149,158,156,174,191,197,204,215,204,188,186,191,200,206,204,211,208,204,219,219,204,213,215,222,230,225,226,225,221,214,208,210,212,225,229,215,214,218,230,221,
+    216,215,213,215,218,207,186,186,205,190,190,186,172,186,193,181,187,179,175,180,175,180,167,155,151,141,135,133,111,95,17,0,0,5,61,81,89,104,110,117,100,84,75,72,74,73,78,78,
+    87,92,89,89,89,95,95,95,90,103,102,101,108,106,111,119,128,124,135,147,118,144,149,136,127,139,128,125,130,157,152,158,170,170,175,176,175,155,134,121,135,140,143,155,177,187,196,214,
+    208,203,207,204,207,204,196,208,219,212,223,211,207,212,213,226,229,234,233,223,220,219,219,209,213,225,219,215,211,216,224,214,220,216,215,220,216,200,194,199,201,190,188,181,172,180,189,189,
+    186,179,180,177,180,169,169,164,151,138,139,123,114,82,3,1,1,0,43,79,90,103,104,119,109,86,82,77,73,75,78,78,83,92,87,88,91,94,90,91,84,92,104,102,103,103,108,113,
+    123,121,127,145,119,127,128,126,130,128,139,129,130,148,140,152,167,166,180,194,176,143,130,125,131,131,137,159,183,178,198,197,197,201,213,199,200,207,197,204,205,206,214,209,207,214,220,225,
+    229,251,229,212,220,215,216,218,220,220,215,220,204,212,222,217,216,215,217,228,213,200,194,192,200,192,195,187,180,175,193,194,174,180,192,182,178,171,175,165,148,148,144,124,111,56,0,1,
+    1,0,24,74,84,101,105,123,115,92,77,81,75,77,82,82,83,89,89,87,89,88,89,89,86,88,110,104,99,102,103,107,116,120,120,122,124,143,139,144,147,129,129,125,125,146,147,146,
+    159,162,172,198,184,163,150,132,138,125,135,155,184,185,194,179,196,199,197,200,196,206,201,204,209,199,212,215,203,218,224,222,220,223,221,216,222,207,206,212,223,218,215,211,203,205,208,210,
+    214,220,223,226,208,200,196,203,204,201,189,184,182,177,193,174,164,182,187,176,183,179,166,163,149,140,126,111,104,27,0,1,0,0,7,61,84,94,103,113,115,97,74,79,79,77,82,83,
+    80,85,91,87,87,85,94,89,86,94,111,108,101,98,102,107,114,124,119,120,131,144,148,155,152,131,118,120,125,133,134,134,132,145,166,169,169,175,176,153,143,155,141,143,161,183,180,152,
+    173,194,197,206,195,208,204,207,209,201,219,225,212,214,213,208,212,210,218,219,218,217,219,215,220,211,217,208,202,201,206,211,225,223,228,214,207,204,204,208,203,197,186,188,182,183,191,171,
+    172,173,183,180,185,165,161,166,148,142,123,108,87,7,0,0,0,0,1,52,81,98,105,105,116,103,82,76,81,81,81,76,79,82,85,87,87,85,93,89,79,95,104,102,104,98,101,108,
+    114,130,128,113,129,155,165,171,165,126,111,114,127,129,127,131,130,129,147,150,160,182,185,174,144,140,131,144,147,152,152,144,152,188,208,217,198,210,218,207,214,227,235,237,230,216,221,203,
+    202,212,216,212,216,220,223,227,214,210,211,201,205,209,213,214,228,229,225,216,212,211,206,211,198,193,187,194,183,184,184,176,183,175,187,188,179,177,172,164,138,127,114,110,72,0,1,0,
+    0,1,0,30,76,89,108,100,115,106,87,91,76,84,80,77,78,80,92,99,88,86,85,90,89,90,99,97,100,113,104,107,111,120,127,121,122,161,184,166,156,124,117,112,125,129,128,130,
+    132,128,133,142,151,166,186,190,152,133,125,134,161,176,161,174,160,186,195,206,205,204,209,205,210,213,220,229,213,225,222,201,198,210,222,217,225,216,224,225,222,210,202,202,198,204,211,216,
+    228,228,212,210,209,208,208,204,195,190,189,199,186,182,175,176,176,176,178,182,173,173,166,141,137,119,102,107,42,0,1,0,0,0,0,8,64,80,92,108,122,106,91,90,80,81,80,79,
+    76,80,100,103,95,90,87,91,102,97,97,91,104,118,112,106,107,113,117,138,133,142,155,158,158,125,124,117,118,125,125,126,131,127,134,138,146,142,164,181,153,138,123,145,162,174,158,171,
+    160,186,195,209,208,212,218,214,209,208,208,221,212,214,217,202,202,210,221,223,220,228,233,223,221,217,215,206,201,206,206,222,223,208,209,209,202,210,202,195,192,190,196,204,181,178,172,171,
+    175,184,175,171,164,165,152,140,135,121,112,82,8,0,0,0,0,0,1,0,49,77,81,91,115,108,109,99,109,80,73,76,75,78,86,87,103,87,92,103,88,97,95,96,102,106,122,109,
+    103,113,115,127,126,136,149,153,163,123,117,116,114,119,123,125,131,130,131,155,160,134,148,162,143,139,125,133,137,137,140,147,169,195,192,204,209,219,228,216,201,204,210,212,207,219,214,206,
+    211,214,221,219,223,221,227,221,218,217,214,202,205,209,210,218,208,207,208,206,206,209,194,207,198,183,196,197,191,189,176,175,182,180,181,170,164,163,137,137,123,121,110,59,0,1,0,0,
+    0,0,1,0,28,72,77,73,119,105,108,117,105,96,76,76,76,76,80,82,99,96,91,94,90,94,92,98,99,101,111,106,107,110,105,118,119,122,128,133,145,120,118,131,112,116,126,131,
+    133,136,141,162,155,137,145,146,142,143,135,130,121,126,122,146,197,214,204,204,213,216,219,199,195,202,210,203,208,215,203,203,207,203,224,224,223,226,223,222,216,212,208,206,221,219,226,220,
+    203,214,214,202,201,199,194,201,185,178,188,189,182,179,179,182,176,174,173,166,163,156,140,139,120,117,95,24,0,1,0,0,0,0,0,0,5,57,79,84,110,93,82,117,107,111,100,92,
+    75,77,77,80,84,101,94,87,88,93,97,96,99,107,112,112,104,106,106,118,123,114,120,130,133,124,115,121,121,125,153,153,133,150,147,150,148,138,130,132,143,142,150,144,128,131,128,160,
+    202,211,213,208,215,213,212,200,196,204,220,213,215,212,198,206,212,231,228,224,228,229,227,216,206,212,205,204,216,227,226,206,201,212,206,199,198,191,189,186,183,185,186,183,176,174,177,172,
+    163,158,165,167,155,151,140,120,120,107,73,1,0,0,0,0,0,0,0,1,0,34,73,81,101,94,65,91,118,114,103,95,80,80,80,79,79,84,90,95,97,94,94,92,99,104,105,115,
+    108,107,104,111,119,108,110,123,132,133,130,113,145,155,180,169,127,128,139,139,146,138,140,139,142,137,136,138,141,145,129,153,191,210,204,206,217,209,213,209,206,212,217,219,222,218,208,214,
+    219,236,232,228,236,226,218,213,205,206,207,209,216,225,218,210,203,198,205,207,198,190,189,187,183,178,178,186,179,178,177,160,154,173,168,159,142,141,133,121,99,90,39,0,1,0,0,0,
+    0,0,0,0,1,10,70,80,97,101,61,73,136,133,108,99,96,83,83,83,82,83,86,94,98,101,100,91,95,108,131,122,103,108,113,107,105,111,108,109,123,120,132,130,151,160,180,180,
+    140,127,139,133,133,158,139,135,137,125,110,123,141,147,131,139,164,191,204,205,216,218,222,211,206,209,219,225,222,214,207,209,229,229,233,236,238,216,221,207,211,213,204,217,228,222,209,197,
+    197,202,210,203,200,186,180,191,182,175,180,185,180,176,172,159,174,173,164,148,132,131,125,116,96,78,15,0,1,0,0,0,0,0,0,0,1,0,44,80,86,104,80,57,120,134,115,111,
+    108,92,88,94,91,86,96,91,100,95,95,97,94,110,140,160,133,107,119,113,112,115,110,107,103,109,119,138,148,152,173,182,145,129,138,133,138,147,133,133,134,124,117,143,139,138,124,140,
+    166,177,198,198,202,215,208,200,199,210,227,237,229,214,212,210,225,222,236,230,222,220,211,206,208,211,203,213,221,219,199,209,213,210,206,204,199,183,193,196,177,179,183,181,174,170,171,166,
+    164,164,151,138,131,125,117,111,98,45,0,1,0,0,0,0,0,0,0,0,0,0,8,65,86,94,100,89,117,130,120,124,115,107,92,82,91,102,117,92,96,112,104,114,122,116,126,154,
+    155,128,116,113,118,115,111,105,105,109,114,127,154,165,163,168,150,133,135,133,138,138,145,130,127,124,122,135,135,129,124,141,175,168,169,185,195,207,203,197,203,215,224,234,237,226,220,218,
+    217,225,221,219,218,215,206,208,202,205,208,216,222,216,207,212,191,197,201,195,191,188,193,180,183,185,179,168,175,167,165,168,163,161,144,134,133,129,124,107,76,13,0,1,0,0,0,0,
+    0,0,0,0,0,1,0,31,85,91,94,106,112,119,126,122,123,119,100,85,88,111,128,114,100,106,120,123,126,125,132,145,162,155,144,130,147,146,109,115,140,129,107,115,130,165,171,154,
+    142,138,139,134,137,142,140,135,126,122,124,119,134,135,124,131,152,151,155,169,193,217,208,204,203,224,227,230,232,227,233,223,219,230,221,219,210,205,210,211,205,209,213,221,217,206,207,193,
+    192,205,193,186,185,181,182,189,186,184,172,175,184,163,184,164,163,156,139,131,126,125,116,95,46,0,1,0,0,0,0,0,0,0,0,0,0,0,0,7,67,85,93,106,102,107,122,127,
+    120,128,118,100,89,103,133,124,117,103,110,128,127,133,141,152,160,169,145,114,132,152,107,117,147,131,120,134,140,152,165,157,132,154,173,161,145,141,134,143,141,142,134,127,118,129,128,124,
+    140,146,152,175,202,209,219,219,216,230,226,230,229,240,243,224,220,224,222,222,215,215,212,210,213,212,220,222,210,209,194,198,204,196,178,183,182,189,193,185,181,183,180,186,175,176,175,162,
+    159,147,132,127,121,124,114,71,12,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,35,81,83,101,114,111,117,127,134,138,132,126,108,100,118,125,107,113,131,132,135,143,140,146,
+    149,161,150,127,109,131,147,124,108,119,150,151,158,154,165,157,148,151,186,191,152,144,134,132,137,159,141,127,117,123,126,131,130,140,148,164,195,200,220,222,214,229,238,240,232,229,227,227,
+    230,228,220,219,221,218,208,206,207,212,217,209,197,195,193,189,190,188,192,197,192,190,185,181,182,189,174,173,164,170,169,161,154,142,129,125,123,120,96,39,0,1,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,6,62,84,88,106,114,122,114,126,147,153,141,130,124,132,125,106,118,136,130,129,137,144,150,152,139,156,155,118,107,126,115,117,148,157,159,142,138,169,160,
+    155,152,137,156,148,142,136,123,123,128,117,123,125,122,127,132,126,145,152,162,205,214,221,224,222,224,234,239,229,229,231,239,238,228,222,213,214,212,207,212,221,215,193,199,204,200,193,192,
+    190,189,194,196,192,179,176,183,186,171,174,169,182,180,163,152,148,140,128,120,121,99,67,10,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,21,70,90,97,107,113,116,
+    110,122,149,144,128,132,129,139,116,103,122,122,128,144,142,145,162,156,154,159,125,100,104,111,125,157,170,166,160,141,148,139,140,153,148,137,151,142,135,127,126,122,115,117,125,125,124,135,
+    134,164,176,177,214,228,227,223,210,212,232,217,214,216,227,229,221,220,221,214,212,218,220,226,229,201,203,203,212,197,198,197,195,201,203,195,183,175,174,182,178,170,173,174,175,176,160,152,
+    142,130,127,127,106,82,24,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,38,80,94,109,106,111,110,113,120,129,133,132,130,139,129,118,128,133,135,151,144,163,
+    158,132,123,115,101,96,95,101,115,126,163,169,147,138,140,134,125,142,168,158,139,144,139,131,123,123,120,119,132,130,134,162,173,176,199,212,217,229,231,231,226,231,233,220,219,223,231,225,
+    223,220,218,214,215,223,213,214,205,197,203,209,205,205,205,201,196,195,187,180,176,178,175,182,179,167,173,164,176,175,150,141,132,127,129,115,98,48,0,1,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,1,9,67,87,94,109,104,108,113,120,124,132,127,127,137,135,122,134,136,136,161,165,159,144,109,102,91,97,98,102,100,111,104,141,156,145,139,145,137,
+    120,128,145,159,158,140,147,145,124,119,126,129,146,159,154,164,183,199,208,211,224,230,232,230,236,243,234,233,222,225,237,222,226,230,213,210,212,221,212,207,198,202,198,200,203,197,200,198,
+    197,194,182,178,180,173,172,179,166,163,167,175,183,148,137,127,130,130,109,98,78,11,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,27,79,85,96,106,
+    98,99,124,126,127,133,127,129,133,133,134,140,142,163,183,171,136,114,108,101,97,100,102,99,100,98,112,135,138,145,143,134,132,129,122,129,154,161,139,143,149,134,133,154,156,161,150,148,
+    177,202,215,223,230,228,233,235,243,241,237,232,229,232,225,209,223,221,217,215,208,213,209,199,203,200,197,208,199,192,196,195,202,194,182,176,176,180,191,178,173,174,175,181,155,144,135,132,
+    135,112,93,77,31,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2,0,36,83,85,105,104,100,117,127,131,131,133,131,139,135,135,145,142,143,158,158,
+    142,115,100,100,96,99,101,97,97,98,99,108,117,124,143,168,172,134,128,130,128,156,179,154,150,153,152,167,182,185,172,170,205,212,219,228,228,227,232,239,237,236,232,227,225,225,220,216,
+    214,207,215,222,216,212,201,195,195,191,198,208,198,191,192,197,190,182,178,179,183,181,179,177,177,175,168,154,149,153,130,134,125,98,84,49,2,1,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,1,2,58,86,89,100,108,115,131,134,137,140,135,133,131,134,141,147,147,152,150,133,111,104,99,103,110,101,98,100,101,104,111,121,127,131,144,
+    166,146,136,137,134,142,184,193,177,165,190,189,178,190,202,204,206,207,213,222,226,232,228,228,233,231,235,226,218,221,226,226,221,230,224,206,211,212,207,206,195,204,210,217,194,184,180,187,
+    184,179,176,181,183,178,172,171,161,158,154,145,138,127,119,122,118,93,58,10,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,12,75,92,
+    88,110,109,125,124,134,148,139,134,135,136,136,139,150,159,156,151,126,112,107,107,111,101,103,100,106,107,115,138,151,157,150,153,153,144,135,157,164,162,186,212,216,199,201,208,202,197,206,
+    208,207,214,225,228,227,232,233,236,233,232,228,226,222,214,216,227,217,204,207,213,204,200,202,199,202,210,186,177,187,180,185,177,174,172,174,176,169,166,161,160,153,148,146,130,121,118,112,
+    100,91,21,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,32,82,88,106,126,114,133,127,140,142,143,144,146,146,146,145,146,155,
+    173,164,133,115,118,117,106,109,106,105,108,115,120,143,159,163,152,128,129,165,173,166,162,167,189,209,218,217,213,208,197,202,214,218,223,222,224,226,228,225,229,228,219,216,221,223,222,229,
+    218,206,210,211,213,214,211,194,198,199,185,179,197,186,179,176,172,170,168,175,160,160,160,161,155,158,149,138,128,122,115,104,101,38,0,1,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,32,85,89,108,109,126,140,133,143,149,153,153,154,160,153,152,142,134,157,143,116,109,118,111,102,105,115,117,116,124,145,160,184,
+    149,113,139,161,149,150,144,154,180,197,207,218,216,216,217,222,214,208,214,222,225,221,214,218,228,218,208,220,215,205,217,217,202,214,216,220,217,214,204,189,188,189,179,189,181,171,170,172,
+    170,170,171,162,176,171,162,149,155,142,137,141,135,120,117,113,55,0,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,2,
+    51,101,90,104,107,124,139,145,151,146,149,148,153,161,156,158,151,139,147,147,116,109,137,115,100,116,127,135,138,157,164,168,155,120,120,128,140,146,141,153,178,193,194,189,199,211,209,201,
+    206,217,217,220,223,219,219,222,219,213,221,224,225,229,221,210,218,214,210,212,200,197,194,192,182,168,172,176,180,187,176,177,169,165,165,175,175,154,151,158,146,128,134,130,119,116,126,73,
+    0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2,3,56,91,88,100,114,131,138,144,140,138,149,144,146,158,169,
+    159,162,153,145,155,151,139,143,134,118,126,156,145,150,171,158,133,137,121,137,167,152,149,172,179,190,191,181,195,199,212,212,210,211,215,218,217,218,222,220,213,220,229,223,211,211,209,208,
+    207,203,208,200,192,194,191,193,185,190,197,181,182,168,170,169,167,168,167,154,143,161,165,144,137,140,127,119,106,111,77,3,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,3,54,83,87,98,111,126,132,140,137,132,137,142,147,168,165,157,161,163,156,168,150,124,148,152,139,137,139,145,163,170,
+    151,136,125,132,153,157,178,191,182,181,189,194,200,196,192,198,208,213,209,215,215,210,214,212,213,209,204,208,216,215,206,198,202,207,205,195,184,205,194,181,187,195,182,182,171,180,171,167,
+    167,161,159,146,159,159,147,137,134,123,118,110,109,72,3,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    1,1,6,65,90,94,102,105,116,124,137,133,130,143,138,139,155,162,157,157,165,160,164,156,149,154,150,142,150,147,153,168,169,158,148,168,169,156,159,176,179,185,192,194,184,196,195,207,
+    216,212,220,204,203,208,201,206,202,200,209,216,218,206,205,205,205,202,199,195,198,201,177,177,190,175,175,170,168,180,172,168,164,164,153,159,151,136,138,131,135,130,105,105,87,8,0,1,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,9,67,101,89,96,100,103,120,135,132,136,140,137,
+    153,160,160,172,171,173,162,156,138,148,152,158,161,155,157,156,152,159,177,178,180,184,184,181,187,195,192,177,189,198,206,209,208,206,201,197,208,213,224,224,202,207,215,202,202,209,205,204,
+    201,196,195,190,185,194,174,192,180,177,170,167,166,165,168,162,158,154,143,140,137,145,135,127,123,113,116,77,8,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,4,55,94,90,98,103,110,118,119,132,138,136,137,149,147,158,162,166,153,151,147,128,137,147,141,148,152,157,
+    153,150,166,167,167,163,151,161,156,165,171,177,193,198,184,188,194,204,204,211,202,203,216,206,194,201,207,206,202,194,196,199,197,199,192,192,201,185,177,172,171,171,165,165,167,168,163,150,
+    152,145,140,142,132,129,128,121,112,112,71,8,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,1,0,1,47,92,88,91,101,107,110,116,124,127,128,129,134,139,139,140,135,138,150,132,121,115,121,144,154,161,169,175,175,171,162,170,161,173,175,166,175,190,190,184,180,193,
+    195,200,200,202,194,197,198,192,201,205,194,183,187,196,194,202,178,174,194,197,182,171,169,169,166,162,160,159,160,156,153,150,142,139,139,136,123,127,132,120,109,62,0,0,1,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,28,87,94,92,94,104,112,117,118,
+    125,111,126,135,139,143,146,155,152,139,138,131,122,127,150,155,161,163,162,166,173,171,179,175,181,180,175,179,182,180,188,197,191,191,198,198,207,197,192,197,204,196,186,191,193,192,203,190,
+    176,180,180,188,171,169,171,165,159,161,162,168,159,157,151,147,144,137,129,120,124,123,124,113,44,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2,0,29,81,92,93,96,104,108,117,115,127,133,132,137,137,140,141,137,132,135,144,150,142,146,156,
+    153,156,170,174,180,176,167,163,171,170,168,171,174,179,183,192,193,193,183,196,193,191,197,192,192,191,198,193,191,199,193,176,173,171,173,175,171,172,163,162,172,164,163,158,152,145,148,145,
+    140,138,129,118,125,119,97,35,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,2,0,14,70,91,92,103,100,97,106,109,131,135,133,124,124,131,117,134,133,134,149,153,152,153,160,161,159,165,154,161,164,164,171,170,176,169,164,168,175,178,
+    166,161,162,174,180,180,189,188,186,185,186,194,187,183,172,173,174,164,163,161,165,158,160,165,160,157,155,144,146,141,134,133,137,125,118,125,131,84,22,0,2,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,4,51,89,94,99,106,
+    100,97,114,125,131,129,123,121,131,135,137,143,141,146,147,140,145,153,153,156,167,166,170,173,162,162,168,166,159,170,172,156,158,165,169,181,188,181,176,184,186,185,184,179,178,170,167,171,
+    171,159,164,171,161,148,160,147,156,157,144,139,137,130,127,123,119,118,112,112,57,4,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,27,77,93,95,103,103,101,102,118,122,124,121,115,120,128,140,137,129,132,128,
+    127,136,150,155,147,151,154,153,162,167,167,158,161,162,158,160,175,178,184,196,178,164,170,180,179,171,160,162,161,159,169,164,155,153,153,154,156,162,154,141,145,147,146,136,133,138,131,117,
+    117,112,80,30,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,2,0,8,49,87,94,98,102,106,110,121,121,118,105,88,96,115,130,135,135,132,126,125,134,146,145,135,148,149,149,159,158,154,160,152,153,156,
+    157,170,175,167,162,159,165,162,159,163,161,161,161,158,163,154,153,149,142,146,147,157,143,145,147,141,132,125,132,131,115,121,111,48,3,0,3,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,2,0,0,20,
+    61,91,104,101,99,103,108,114,122,111,96,109,119,111,116,127,122,122,122,127,136,133,131,137,136,145,151,157,151,147,147,147,149,151,157,166,165,154,153,146,159,168,162,162,162,169,157,144,
+    140,141,152,161,150,139,143,133,131,142,126,114,122,122,99,72,22,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,24,72,93,97,96,93,107,112,115,129,122,124,122,111,126,
+    121,114,115,112,116,120,138,138,131,131,131,144,139,142,147,145,146,150,155,156,152,153,149,159,164,161,162,164,177,168,157,148,138,145,149,147,136,145,135,133,129,128,122,117,106,77,29,0,
+    0,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,0,0,27,76,90,94,91,98,97,103,113,124,129,128,126,118,114,112,112,113,114,113,132,142,144,145,144,136,138,144,145,
+    145,143,147,148,145,142,144,152,154,158,161,160,144,142,137,132,147,141,127,130,124,129,127,125,123,127,112,74,33,1,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,1,1,0,2,21,60,88,103,107,96,95,95,98,103,110,111,115,118,116,116,110,101,97,103,117,122,128,128,129,134,136,126,131,138,135,145,149,147,133,129,139,144,136,139,136,135,149,
+    131,129,138,124,107,124,125,114,105,78,25,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,0,0,10,41,71,101,113,95,99,98,93,
+    101,110,113,113,113,112,113,110,108,108,114,119,134,144,136,127,128,135,136,138,139,140,134,132,146,149,134,131,125,121,126,123,124,125,123,110,112,105,99,68,34,0,0,1,1,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,0,0,0,17,48,74,94,95,93,89,99,104,108,107,109,116,118,119,116,121,123,120,130,130,131,
+    125,121,125,119,117,119,121,123,124,110,110,114,120,113,111,116,122,107,101,91,79,37,6,0,0,2,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,1,2,1,0,0,1,16,38,62,77,87,94,95,105,100,105,109,108,117,114,124,135,122,120,123,125,118,117,123,118,112,111,108,114,112,108,113,117,111,102,84,
+    83,65,20,7,0,0,0,1,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,0,0,0,0,
+    8,24,50,73,92,100,94,103,102,100,95,108,107,100,105,111,111,110,114,114,107,112,114,112,105,110,96,90,69,53,39,11,3,0,0,0,1,1,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,0,0,0,2,10,23,35,46,57,61,69,82,79,81,80,88,
+    92,95,88,84,91,73,62,58,42,24,14,2,0,0,0,0,0,2,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+};
+
+Shader LoadShaderParts(std::initializer_list<const char*> vs, std::initializer_list<const char*> fs, const char* name) {
     std::string v = "#version 330\n", f = "#version 330\n";
     for (const char* s : vs) v += s;
     for (const char* s : fs) f += s;
@@ -966,7 +1332,7 @@ static void SetU2(Shader s, const char* n, Vector2 v) { SetShaderValue(s, GetSha
 //  MESH BUILDING
 // =====================================================================
 // Uploads a non-indexed, flat-shaded mesh and frees the CPU copy
-static Mesh MakeMesh(const std::vector<Vector3>& pos, const std::vector<Vector3>& nrm, const std::vector<Color>* col) {
+Mesh MakeMesh(const std::vector<Vector3>& pos, const std::vector<Vector3>& nrm, const std::vector<Color>* col) {
     Mesh m = {};
     m.vertexCount   = (int)pos.size();
     m.triangleCount = (int)pos.size() / 3;
@@ -984,36 +1350,11 @@ static Mesh MakeMesh(const std::vector<Vector3>& pos, const std::vector<Vector3>
     return m;
 }
 
-// Collects flat-shaded triangles. Each triangle is turned so its normal faces 'outward'.
-struct MeshBuilder {
-    std::vector<Vector3> P, N;
-    std::vector<Color> C;
-    void tri(Vector3 a, Vector3 b, Vector3 c, Color ca, Color cb, Color cc, Vector3 outward) {
-        Vector3 n = Vector3CrossProduct(Vector3Subtract(b, a), Vector3Subtract(c, a));
-        float len = Vector3Length(n);
-        if (len < 1e-8f) return;                         // skip degenerate triangles (sphere poles)
-        n = Vector3Scale(n, 1.0f / len);
-        if (Vector3DotProduct(n, outward) < 0) { std::swap(b, c); std::swap(cb, cc); n = Vector3Negate(n); }
-        P.push_back(a); P.push_back(b); P.push_back(c);
-        N.push_back(n); N.push_back(n); N.push_back(n);
-        C.push_back(ca); C.push_back(cb); C.push_back(cc);
-    }
-    void tri(Vector3 a, Vector3 b, Vector3 c, Color col, Vector3 outward) { tri(a, b, c, col, col, col, outward); }
-    // face points away from the point 'inside'
-    void triIn(Vector3 a, Vector3 b, Vector3 c, Color col, Vector3 inside) {
-        Vector3 centre = Vector3Scale(Vector3Add(Vector3Add(a, b), c), 1.0f / 3.0f);
-        tri(a, b, c, col, col, col, Vector3Subtract(centre, inside));
-    }
-    bool empty() const { return P.empty(); }
-    size_t triangles() const { return P.size() / 3; }
-    Mesh build() const { return MakeMesh(P, N, &C); }
-};
-
 // Smooth-shaded height grid split into tiles (so each tile fits 16-bit indices)
-static void BuildTiledGrid(std::vector<Mesh>& out, const std::vector<float>& ax, const std::vector<float>& az,
+void BuildTiledGrid(std::vector<Mesh>& out, const std::vector<float>& ax, const std::vector<float>& az,
                            const std::function<float(float, float)>& heightFn,
                            const std::function<Color(float, float, float, float)>& colorFn, bool skirt,
-                           std::vector<float>* heightsOut = nullptr) {
+                           std::vector<float>* heightsOut) {        // (defaults to nullptr, see OceanHeader.h)
     int NX = (int)ax.size(), NZ = (int)az.size();
     std::vector<float> H(NX * NZ);
     std::vector<Vector3> Nn(NX * NZ);
@@ -1067,34 +1408,8 @@ static void BuildTiledGrid(std::vector<Mesh>& out, const std::vector<float>& ax,
         }
 }
 
-// Heights of a terrain grid, read back exactly as the triangles are drawn (same diagonal split),
-// so trees, coral and animals sit on the ground you see instead of floating above it.
-struct TerrainGrid {
-    std::vector<float> ax, az, H;
-    bool containsInner(float x, float z) const {   // skips the outer cell (its edge is pulled down as a skirt)
-        return ax.size() > 3 && x > ax[1] && x < ax[ax.size() - 2] && z > az[1] && z < az[az.size() - 2];
-    }
-    float at(float x, float z) const {
-        int NX = (int)ax.size(), NZ = (int)az.size();
-        int i = (int)(std::upper_bound(ax.begin(), ax.end(), x) - ax.begin()) - 1;
-        int j = (int)(std::upper_bound(az.begin(), az.end(), z) - az.begin()) - 1;
-        i = std::max(0, std::min(i, NX - 2)); j = std::max(0, std::min(j, NZ - 2));
-        float fx = Clamp((x - ax[i]) / (ax[i + 1] - ax[i]), 0.0f, 1.0f), fz = Clamp((z - az[j]) / (az[j + 1] - az[j]), 0.0f, 1.0f);
-        float A = H[j * NX + i], B = H[j * NX + i + 1], C = H[(j + 1) * NX + i], D = H[(j + 1) * NX + i + 1];
-        return (fx + fz <= 1.0f) ? A + (B - A) * fx + (C - A) * fz : D + (C - D) * (1.0f - fx) + (B - D) * (1.0f - fz);
-    }
-};
-struct GroundSampler {
-    TerrainGrid global;
-    std::vector<TerrainGrid> patches;   // detailed island patches drawn on top of the big terrain
-    float at(float x, float z) const {
-        for (const TerrainGrid& p : patches) if (p.containsInner(x, z)) return p.at(x, z);
-        return global.H.empty() ? 0.0f : global.at(x, z);
-    }
-};
-
 // Grid coordinates that are dense near the middle (where you are) and sparse far away
-static std::vector<float> WarpedAxis(int n, float R, float k) {
+std::vector<float> WarpedAxis(int n, float R, float k) {
     std::vector<float> a(n + 1);
     for (int i = 0; i <= n; i++) {
         float u = -1.0f + 2.0f * i / n;
@@ -1150,7 +1465,6 @@ static void AddBlob(MeshBuilder& mb, Rng& rng, Vector3 c, Vector3 rad, int rings
         }
 }
 
-enum TubeCap { CAP_NONE, CAP_SOLID, CAP_HOLLOW };
 // Cylinder/cone from p0 to p1. CAP_HOLLOW makes an open pipe end (tube coral).
 static void AddTube(MeshBuilder& mb, Vector3 p0, Vector3 p1, float r0, float r1, int sides,
                     Color c0, Color c1, Color capCol, TubeCap cap) {
@@ -1524,7 +1838,6 @@ static void AddSargassum(MeshBuilder& mb, Rng& rng, Vector3 base, float h) {
     ClampToSeaweedTop(mb, first);
 }
 
-struct Obstacle { float x, z, r, top; };
 static const float CORAL_SCALE = 5.0f;   // overall coral size (1 = the original size)
 
 // One cluster arranged like the sketch: rounded shapes at the back, the three main shapes in front, fillers around
@@ -1647,28 +1960,6 @@ static void AddFern(MeshBuilder& mb, Rng& rng, Vector3 base, float L) {
     }
 }
 
-// ---------------- ICE (Fram Strait) ----------------
-// An iceberg's shape, kept for collisions: radius around it (A directions) at each height level
-struct BergShape {
-    Vector3 pos;
-    static const int A = 48;
-    std::vector<float> levelY;          // heights of the levels, top (cliff rim) to bottom
-    std::vector<float> R;               // levelY.size() * A radii
-    float top = 0;                      // highest point
-    int type = 0;
-    std::vector<Vector3> spots;         // flat places on top (local), where penguins can stand
-    float radiusAt(float y, float ang) const {   // 0 when y is above / below the berg
-        if (levelY.empty() || y > levelY.front() + 0.5f || y < levelY.back()) return 0.0f;
-        int l = 0;
-        while (l + 1 < (int)levelY.size() - 1 && y < levelY[l + 1]) l++;
-        float t = Clamp((levelY[l] - y) / fmaxf(levelY[l] - levelY[l + 1], 0.001f), 0.0f, 1.0f);
-        float fa = ang / (2.0f * PI) * A; fa -= floorf(fa / A) * A;
-        int a0 = (int)fa % A, a1 = (a0 + 1) % A; float u = fa - floorf(fa);
-        float r0 = Lerp(R[l * A + a0], R[l * A + a1], u), r1 = Lerp(R[(l + 1) * A + a0], R[(l + 1) * A + a1], u);
-        return Lerp(r0, r1, t);
-    }
-};
-enum BergType { BERG_TABULAR, BERG_DOME, BERG_PINNACLE, BERG_BLOCKY };
 // Builds a realistic iceberg: a snowy top (flat table, dome, or jagged spires), sheer striped cliffs with a
 // wave-cut notch at the waterline, and a much bigger body under the water glowing turquoise.
 static Mesh BuildIceberg(BergShape& sh, int type, float R0, float seed) {
@@ -1878,21 +2169,6 @@ static Mesh BuildBirdWingMesh() {   // right wing, root at x = 0
 //  Each species has a body shape, a colour pattern and a behaviour (school size, speed, how high
 //  above the reef it swims). The smallest fish are drawn a little larger than life so you can see them.
 // =====================================================================
-enum FishShape   { BODY_DISC, BODY_IDOL, BODY_SMALL, BODY_TORPEDO, BODY_LONG, BODY_SHARK, BODY_SQUID, BODY_JELLY };
-enum FishPattern { PAT_GRADIENT, PAT_CLOWN, PAT_EMPEROR, PAT_BLUETANG, PAT_IDOL, PAT_SAILFIN, PAT_TROUT,
-                   PAT_PARROT, PAT_BUTTERFLY, PAT_BARRACUDA, PAT_SHARK, PAT_PICASSO, PAT_REGAL, PAT_WRASSE };
-struct FishSpecies {
-    const char* name;
-    FishShape shape;
-    FishPattern pattern;
-    float lenMin, lenMax;      // body length, metres
-    int schools, perSchool;    // how many groups, fish per group
-    float speed;               // cruising speed, m/s
-    float hMin, hMax;          // how high above the bottom it likes to swim, metres (or depth, see below)
-    Vector3 c1, c2, c3;        // pattern colours (c3 = fins and tail)
-    int loc = 0;               // 0 = Great Barrier Reef, 1 = Monterey Canyon, 2 = Fram Strait
-    bool fromSurface = false;  // true: hMin/hMax are depths below the surface instead of heights above the bottom
-};
 static const FishSpecies FISH[] = {
     { "Blue-green chromis",      BODY_SMALL,   PAT_GRADIENT,  0.14f, 0.20f, 5, 30, 0.6f, 1.0f,  4.0f, { 0.35f, 0.80f, 0.80f }, { 0.75f, 0.95f, 0.90f }, { 0.55f, 0.90f, 0.88f } },
     { "Orange sea goldie",       BODY_SMALL,   PAT_GRADIENT,  0.14f, 0.20f, 4, 25, 0.6f, 1.5f,  5.0f, { 1.00f, 0.50f, 0.30f }, { 1.00f, 0.75f, 0.60f }, { 1.00f, 0.40f, 0.55f } },
@@ -1944,7 +2220,7 @@ static const FishSpecies FISH[] = {
 };
 static const int FISH_SPECIES = sizeof(FISH) / sizeof(FISH[0]);
 static const float FISH_SIZE_SCALE  = 2.5f;   // fish under 1.2 m are drawn this many times bigger (big animals stay life-size)
-static const int   FISH_COUNT_SCALE = 3;      // every species except the monsters gets this many times more schools
+// every small species gets Gfx().fishScale times more schools (3 on High)
 
 // Body colour at u (0 = tail end .. 1 = snout) and v (-1 = belly .. 1 = back); n = 0..1 noise for spots
 static Vector3 FishColor(const FishSpecies& s, float u, float v, float n) {
@@ -2129,34 +2405,11 @@ static Mesh BuildFishMesh(const FishSpecies& s, uint32_t seed) {
     return mb.build();
 }
 
-struct FishSchool { int sp; Vector3 pos, vel, target; float speed; std::vector<int> members; };
-struct Fish { int school; Vector3 pos, vel, offset; float len, phase, yaw, pitch; };
-struct SeaTurtle { Vector3 pos, vel, target; float yaw, pitch, seed; };
-struct Walker { Vector3 pos; float heading, speed, seed; };   // crabs walking along the deep seafloor
-
-struct Particle { Vector3 p, v; float life, maxLife, size, seed; };
-struct Floe { float x, z, scale, rot; };
-struct Orca { Vector3 pos, vel; float phase, breath, seed; int pod; Vector3 slot; };
-// A penguin: standing on a floe (floe >= 0), on an iceberg (berg >= 0), or swimming (both -1)
-struct Penguin { int floe, berg; Vector3 at; float yaw, seed; bool walker; };
-struct CoralChunk { int cx, cz; Mesh mesh; std::vector<Obstacle> obs; };
-struct FarTile {                   // low-detail seabed life for a 200 x 200 m square (see UpdateFarTiles)
-    int tx, tz;
-    Mesh merged;                   // the whole tile in one mesh
-    std::vector<Mesh> sub;         // the same split into its 25 chunks (only for tiles close to you)
-    bool split;
-    int level;                     // 0 = everything, 1 / 2 = only things bigger than 1 m / 2 m (for far-away tiles)
-    Vector3 centre; float radius;  // bounding sphere, to skip tiles that are off screen
-};
-struct Bird { Vector3 c; float R, alt, speed, a0, seed; bool follow; };   // follow = gull that drifts along with you
-struct Critter { Vector3 base; Vector3 seaward; float seed; };
-
 static const float CHUNK = 40.0f;          // coral is built in 40 m squares around you
-static const int   CHUNK_RANGE = 3;        // ... this many squares in every direction
-static int ChunkRange(int) { return CHUNK_RANGE; }   // past this, the far tiles take over
+static int ChunkRange(int) { return Gfx().chunkRange; }   // this many squares in every direction (3 on High); past this, the far tiles take over
 static const int   TILE_CHUNKS = 5;        // far seabed tiles are 5 x 5 chunks = 200 x 200 m
 static const float TILE = CHUNK * TILE_CHUNKS;
-static const float VIEW_DIST = 2000.0f;    // everything is drawn out to 2 km
+static float ViewDist() { return Gfx().viewDist; }   // everything is drawn out to this far (2 km on High)
 static const float FAR_MIN_SIZE[3] = { 0.0f, 1.0f, 2.0f };   // far tiles: smallest object kept at each level...
 static const float FAR_LEVEL_DIST[2] = { 600.0f, 1200.0f };  // ...and where the levels start (each about 1.5 pixels)
 static const float SHORE_EXTENT = 5000.0f; // shore map covers -5000..5000 m
@@ -2166,151 +2419,15 @@ static const float EYE = 2.2f;             // eye height above the waves when fl
 //  INTERACTIVE WATER: a 64 x 64 m patch around you that follows the wave equation.
 //  Splashes and your wake spread out as real rings at ~2.4 m/s, bounce off each other and fade.
 // =====================================================================
-struct RippleSim {
-    static const int N = 256;
-    float cell = 0.25f;                       // metres per cell
-    int ox = 0, oz = 0;                       // world cell index of the patch corner
-    std::vector<float> prev, cur, next, damp;
-    float acc = 0;
 
-    void reset(float px, float pz) {
-        prev.assign(N * N, 0.0f); cur.assign(N * N, 0.0f); next.assign(N * N, 0.0f); damp.assign(N * N, 1.0f);
-        for (int j = 0; j < N; j++)
-            for (int i = 0; i < N; i++) {      // soft "sponge" border so ripples fade out instead of bouncing off the edge
-                int edge = std::min(std::min(i, N - 1 - i), std::min(j, N - 1 - j));
-                damp[j * N + i] = 0.9985f * (edge < 24 ? 0.92f + 0.08f * edge / 24.0f : 1.0f);
-            }
-        ox = (int)floorf(px / cell) - N / 2; oz = (int)floorf(pz / cell) - N / 2;
-        acc = 0;
-    }
-    static void shift(std::vector<float>& a, int dx, int dz) {
-        std::vector<float> b(N * N, 0.0f);
-        for (int j = 0; j < N; j++) {
-            int sj = j + dz; if (sj < 0 || sj >= N) continue;
-            for (int i = 0; i < N; i++) { int si = i + dx; if (si >= 0 && si < N) b[j * N + i] = a[sj * N + si]; }
-        }
-        a.swap(b);
-    }
-    void follow(float px, float pz) {          // keep the patch centred on you
-        int nx = (int)floorf(px / cell) - N / 2, nz = (int)floorf(pz / cell) - N / 2;
-        int dx = nx - ox, dz = nz - oz;
-        if (dx == 0 && dz == 0) return;
-        if (abs(dx) >= N || abs(dz) >= N) { reset(px, pz); return; }
-        shift(prev, dx, dz); shift(cur, dx, dz);
-        ox = nx; oz = nz;
-    }
-    void impulse(float x, float z, float radius, float amount) {   // push the water down (-) or up (+)
-        float gx = x / cell - ox, gz = z / cell - oz;
-        int r = (int)ceilf(radius * 2.0f / cell);
-        for (int j = (int)gz - r; j <= (int)gz + r; j++)
-            for (int i = (int)gx - r; i <= (int)gx + r; i++) {
-                if (i < 1 || j < 1 || i > N - 2 || j > N - 2) continue;
-                float d2 = ((i - gx) * (i - gx) + (j - gz) * (j - gz)) * cell * cell;
-                float v = amount * expf(-d2 / (radius * radius));
-                cur[j * N + i] += v; prev[j * N + i] += v;     // move the water without flinging it
-            }
-    }
-    void step(float dt) {
-        const float c = 2.4f, DT = 1.0f / 120.0f;
-        const float k = (c * DT / cell) * (c * DT / cell);
-        acc += dt;
-        for (int n = 0; acc >= DT && n < 8; n++) {
-            acc -= DT;
-            for (int j = 1; j < N - 1; j++)
-                for (int i = 1; i < N - 1; i++) {
-                    int id = j * N + i;
-                    float lap = cur[id - 1] + cur[id + 1] + cur[id - N] + cur[id + N] - 4.0f * cur[id];
-                    next[id] = (2.0f * cur[id] - prev[id] + k * lap) * damp[id];
-                }
-            std::swap(prev, cur); std::swap(cur, next);
-        }
-    }
-    float heightAt(float x, float z) const {
-        int i = (int)roundf(x / cell) - ox, j = (int)roundf(z / cell) - oz;
-        if (i < 0 || j < 0 || i >= N || j >= N || cur.empty()) return 0.0f;
-        return cur[j * N + i];
-    }
-};
-
-// A sea monster's pose: where it is, which way it faces, how wide its jaws are open
-struct MonsterPose { Vector3 pos, fwd, up; float jaw, tail, scale; };
-struct Lurker { Vector3 home, pos, fwd; float angle, radius, speed, height, seed; };
-// A piece of rubbish (or a dead fish): 'rank' 0..1 decides from what pollution level on it's there
-struct Litter { Vector3 pos; float yaw, roll, scale, rank, seed, depthFrac; int kind; bool ok; };
-
-struct World {
-    int loc = -1;
-    std::vector<Mesh> terrain, islandPatches, vegetation;
-    std::vector<CoralChunk> chunks;
-    std::vector<FarTile> tiles;                   // low-detail seabed life out to 2 km
-    std::unordered_set<long long> tileKeys;
-    Texture2D shoreTex = {};
-    std::vector<Mesh> bergs;
-    std::vector<BergShape> bergShape;   // where each iceberg is and its outline (for bumping into it)
-    // Fram Strait extras: lighthouse, orcas, penguins (see FRAM EXTRAS)
-    Mesh isletMesh = {}, towerMesh = {}, orcaBody = {}, orcaFlukes = {}, penguinMesh = {};
-    BergShape isletShape;
-    bool hasLighthouse = false;
-    Vector3 isletPos = {}, beaconPos = {};
-    std::vector<Orca> orcas;
-    std::vector<Penguin> penguins;
-    Mesh floeMesh = {};
-    std::vector<Floe> floes;
-    Mesh turtleMesh = {}, crabMesh = {}, birdBody = {}, birdWing = {};
-    std::vector<Bird> birds;
-    std::vector<Critter> turtles, crabs;
-    OceanWave waves[WAVE_COUNT];
-    float waveAmp = 0;
-    float time = 0;
-    std::vector<Particle> plankton, ambient, spray, rays, bubbles;
-    float sprayAcc = 0;
-    RippleSim ripple;
-    float bobVel = 0;            // vertical speed while floating (buoyancy)
-    GroundSampler ground;        // the terrain as it is drawn
-    std::vector<Mesh> fishMesh;  // one per species
-    std::vector<FishSchool> schools;
-    std::vector<Fish> fish;
-    std::vector<SeaTurtle> swimmers;
-    std::vector<Walker> walkers;
-    float fov = 70.0f, fovTarget = 70.0f;   // mouse-wheel zoom
-    float clock = 0;             // seconds since you arrived (for the time of day)
-    float timeShift = 0;         // hours added with J / taken away with H
-    float timeHold = 0;          // how long J or H has been held
-    float year = 1950.0f;        // timeline year (N / B): pollution builds up as it goes on. Kept when you switch location.
-    float yearHold = 0;          // how long N or B has been held
-    float breath = 2.0f;         // seconds until you breathe out bubbles
-    // player
-    Vector3 pos = { 0, 3, 0 };
-    Vector3 vel = { 0, 0, 0 };
-    float yaw = 0, pitch = -0.08f;
-    float dive = 0;              // metres below the floating eye height (0 = at the surface, never negative)
-    bool under = false;
-    bool lampOff = false;        // F switches your flashlight off / on
-    Vector3 up = { 0, 1, 0 };
-    int lookSkip = 0;
-    // ---- pollution (gets worse with the year, see Pollution) ----
-    std::vector<Mesh> trashMesh;          // one per TrashKind
-    std::vector<Litter> floating, sunk, deadFish, deadMonsters;
-    std::vector<Particle> micro;          // microplastics: life = when it shows up (0..1), maxLife = colour
-    // ---- sea monsters at the bottom of the canyon and the Fram Strait (see MONSTERS) ----
-    Mesh monBody = {}, monUpper = {}, monLower = {}, monTail = {};
-    std::vector<Lurker> lurkers;
-    float scareT = -1.0f;        // seconds into the jumpscare (-1 = none happening)
-    float scareCooldown = 0.0f;  // seconds until one can happen again
-    float bottomTime = 0.0f;     // how long you've been down at the bottom
-    float scareDelay = 2.0f;     // ...how long before one comes for you
-    float scareSide = 0.0f, scaleScare = 1.0f;
-    Vector3 scareHold = {}, scareAway = {};
-    MonsterPose scarePose = {};
-    float shake = 0.0f;          // camera shake (metres)
-};
-
+static Vector3 CurrentAt(const World& w, float y);   // the water's flow (tide + ocean current), see SEA STATE
+static void UpdateSeaState(World& w);
 static float Rand01() { return GetRandomValue(0, 100000) / 100000.0f; }
 static float RandRange(float a, float b) { return a + (b - a) * Rand01(); }
 
-static void UnloadMeshes(std::vector<Mesh>& v) { for (Mesh& m : v) UnloadMesh(m); v.clear(); }
+void UnloadMeshes(std::vector<Mesh>& v) { for (Mesh& m : v) UnloadMesh(m); v.clear(); }
 static void UnloadFarTile(FarTile& t);
-static void UnloadWorld(World& w) {
+void UnloadWorld(World& w) {
     UnloadMeshes(w.trashMesh);
     UnloadMeshes(w.terrain); UnloadMeshes(w.islandPatches); UnloadMeshes(w.vegetation); UnloadMeshes(w.bergs); UnloadMeshes(w.fishMesh);
     for (CoralChunk& c : w.chunks) if (c.mesh.vertexCount > 0) UnloadMesh(c.mesh);
@@ -2485,7 +2602,6 @@ static void FarCoralCluster(MeshBuilder& mb, Rng& rng, const GroundSampler& gs, 
 // far = build the low-detail version (small things like seagrass and sea stars are left out).
 // minSize (far only) = also leave out anything smaller than this many metres: from far enough away it would be
 // smaller than a pixel and just flicker.
-enum DeepKind { DK_BUBBLEGUM, DK_BAMBOO, DK_SPONGE, DK_ANEMONE, DK_SOFT };
 static void AddDeepGarden(MeshBuilder& mb, int loc, const GroundSampler& gs, int cx, int cz, bool far, float minSize, std::vector<Obstacle>* obs) {
     const float MIN_DEPTH = 40.0f;                        // anything deeper than 40 m
     const int CELLS = 6;
@@ -2908,7 +3024,7 @@ static void UnsplitFarTile(FarTile& t) {
     t.sub.clear();
     t.split = false;
 }
-static int FarLevel(float d) { return d < FAR_LEVEL_DIST[0] ? 0 : d < FAR_LEVEL_DIST[1] ? 1 : 2; }
+static int FarLevel(float d) { float k = Gfx().farLodScale; return d < FAR_LEVEL_DIST[0] * k ? 0 : d < FAR_LEVEL_DIST[1] * k ? 1 : 2; }
 static FarTile BuildFarTile(int loc, const GroundSampler& gs, int tx, int tz, int level) {
     FarTile t = {};
     t.tx = tx; t.tz = tz; t.level = level;
@@ -2936,7 +3052,7 @@ static void UpdateFarTiles(World& w, int maxBuild) {
     for (size_t i = 0; i < w.tiles.size();) {
         FarTile& t = w.tiles[i];
         float d = TileDist(w, t.tx, t.tz);
-        if (d > VIEW_DIST + 250.0f) {
+        if (d > ViewDist() + 250.0f) {
             w.tileKeys.erase(CellKey(t.tx, t.tz));
             UnloadFarTile(t);
             w.tiles[i] = w.tiles.back();
@@ -2958,13 +3074,13 @@ static void UpdateFarTiles(World& w, int maxBuild) {
         i++;
     }
     int ptx = (int)floorf(w.pos.x / TILE), ptz = (int)floorf(w.pos.z / TILE);
-    int R = (int)ceilf(VIEW_DIST / TILE) + 1;
+    int R = (int)ceilf(ViewDist() / TILE) + 1;
     for (int built = 0; built < maxBuild; built++) {
         int bx = 0, bz = 0; float best = 1e9f;
         for (int dz = -R; dz <= R; dz++)
             for (int dx = -R; dx <= R; dx++) {
                 float d = TileDist(w, ptx + dx, ptz + dz);
-                if (d > VIEW_DIST || d >= best || w.tileKeys.count(CellKey(ptx + dx, ptz + dz))) continue;
+                if (d > ViewDist() || d >= best || w.tileKeys.count(CellKey(ptx + dx, ptz + dz))) continue;
                 best = d; bx = ptx + dx; bz = ptz + dz;
             }
         if (best > 1e8f) break;
@@ -3076,7 +3192,6 @@ static Texture2D BuildShoreMap() {
     return t;
 }
 
-
 // ---------------- Fish behaviour ----------------
 static float ObstacleTop(const World& w, float x, float z) {   // top of any coral under (x, z), or -1000
     int cx = (int)floorf(x / CHUNK), cz = (int)floorf(z / CHUNK);
@@ -3113,7 +3228,7 @@ static Vector3 PickSpot(const World& w, Vector3 around, float rMin, float rMax, 
 static float WrapPi(float a) { while (a > PI) a -= 2 * PI; while (a < -PI) a += 2 * PI; return a; }
 // How far from you an animal of this length lives (and is drawn): about 200 m for small fish, 2 km for monsters.
 // Past that it would be smaller than a pixel anyway.
-static float LifeRange(float len) { return Clamp(140.0f + 150.0f * len, 140.0f, VIEW_DIST); }
+static float LifeRange(float len) { return Clamp(140.0f + 150.0f * len, 140.0f, ViewDist()); }
 static float SpeciesRange(const FishSpecies& S) { return LifeRange(S.lenMax * (S.lenMax < 1.2f ? FISH_SIZE_SCALE : 1.0f)); }
 // A spot near the edge of an animal's range, roughly ahead of where you're going - so a fish that drifted
 // too far away comes back from the distance and swims into view, instead of appearing next to you.
@@ -3131,7 +3246,7 @@ static void SpawnLife(World& w) {
         const FishSpecies& S = FISH[sp];
         if (S.loc != w.loc) continue;
         float sizeScale = S.lenMax < 1.2f ? FISH_SIZE_SCALE : 1.0f;
-        int schools = S.lenMax < 3.0f ? S.schools * FISH_COUNT_SCALE : S.schools;
+        int schools = S.lenMax < 3.0f ? S.schools * Gfx().fishScale : S.schools;
         float range = SpeciesRange(S);
         schools *= (int)Clamp(roundf(range / 250.0f), 1.0f, 4.0f);   // big animals roam a bigger area, so there are more of them
         for (int k = 0; k < schools; k++) {
@@ -3291,7 +3406,6 @@ static void UpdateLife(World& w, float dt) {
 //  Built from blocks, each face split into little squares of slightly different shades (a pixel-art look).
 //  Long boxy jaws lined with teeth, a glowing lure on a stalk over the mouth, ragged fins at the tail.
 // =====================================================================
-struct BlockPalette { Color c[4]; };
 static const BlockPalette PAL_HIDE  = { { { 14, 18, 28, 255 }, { 24, 31, 44, 255 }, { 36, 45, 60, 255 }, { 54, 66, 84, 255 } } };
 static const BlockPalette PAL_BELLY = { { { 22, 26, 36, 255 }, { 34, 40, 54, 255 }, { 46, 54, 70, 255 }, { 62, 72, 90, 255 } } };
 static const BlockPalette PAL_GUMS  = { { { 70, 10, 16, 255 }, { 96, 16, 24, 255 }, { 120, 26, 34, 255 }, { 50, 6, 12, 255 } } };
@@ -3425,12 +3539,12 @@ static float WrapAxis(float p, float c, float half);
 static float Pollution(float year) { return powf(Clamp((year - 1950.0f) / 150.0f, 0.0f, 1.0f), 1.15f); }
 
 // ---------------- Climate change in the Fram Strait, by year ----------------
-// Sea ice: Arctic sea-ice extent in November has fallen ~4.9% per decade since satellites began in 1979 (relative to
+// Sea ice: Arctic sea-ice extent in October has fallen ~9.8% per decade since satellites began in 1979 (relative to
 // the 1981-2010 average; NSIDC). Before 1979 there's no satellite record, so it stays at the 1979 level; after 2025 the
 // same trend just carries on (a straight line, not a climate model). 1.0 = the 1981-2010 average.
 static float SeaIceFraction(float year) {
     float y = fmaxf(year, 1979.0f);
-    return Clamp(1.0f - 0.049f * (y - 1995.5f) / 10.0f, 0.0f, 1.2f);
+    return Clamp(1.0f - 0.098f * (y - 1995.5f) / 10.0f, 0.0f, 1.2f);
 }
 // Icebergs melt faster in warmer water: they shrink with the upper-ocean warming (~0.3 °C per decade since 1982, the
 // trend used for the water temperature). 1.0 = their size in 1982 and before; ~0.3 by 2100.
@@ -3444,7 +3558,7 @@ static float PenguinsAlive(float year) { return Lerp(1.0f, 0.3f, Clamp((year - 2
 // Orcas: as the sea ice that used to keep them out disappears, killer whales are moving into the Arctic (e.g. Kimber
 // et al. 2025). More of them the less ice there is: 3 in the 1970s, ~7 today, up to 14 by 2100.
 static int OrcaCount(float year) {
-    float lost = Clamp((1.08f - SeaIceFraction(year)) / 0.6f, 0.0f, 1.0f);
+    float lost = Clamp((SeaIceFraction(1979.0f) - SeaIceFraction(year)) / SeaIceFraction(1979.0f), 0.0f, 1.0f);
     return (int)roundf(Lerp(3.0f, 14.0f, lost));
 }
 // How big an iceberg is this year (0 = it has melted away completely)
@@ -3454,7 +3568,7 @@ static float BergScaleOf(float year, const BergShape& b) {
 }
 // Is this ice floe still there this year (fewer as the sea ice declines), and how big
 static float FloeScaleOf(float year, int i, float scale) {
-    float ice = Clamp(SeaIceFraction(year) / 1.08f, 0.0f, 1.0f);
+    float ice = Clamp(SeaIceFraction(year) / SeaIceFraction(1979.0f), 0.0f, 1.0f);
     if (Hash2i(i, 4711) > ice) return 0.0f;
     return scale * (0.6f + 0.4f * ice);
 }
@@ -3464,8 +3578,6 @@ static int PenguinFate(float year, float seed) {
     return r < P ? 0 : r < P + 0.4f * (1.0f - P) ? 1 : 2;
 }
 
-enum TrashKind { TR_BOTTLE_CLEAR, TR_BOTTLE_GREEN, TR_BAG_WHITE, TR_BAG_BLUE, TR_CAN, TR_FOAM, TR_TYRE, TR_JERRYCAN,
-                 TR_FLIPFLOP, TR_NET, TR_BUOY, TR_CRATE, TRASH_KINDS };
 static const float TRASH_SCALE[TRASH_KINDS] = { 2.6f, 2.6f, 2.2f, 2.2f, 3.2f, 1.6f, 1.4f, 1.7f, 2.6f, 1.2f, 2.0f, 1.4f };
 
 static void TrashBox(MeshBuilder& mb, Vector3 mn, Vector3 mx, Color c, Matrix m = MatrixIdentity()) {
@@ -3641,19 +3753,19 @@ static void UpdatePollution(World& w, float dt) {
         float ox = L.pos.x, oz = L.pos.z;
         L.pos.x = WrapAxis(L.pos.x, w.pos.x, FLOAT_HALF); L.pos.z = WrapAxis(L.pos.z, w.pos.z, FLOAT_HALF);
         if (ox != L.pos.x || oz != L.pos.z) PlaceLitter(w.loc, L, true);
-        L.pos.x += 0.05f * dt; L.pos.z += 0.03f * dt;                                   // drifting with the current
+        { Vector3 c = CurrentAt(w, 0.0f); L.pos.x += c.x * dt; L.pos.z += c.z * dt; }  // drifting with the current
     }
     for (Litter& L : w.deadFish) {
         float ox = L.pos.x, oz = L.pos.z;
         L.pos.x = WrapAxis(L.pos.x, w.pos.x, DEAD_HALF); L.pos.z = WrapAxis(L.pos.z, w.pos.z, DEAD_HALF);
         if (ox != L.pos.x || oz != L.pos.z) PlaceLitter(w.loc, L, true);
-        L.pos.x += 0.05f * dt; L.pos.z += 0.03f * dt;
+        { Vector3 c = CurrentAt(w, 0.0f); L.pos.x += c.x * dt; L.pos.z += c.z * dt; }
     }
     for (Litter& L : w.deadMonsters) {
         float ox = L.pos.x, oz = L.pos.z;
         L.pos.x = WrapAxis(L.pos.x, w.pos.x, CARCASS_HALF); L.pos.z = WrapAxis(L.pos.z, w.pos.z, CARCASS_HALF);
         if (ox != L.pos.x || oz != L.pos.z) L.ok = LocationHeight(w.loc, L.pos.x, L.pos.z) < -20.0f;
-        L.pos.x += 0.04f * dt; L.pos.z += 0.025f * dt;
+        { Vector3 c = CurrentAt(w, 0.0f); L.pos.x += c.x * dt; L.pos.z += c.z * dt; }
     }
     for (Litter& L : w.sunk) {
         float ox = L.pos.x, oz = L.pos.z;
@@ -3662,6 +3774,7 @@ static void UpdatePollution(World& w, float dt) {
     }
     if (!w.under) return;
     for (Particle& p : w.micro) {
+        { Vector3 c = CurrentAt(w, p.p.y); p.p.x += c.x * dt; p.p.z += c.z * dt; }
         p.p.x += (p.v.x + 0.05f * sinf(w.time * 0.6f + p.seed)) * dt;
         p.p.y += (p.v.y + 0.03f * sinf(w.time * 0.9f + p.seed * 2.0f)) * dt;
         p.p.z += (p.v.z + 0.05f * cosf(w.time * 0.5f + p.seed)) * dt;
@@ -3895,7 +4008,7 @@ static void SpawnFramExtras(World& w) {
         w.penguins.push_back({ -1, -1, { RandRange(-4.0f, 4.0f), RandRange(-1.5f, 1.5f), RandRange(-4.0f, 4.0f) }, 0, RandRange(0, 100), false });
 }
 
-static void BuildWorld(World& w, int loc) {
+void BuildWorld(World& w, int loc) {
     float keepYear = w.year;
     UnloadWorld(w);
     w.year = keepYear;
@@ -3909,6 +4022,8 @@ static void BuildWorld(World& w, int loc) {
                    [loc](float x, float z, float h, float ny) { return TerrainColor(loc, x, z, h, ny); }, false, &w.ground.global.H);
     w.ground.global.ax = ax; w.ground.global.az = ax;
     MakeWaves(e, w.waves, &w.waveAmp);
+    for (int i = 0; i < WAVE_COUNT; i++) w.baseWaves[i] = w.waves[i];
+    w.baseWaveAmp = w.waveAmp;
 
     if (loc == 0) {   // Great Barrier Reef: detailed islands, plants, animals, coral
         for (int k = 0; k < REEF_ISLAND_COUNT; k++) {
@@ -3979,7 +4094,7 @@ static void BuildWorld(World& w, int loc) {
 
     // Particles suspended in the water
     float top = -(w.waveAmp + 0.6f);
-    for (int i = 0; i < 900; i++) {
+    for (int i = 0; i < Gfx().plankton; i++) {
         Particle p = {};
         p.p = { RandRange(-40, 40), RandRange(-38.0f, top), RandRange(-40, 40) };
         p.v = { RandRange(-0.05f, 0.05f), RandRange(-0.06f, 0.0f), RandRange(-0.05f, 0.05f) };
@@ -4081,8 +4196,8 @@ static void SpawnBubbles(World& w, Vector3 at, int count, float spread) {
 }
 
 // ---------------- Monsters: lurking, and the jumpscare when you reach the bottom ----------------
-static Sound g_scareSound = {};          // made in main() (see MakeScareSound); silent if there's no audio device
-static bool  g_haveAudio = false;
+Sound g_scareSound = {};          // made in main() (see MakeScareSound); silent if there's no audio device
+bool  g_haveAudio = false;
 
 // ---------------- Fram extras: moving the orcas and penguins ----------------
 static Vector3 BeaconBeamDir(const World& w) {                    // the lighthouse turns once every 10 s (two beams)
@@ -4248,7 +4363,7 @@ static void UpdateMonsters(World& w, Camera3D& cam, Vector3 look, Vector3 right,
     }
 }
 
-static void UpdateOcean(World& w, Camera3D& cam, float dt) {
+void UpdateOcean(World& w, Camera3D& cam, float dt) {
     const OceanEnv& e = ENVS[w.loc];
     dt = fminf(dt, 0.05f);          // the first frame after loading can be long
     w.time += dt;
@@ -4275,6 +4390,7 @@ static void UpdateOcean(World& w, Camera3D& cam, float dt) {
     if (tdir != 0.0f) { w.yearHold += dt; if (w.yearHold > 0.4f) w.year += tdir * 15.0f * dt; }
     else { w.yearHold = 0.0f; w.year = roundf(w.year); }
     w.year = Clamp(w.year, 1950.0f, 2100.0f);
+    UpdateSeaState(w);                               // waves and tide for this time of day
     const float sens = 0.0025f * (w.fov / 70.0f);
     w.yaw   -= md.x * sens;
     w.pitch  = Clamp(w.pitch - md.y * sens, -1.5f, 1.5f);
@@ -4295,6 +4411,10 @@ static void UpdateOcean(World& w, Camera3D& cam, float dt) {
     if (Vector3Length(wish) > 0) wish = Vector3Scale(Vector3Normalize(wish), speed);
     w.vel = Vector3Lerp(w.vel, wish, 1.0f - expf(-dt * 3.5f));      // a little drag, like water
 
+    {   // the current pushes you along too (you can swim against it)
+        Vector3 c = CurrentAt(w, w.pos.y);
+        w.pos.x += c.x * dt; w.pos.z += c.z * dt;
+    }
     w.pos.x += w.vel.x * dt;
     w.pos.z += w.vel.z * dt;
     w.dive  -= w.vel.y * dt;
@@ -4392,9 +4512,8 @@ static void UpdateOcean(World& w, Camera3D& cam, float dt) {
 
     // ---- Particles ----
     float top = -(w.waveAmp + 0.6f);
-    // Fram Strait: the West Spitsbergen Current carries the water north (world -X here), strongest near the top
-    Vector3 northW = { -1.0f, 0.0f, 0.0f };
-    auto current = [&](float y) { return w.loc == 2 ? Vector3Scale(northW, 0.02f + 0.10f * expf(fminf(y, 0.0f) / 600.0f)) : Vector3{ 0, 0, 0 }; };
+    // the water flows: the tide (and in the Fram Strait the West Spitsbergen Current) carries everything along
+    auto current = [&](float y) { return CurrentAt(w, y); };
     for (Particle& p : w.plankton) {
         Vector3 cur = current(p.p.y);
         p.p.x += cur.x * dt; p.p.z += cur.z * dt;
@@ -4492,15 +4611,6 @@ static void BeginMode3DFar(Camera3D cam, float nearP, float farP, float aspect) 
     rlEnableDepthTest();
 }
 
-struct OceanGfx {
-    Shader sky, world, water, fish;
-    Material skyMat, worldMat, waterMat, fishMat;
-    Mesh skyMesh;
-    std::vector<Mesh> waterMesh;
-    Texture2D dot, ray, whiteTex, rippleTex;
-    RenderTexture2D scene, sceneCopy;   // the frame is drawn here first so the water can show what's under it
-};
-
 // The deeper you go, the darker everything gets (darkest at the bottom of each location)
 static float DepthDarkness(const World& w) {
     static const float floorDepth[3] = { 22.0f, 983.0f, 2460.0f };   // reef lagoon, Monterey canyon floor, Fram Strait floor at HG-IV
@@ -4519,6 +4629,69 @@ static float TimeOfDay(const World& w) {
     float h = fmodf(START_HOUR[w.loc] + w.clock / 3600.0f + w.timeShift, 24.0f);
     return h < 0 ? h + 24.0f : h;
 }
+// ---------------- SEA STATE: the wind waves and the tidal current change through the day ----------------
+// Wind: an afternoon sea breeze builds the short, choppy waves (and whitecaps) and dies down at night; the long swell
+// from far away hardly changes. Monterey Bay is famous for its strong afternoon sea breeze; the reef's trade winds
+// pick up a little after midday; out in the Fram Strait there is almost no daily cycle.
+static const float WIND_DAILY[3] = { 0.15f, 0.40f, 0.05f };   // how much stronger at the peak (and weaker at night)
+static const float WIND_PEAK[3]  = { 14.0f, 15.0f, 14.0f };   // hour of the strongest wind
+// Tides, from the real positions of the moon and the sun (see MoonAt / SunCoords):
+//  - the moon's pull raises two bulges, so the main tide (M2) comes in twice per lunar day (every 12 h 25 min),
+//    highest a fixed time after the moon passes overhead (or underfoot)
+//  - the sun's pull (S2) is about half as strong: when sun and moon line up (new and full moon) they add up to big
+//    spring tides; at the quarter moons they partly cancel into small neap tides
+//  - when the moon is far north or south of the equator, one of the two daily tides gets bigger than the other
+//    (the diurnal tide, strongest in Monterey's "mixed" tides)
+// Amplitudes are rough typical values for these places, not tide tables.
+static const float TIDE_M2[3]    = { 0.70f, 0.50f, 0.25f };   // m, lunar semi-diurnal
+static const float TIDE_S2[3]    = { 0.30f, 0.13f, 0.08f };   // m, solar semi-diurnal
+static const float TIDE_D[3]     = { 0.15f, 0.37f, 0.06f };   // m, diurnal (at the moon's largest declination)
+static const float TIDE_LAG[3]   = { 2.5f, 1.0f, 3.0f };      // hours from the moon passing overhead to high water
+static const float TIDE_SPEED[3] = { 0.45f, 0.10f, 0.05f };   // m/s: tidal current when the water rises / falls fastest
+static const float TIDE_DIR[3]   = { 315.0f, 90.0f, 0.0f };   // compass direction of the flood (reef: NW along the shelf; Monterey: into the bay)
+static Vector3 CompassToWorld(int loc, float compassDeg) {
+    float az = (FACING[loc] - compassDeg) * DEG2RAD;          // world azimuth: 0 = ahead at spawn (+Z), + = left (+X)
+    return { sinf(az), 0, cosf(az) };
+}
+static double LocalHours(const World& w) { return START_HOUR[w.loc] + w.clock / 3600.0 + w.timeShift; }   // keeps counting past midnight
+static float TideHeightAt(int loc, double localHours) {       // metres above mean sea level
+    double d = SiteJD(loc, localHours) - 2451545.0;
+    SkyBody m = MoonCoords(d), sn = SunCoords(d);
+    double Hm = HourAngle(m, d, loc), Hs = HourAngle(sn, d, loc);
+    double lag = TIDE_LAG[loc];
+    double decl = sin(2.0 * m.dec) / sin(2.0 * 23.44 * DEG2RAD);   // the moon's declination makes one daily tide bigger
+    return (float)(TIDE_M2[loc] * cos(2.0 * Hm - 2.0 * PI * lag / 12.42) + TIDE_S2[loc] * cos(2.0 * Hs - 2.0 * PI * lag / 12.0)
+                 + TIDE_D[loc] * decl * cos(Hm - 2.0 * PI * lag / 24.84));
+}
+static float TideNow(const World& w) {                        // tidal current: +1 = strongest flood (rising), -1 = strongest ebb
+    double h = LocalHours(w);
+    float rate = (TideHeightAt(w.loc, h + 0.1) - TideHeightAt(w.loc, h - 0.1)) / 0.2f;   // metres per hour
+    float maxRate = 2.0f * PI / 12.42f * (TIDE_M2[w.loc] + TIDE_S2[w.loc]) + 2.0f * PI / 24.84f * TIDE_D[w.loc];
+    return Clamp(rate / maxRate, -1.0f, 1.0f);
+}
+static Vector3 CurrentAt(const World& w, float y) {
+    Vector3 c = Vector3Scale(CompassToWorld(w.loc, TIDE_DIR[w.loc]), TIDE_SPEED[w.loc] * TideNow(w));
+    float depth = fmaxf(-y, 0.0f);
+    c = Vector3Scale(c, 1.0f - 0.4f * SmoothStepF(0.0f, 300.0f, depth));        // tidal flow runs through the whole water column
+    if (w.loc == 2) c = Vector3Add(c, Vector3Scale(CompassToWorld(2, 0.0f), 0.02f + 0.10f * expf(-depth / 600.0f)));   // + the West Spitsbergen Current, north
+    return c;
+}
+static void UpdateSeaState(World& w) {
+    float h = TimeOfDay(w);
+    w.windFactor = 1.0f + WIND_DAILY[w.loc] * cosf(2.0f * PI * (h - WIND_PEAK[w.loc]) / 24.0f);
+    w.waveAmp = 0.0f;
+    float var = 0.0f;
+    for (int i = 0; i < WAVE_COUNT; i++) {
+        float t = (float)i / (WAVE_COUNT - 1);                 // 0 = long swell .. 1 = short chop
+        float f = 1.0f + (w.windFactor - 1.0f) * (0.3f + 0.7f * t);
+        w.waves[i] = w.baseWaves[i];
+        w.waves[i].steep *= f;
+        float a = w.waves[i].steep * w.waves[i].length / (2.0f * PI);
+        w.waveAmp += a;
+        var += 0.5f * a * a;
+    }
+    w.waveHs = 4.0f * sqrtf(var);                    // Hs = 4 x the standard deviation of the surface height
+}
 // The sun right now: direction in the world (y = up) and its height above the horizon in degrees
 static Vector3 SunNow(const World& w, float* elevation = nullptr) {
     float el, compass;
@@ -4528,7 +4701,7 @@ static Vector3 SunNow(const World& w, float* elevation = nullptr) {
     return { cosf(e) * sinf(az), sinf(e), cosf(e) * cosf(az) };
 }
 // How much daylight there is (1 = as bright as this place's noon, 0 = night). Twilight fades over the
-// sun's last degrees below the horizon (the Fram Strait in November never gets past twilight).
+// sun's last degrees below the horizon.
 static float Daylight(const World&, float el) {
     return SmoothStepF(-14.0f, 4.0f, el);     // full day once the sun is 4 deg up; twilight fades out by 14 deg below
 }
@@ -4545,12 +4718,23 @@ static void SetEnvUniforms(Shader s, const World& w, Vector3 camPos) {
     Vector3 sunCol = Vector3Scale(Vector3Lerp(e.sunColor, { 1.0f, 0.55f, 0.30f }, dusk), sunUp);
     Vector3 zen = Vector3Lerp({ 0.012f, 0.018f, 0.045f }, Vector3Lerp(e.skyZenith, { 0.28f, 0.32f, 0.55f }, dusk * 0.6f), day);
     Vector3 hor = Vector3Lerp({ 0.03f, 0.04f, 0.08f }, Vector3Lerp(e.skyHorizon, { 0.98f, 0.58f, 0.36f }, dusk * 0.8f), day);
+    MoonInfo moon = MoonAt(w.loc, LocalHours(w));
+    float moonUp = SmoothStepF(-1.0f, 2.0f, moon.altitude);
+    if (sunUp < 0.02f && moonUp > 0.0f) {                  // at night the moon lights the world: dim, cold, by how full it is
+        sunDir = moon.dir;
+        sunCol = Vector3Scale({ 0.60f, 0.66f, 0.80f }, 0.12f * moon.illum * SmoothStepF(-1.0f, 10.0f, moon.altitude) * (1.0f - day));
+        sunUp = 0.0f;
+    }
     SetU3(s, "sunDir", sunDir);
     SetU3(s, "sunColor", Vector3Lerp(sunCol, Vector3Scale({ 0.95f, 0.84f, 0.68f }, sunUp), 0.45f * pol));
+    SetU3(s, "moonDir", moon.dir);
+    SetU1(s, "moonOn", moonUp);
+    SetU1(s, "moonIllum", moon.illum);
+    SetU1(s, "moonSouth", SITE_LAT[w.loc] < 0.0f ? 1.0f : 0.0f);
     SetU3(s, "skyZenith", Vector3Lerp(zen, Vector3Scale({ 0.50f, 0.52f, 0.54f }, day), 0.6f * pol));
     SetU3(s, "skyHorizon", Vector3Lerp(hor, Vector3Scale({ 0.74f, 0.70f, 0.62f }, day), 0.65f * pol));
     SetU1(s, "daylight", day);
-    SetU1(s, "aurora", w.loc == 2 ? 1.0f - day : 0.0f);   // northern lights over the Fram Strait in the polar night
+    SetU1(s, "aurora", w.loc == 2 ? 1.0f - day : 0.0f);   // northern lights over the Fram Strait at night
     SetU1(s, "beaconOn", w.hasLighthouse ? 1.0f : 0.0f);
     SetU3(s, "beaconPos", w.beaconPos);
     SetU3(s, "beaconDir", BeaconBeamDir(w));
@@ -4570,7 +4754,7 @@ static void SetEnvUniforms(Shader s, const World& w, Vector3 camPos) {
     SetU3(s, "lampDir", { sinf(w.yaw) * cosf(w.pitch), sinf(w.pitch), cosf(w.yaw) * cosf(w.pitch) });
     SetU3(s, "fishWag", { 0, 0, 0 });
     SetU1(s, "waveAmp", w.waveAmp);
-    SetU1(s, "foamAmount", e.foam);
+    SetU1(s, "foamAmount", e.foam * powf(w.windFactor, 2.0f));   // more whitecaps when the breeze is up
     SetU1(s, "surfaceAlpha", 0.3f);
     SetU1(s, "hasShoreMap", w.shoreTex.id > 0 ? 1.0f : 0.0f);
     SetU1(s, "shoreExtent", SHORE_EXTENT);
@@ -4608,6 +4792,100 @@ static void Tri2(Vector2 a, Vector2 b, Vector2 c, Color col) {
     DrawTriangle(a, b, c, col);
 }
 // Compass rose (north always up) with an arrow showing which way you are looking. heading: 0 = N, 90 = E
+
+// ---------------- Controls card (bottom-left): a little picture of each key or the mouse, lit while in use ----------------
+static const Color CTRL_ACCENT = { 130, 210, 255, 255 };
+static void DrawKeycap(float x, float y, float wdt, float hgt, const char* label, bool down, int font) {
+    float depth = std::max(2.0f, hgt * 0.12f);
+    Rectangle base = { x, y + depth, wdt, hgt - depth };               // the key's side, peeking out underneath
+    Rectangle top  = { x, y + (down ? depth : 0.0f), wdt, hgt - depth }; // pressed keys sink down onto it
+    DrawRectangleRounded(base, 0.3f, 6, Fade(BLACK, 0.55f));
+    DrawRectangleRounded(top, 0.3f, 6, down ? Fade(CTRL_ACCENT, 0.9f) : Color{ 60, 72, 88, 235 });
+    DrawRectangleRoundedLinesEx(top, 0.3f, 6, 1.0f, down ? WHITE : Fade(WHITE, 0.45f));
+    int tw = MeasureText(label, font);
+    DrawText(label, (int)(x + (wdt - tw) / 2), (int)(top.y + (top.height - font) / 2), font, down ? Color{ 15, 25, 40, 255 } : WHITE);
+}
+static void DrawArrowHead(Vector2 tip, Vector2 dir, float size, Color c) {   // small filled triangle pointing along dir
+    Vector2 side = { -dir.y, dir.x };
+    Vector2 b = Vector2Subtract(tip, Vector2Scale(dir, size));
+    Vector2 p1 = Vector2Add(b, Vector2Scale(side, size * 0.6f)), p2 = Vector2Subtract(b, Vector2Scale(side, size * 0.6f));
+    DrawTriangle(tip, p2, p1, c); DrawTriangle(tip, p1, p2, c);      // both windings, so it shows whichever way round
+}
+static void DrawMouseIcon(float cx, float cy, float wdt, float hgt, bool moving, bool wheel, bool showWheelArrows) {
+    Rectangle body = { cx - wdt / 2, cy - hgt / 2, wdt, hgt };
+    DrawRectangleRounded(body, 0.9f, 12, moving ? Fade(CTRL_ACCENT, 0.35f) : Color{ 60, 72, 88, 235 });
+    DrawRectangleRoundedLinesEx(body, 0.9f, 12, 1.0f, moving ? WHITE : Fade(WHITE, 0.45f));
+    float split = body.y + hgt * 0.42f;
+    DrawLineEx({ body.x + 2, split }, { body.x + wdt - 2, split }, 1.0f, Fade(WHITE, 0.45f));   // the two buttons
+    DrawLineEx({ cx, body.y + 1 }, { cx, split }, 1.0f, Fade(WHITE, 0.45f));
+    Rectangle wh = { cx - wdt * 0.13f, body.y + hgt * 0.12f, wdt * 0.26f, hgt * 0.24f };       // the wheel
+    DrawRectangleRounded(wh, 1.0f, 6, wheel ? CTRL_ACCENT : Fade(WHITE, 0.75f));
+    float a = wdt * 0.36f;
+    Color ac = moving || wheel ? CTRL_ACCENT : Fade(WHITE, 0.6f);
+    if (showWheelArrows) {   // up / down beside the wheel
+        DrawArrowHead({ cx + wdt * 0.5f + a * 1.3f, wh.y + wh.height * 0.5f - a * 1.5f }, { 0, -1 }, a, ac);
+        DrawArrowHead({ cx + wdt * 0.5f + a * 1.3f, wh.y + wh.height * 0.5f + a * 1.5f }, { 0, 1 }, a, ac);
+    } else {                 // look around: arrows on all four sides
+        float gx = wdt * 0.5f + a * 1.2f, gy = hgt * 0.5f + a * 1.0f;
+        DrawArrowHead({ cx - gx, cy }, { -1, 0 }, a, ac); DrawArrowHead({ cx + gx, cy }, { 1, 0 }, a, ac);
+        DrawArrowHead({ cx, cy - gy }, { 0, -1 }, a, ac); DrawArrowHead({ cx, cy + gy }, { 0, 1 }, a, ac);
+    }
+}
+static void DrawControlsCard(const World& w, int sw, int sh, int small) {
+    (void)sw;
+    enum Icon { IC_LOOK, IC_ZOOM, IC_WASD, IC_SHIFT, IC_SPACE, IC_CTRL, IC_BN, IC_HJ, IC_F, IC_ESC };
+    struct Cell { Icon icon; const char* label; };
+    static const Cell cells[10] = {
+        { IC_LOOK, "Look" },  { IC_ZOOM, "Zoom" },
+        { IC_WASD, "Swim" },  { IC_SHIFT, "Faster" },
+        { IC_SPACE, "Rise" }, { IC_CTRL, "Dive" },
+        { IC_BN, "Year" },    { IC_HJ, "Time of day" },
+        { IC_F, "Flashlight" }, { IC_ESC, "Back" },
+    };
+    float u = small * 1.25f;                                     // one key
+    int kf = std::max(9, (int)(u * 0.5f)), lf = std::max(10, (int)(small * 0.85f));
+    float iconW = 2.6f * u, rowH = 1.75f * u, pad = u * 0.45f, gap = u * 0.35f;
+    float colW[2] = { 0, 0 };
+    for (int i = 0; i < 10; i++) colW[i % 2] = std::max(colW[i % 2], iconW + gap + (float)MeasureText(cells[i].label, lf));
+    float colGap = u * 0.9f;
+    float cw = pad * 2 + colW[0] + colGap + colW[1], ch = pad * 2 + rowH * 5;
+    float x0 = 20.0f, y0 = sh - ch - 20.0f;
+    DrawRectangleRounded({ x0, y0, cw, ch }, 0.08f, 8, Fade(BLACK, 0.4f));
+    DrawRectangleRoundedLinesEx({ x0, y0, cw, ch }, 0.08f, 8, 1.0f, Fade(WHITE, 0.15f));
+
+    Vector2 md = GetMouseDelta();
+    bool looking = md.x * md.x + md.y * md.y > 0.5f, zooming = fabsf(w.fov - w.fovTarget) > 0.3f;
+    for (int i = 0; i < 10; i++) {
+        float cx = x0 + pad + (i % 2) * (colW[0] + colGap), cy = y0 + pad + (i / 2) * rowH;
+        float mid = cy + rowH / 2, ic = cx + iconW / 2;          // centre of the icon area
+        switch (cells[i].icon) {
+        case IC_LOOK: DrawMouseIcon(ic, mid, u * 0.75f, u * 1.15f, looking, false, false); break;
+        case IC_ZOOM: DrawMouseIcon(ic - u * 0.25f, mid, u * 0.75f, u * 1.15f, false, zooming, true); break;
+        case IC_WASD: {
+            float m = u * 0.78f, g = u * 0.08f, x = ic - (3 * m + 2 * g) / 2, y = mid - (2 * m + g) / 2;
+            DrawKeycap(x + m + g, y, m, m, "W", IsKeyDown(KEY_W), kf);
+            DrawKeycap(x, y + m + g, m, m, "A", IsKeyDown(KEY_A), kf);
+            DrawKeycap(x + m + g, y + m + g, m, m, "S", IsKeyDown(KEY_S), kf);
+            DrawKeycap(x + 2 * (m + g), y + m + g, m, m, "D", IsKeyDown(KEY_D), kf);
+        } break;
+        case IC_SHIFT: DrawKeycap(ic - u * 1.0f, mid - u / 2, u * 2.0f, u, "Shift", IsKeyDown(KEY_LEFT_SHIFT), kf); break;
+        case IC_SPACE: DrawKeycap(ic - u * 1.3f, mid - u / 2, u * 2.6f, u, "Space", IsKeyDown(KEY_SPACE), kf); break;
+        case IC_CTRL:  DrawKeycap(ic - u * 0.8f, mid - u / 2, u * 1.6f, u, "Ctrl", IsKeyDown(KEY_LEFT_CONTROL), kf); break;
+        case IC_BN:
+            DrawKeycap(ic - u * 1.05f, mid - u / 2, u, u, "B", IsKeyDown(KEY_B), kf);
+            DrawKeycap(ic + u * 0.05f, mid - u / 2, u, u, "N", IsKeyDown(KEY_N), kf);
+            break;
+        case IC_HJ:
+            DrawKeycap(ic - u * 1.05f, mid - u / 2, u, u, "H", IsKeyDown(KEY_H), kf);
+            DrawKeycap(ic + u * 0.05f, mid - u / 2, u, u, "J", IsKeyDown(KEY_J), kf);
+            break;
+        case IC_F:   DrawKeycap(ic - u / 2, mid - u / 2, u, u, "F", IsKeyDown(KEY_F), kf); break;
+        case IC_ESC: DrawKeycap(ic - u * 0.65f, mid - u / 2, u * 1.3f, u, "Esc", IsKeyDown(KEY_ESCAPE), kf); break;
+        }
+        DrawText(cells[i].label, (int)(cx + iconW + gap), (int)(mid - lf / 2.0f), lf, Fade(WHITE, 0.9f));
+    }
+}
+
 static void DrawCompass(float cx, float cy, float r, float heading, int fontSize) {
     Vector2 c = { cx, cy };
     auto at = [&](float deg, float rad) {      // screen point at a compass bearing, 'rad' px from the centre
@@ -4768,7 +5046,7 @@ static void DrawSeabed(const World& w, Camera3D cam, float aspect, OceanGfx& g) 
 static void DrawAnimals(const World& w, Camera3D cam, OceanGfx& g) {
     float t = w.time;
     for (const Critter& c : w.turtles) {        // crawl slowly up and down the beach
-        if (Vector3Distance(c.base, cam.position) > VIEW_DIST) continue;
+        if (Vector3Distance(c.base, cam.position) > ViewDist()) continue;
         float s = sinf(t * 0.12f + c.seed) * 2.5f, ds = cosf(t * 0.12f + c.seed);
         float x = c.base.x + c.seaward.x * s, z = c.base.z + c.seaward.z * s;
         float yaw = atan2f(c.seaward.x, c.seaward.z) + (ds < 0 ? PI : 0.0f);
@@ -5039,7 +5317,201 @@ static void DrawMonsters(const World& w, Camera3D cam, OceanGfx& g) {
     rlDrawRenderBatchActive(); rlEnableDepthMask();
 }
 
-static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh) {
+// ---------------- Conditions card (top-left): every reading with a little picture ----------------
+static const Color ICON_BODY = { 60, 72, 88, 235 };
+static Color TempColor(float c) { float t = Clamp((c + 2.0f) / 32.0f, 0.0f, 1.0f); return ColorFromHSV(215.0f * (1.0f - t), 0.7f, 0.95f); }
+static void DrawThermometer(float cx, float cy, float h, float tempC, bool air) {
+    float tw = h * 0.24f, br = h * 0.19f, top = cy - h / 2, bulbY = cy + h / 2 - br;
+    Color col = TempColor(tempC), edge = Fade(WHITE, 0.45f);
+    DrawRectangleRounded({ cx - tw / 2, top, tw, bulbY - top }, 1.0f, 6, ICON_BODY);
+    DrawRectangleRoundedLinesEx({ cx - tw / 2, top, tw, bulbY - top }, 1.0f, 6, 1.0f, edge);
+    DrawCircleV({ cx, bulbY }, br, ICON_BODY);
+    DrawCircleLinesV({ cx, bulbY }, br, edge);
+    float f = Clamp((tempC + 5.0f) / 40.0f, 0.06f, 1.0f);                // -5 .. 35 C fills the tube
+    float fillTop = bulbY - (bulbY - top - tw * 0.35f) * f;
+    DrawRectangleRounded({ cx - tw * 0.22f, fillTop, tw * 0.44f, bulbY - fillTop }, 1.0f, 4, col);
+    DrawCircleV({ cx, bulbY }, br * 0.68f, col);
+    for (int i = 1; i <= 3; i++) { float y = top + (bulbY - top) * i / 4.0f; DrawLineEx({ cx + tw / 2 + 1, y }, { cx + tw / 2 + h * 0.1f, y }, 1.0f, edge); }
+    float sx = cx - tw / 2 - h * 0.28f;                                     // what it's measuring, on the left
+    if (air) {   // wind
+        for (int i = 0; i < 3; i++) { float y = cy - h * 0.25f + i * h * 0.17f, len = h * (i == 1 ? 0.26f : 0.18f);
+            DrawLineEx({ sx - len / 2, y }, { sx + len / 2, y }, 1.5f, Fade(WHITE, 0.7f)); }
+    } else {     // a drop of water
+        float r = h * 0.11f, dy = cy + h * 0.05f;
+        DrawCircleV({ sx, dy }, r, Color{ 110, 180, 235, 255 });
+        Tri2({ sx, dy - r * 2.3f }, { sx - r * 0.95f, dy - r * 0.3f }, { sx + r * 0.95f, dy - r * 0.3f }, Color{ 110, 180, 235, 255 });
+    }
+}
+static void DrawDepthGauge(float cx, float cy, float h, float frac, bool under) {   // surface at the top, seafloor at the bottom
+    float bw = h * 0.28f;
+    Rectangle bar = { cx - bw / 2, cy - h / 2, bw, h };
+    DrawRectangleGradientV((int)bar.x, (int)bar.y, (int)bar.width, (int)bar.height, Color{ 90, 190, 235, 255 }, Color{ 5, 15, 45, 255 });
+    DrawRectangle((int)bar.x, (int)(bar.y + h - 3), (int)bw, 3, Color{ 150, 120, 80, 255 });   // the seafloor
+    DrawRectangleLinesEx(bar, 1.0f, Fade(WHITE, 0.45f));
+    float y = bar.y + h * Clamp(frac, 0.0f, 1.0f);
+    DrawLineEx({ bar.x - 2, y }, { bar.x + bw + 2, y }, 2.0f, under ? CTRL_ACCENT : WHITE);
+    Tri2({ bar.x - 3, y }, { bar.x - h * 0.2f, y - h * 0.1f }, { bar.x - h * 0.2f, y + h * 0.1f }, under ? CTRL_ACCENT : WHITE);
+}
+static void DrawSeafloorIcon(float cx, float cy, float h) {
+    float gy = cy + h * 0.3f, wdt = h * 0.9f;
+    DrawLineEx({ cx, cy - h * 0.45f }, { cx, gy - h * 0.22f }, 2.0f, Fade(WHITE, 0.75f));          // down to the floor
+    DrawArrowHead({ cx, gy - h * 0.1f }, { 0, 1 }, h * 0.14f, Fade(WHITE, 0.75f));
+    for (int i = 0; i < 5; i++) {                                                               // bumpy sand
+        float x = cx - wdt / 2 + wdt * i / 4.0f;
+        DrawCircleV({ x, gy + h * 0.06f }, h * 0.1f + (i % 2) * h * 0.04f, Color{ 150, 120, 80, 255 });
+    }
+    DrawRectangle((int)(cx - wdt / 2 - h * 0.08f), (int)(gy + h * 0.06f), (int)(wdt + h * 0.16f), (int)(h * 0.12f), Color{ 150, 120, 80, 255 });
+}
+static void DrawFishIcon(float cx, float cy, float h, float health) {
+    Color c = ColorLerp(Color{ 130, 135, 140, 255 }, Color{ 255, 170, 70, 255 }, health);   // goes grey as the sea gets dirtier
+    float rx = h * 0.36f, ry = h * 0.2f;
+    Tri2({ cx + rx * 0.7f, cy }, { cx + rx * 1.45f, cy - ry * 1.1f }, { cx + rx * 1.45f, cy + ry * 1.1f }, c);   // tail
+    DrawEllipse((int)(cx - rx * 0.2f), (int)cy, rx, ry, c);
+    DrawCircleV({ cx - rx * 0.75f, cy - ry * 0.25f }, h * 0.045f, Color{ 15, 25, 40, 255 });
+}
+static void DrawTideIcon(float cx, float cy, float h, float level, float flow) {   // level -1 .. 1, flow > 0 rising
+    float bw = h * 0.5f;
+    Rectangle box = { cx - bw / 2 - h * 0.12f, cy - h / 2, bw, h };
+    float wy = box.y + box.height * (0.5f - 0.42f * Clamp(level, -1.0f, 1.0f));
+    DrawRectangle((int)box.x, (int)wy, (int)box.width, (int)(box.y + box.height - wy), Color{ 60, 140, 200, 255 });
+    DrawRectangleLinesEx(box, 1.0f, Fade(WHITE, 0.45f));
+    for (int i = 1; i < 4; i++) { float y = box.y + box.height * i / 4.0f; DrawLineEx({ box.x, y }, { box.x + bw * 0.3f, y }, 1.0f, Fade(WHITE, 0.45f)); }
+    float ax = box.x + bw + h * 0.25f, a = h * 0.17f;
+    Color up = flow > 0.15f ? CTRL_ACCENT : Fade(WHITE, 0.25f), dn = flow < -0.15f ? CTRL_ACCENT : Fade(WHITE, 0.25f);
+    DrawArrowHead({ ax, cy - h * 0.38f }, { 0, -1 }, a, up);
+    DrawArrowHead({ ax, cy + h * 0.38f }, { 0, 1 }, a, dn);
+}
+static void DrawCurrentIcon(float cx, float cy, float h, float screenAngleDeg, float strength) {   // 0 = straight ahead of you
+    float r = h * 0.45f;
+    DrawCircleV({ cx, cy }, r, ICON_BODY);
+    DrawCircleLinesV({ cx, cy }, r, Fade(WHITE, 0.45f));
+    DrawLineEx({ cx, cy - r }, { cx, cy - r + h * 0.1f }, 2.0f, Fade(WHITE, 0.6f));          // tick = the way you're facing
+    float a = screenAngleDeg * DEG2RAD;
+    Vector2 d = { sinf(a), -cosf(a) };
+    float len = r * (0.45f + 0.45f * Clamp(strength, 0.0f, 1.0f));
+    Vector2 tip = { cx + d.x * len, cy + d.y * len }, tail = { cx - d.x * len * 0.7f, cy - d.y * len * 0.7f };
+    DrawLineEx(tail, tip, 2.0f, CTRL_ACCENT);
+    DrawArrowHead({ tip.x + d.x * 2, tip.y + d.y * 2 }, d, h * 0.16f, CTRL_ACCENT);
+}
+static void DrawWavesIcon(float cx, float cy, float h, float hs) {
+    float amp = h * 0.08f * Clamp(0.4f + hs / 1.5f, 0.4f, 2.0f), wdt = h * 0.95f;
+    for (int row = 0; row < 2; row++) {
+        float by = cy - h * 0.15f + row * h * 0.32f;
+        Vector2 prev = { 0, 0 };
+        for (int i = 0; i <= 16; i++) {
+            float t = i / 16.0f;
+            Vector2 p = { cx - wdt / 2 + wdt * t, by - amp * sinf(t * 2.0f * PI * 1.5f + row * 1.2f) };
+            if (i > 0) DrawLineEx(prev, p, 2.0f, row == 0 ? Color{ 140, 205, 245, 255 } : Color{ 70, 140, 200, 255 });
+            prev = p;
+        }
+    }
+}
+static void DrawIcebergIcon(float cx, float cy, float h, float frac) {
+    float s = 0.35f + 0.65f * sqrtf(Clamp(frac, 0.0f, 1.0f)), wy = cy + h * 0.1f, wdt = h * 0.5f * s;
+    DrawRectangle((int)(cx - h * 0.5f), (int)wy, (int)h, (int)(h * 0.4f), Color{ 40, 90, 140, 200 });       // sea
+    Vector2 top[5] = { { cx - wdt, wy }, { cx - wdt * 0.45f, wy - h * 0.38f * s }, { cx + wdt * 0.1f, wy - h * 0.5f * s }, { cx + wdt * 0.6f, wy - h * 0.22f * s }, { cx + wdt, wy } };
+    for (int i = 1; i < 4; i++) Tri2(top[0], top[i], top[i + 1], Color{ 235, 245, 250, 255 });
+    Tri2({ cx - wdt * 1.1f, wy }, { cx + wdt * 1.1f, wy }, { cx + wdt * 0.2f, wy + h * 0.36f * s }, Color{ 150, 200, 225, 200 });   // most of it hides underwater
+    DrawLineEx({ cx - h * 0.5f, wy }, { cx + h * 0.5f, wy }, 1.0f, Fade(WHITE, 0.5f));
+}
+static void DrawMoonPhaseIcon(float cx, float cy, float r, float phase, bool south) {   // lit part drawn line by line
+    DrawCircleV({ cx, cy }, r, Color{ 38, 44, 58, 255 });
+    float k = cosf(2.0f * PI * phase);
+    int ri = (int)ceilf(r);
+    for (int yi = -ri; yi <= ri; yi++) {
+        float y = (float)yi + 0.5f;
+        if (fabsf(y) > r) continue;
+        float hw = sqrtf(r * r - y * y), a, b;
+        if (phase < 0.5f) { a = hw * k; b = hw; } else { a = -hw; b = -hw * k; }   // waxing: right side lit (northern sky)
+        if (south) { float t = a; a = -b; b = -t; }                             // and the other way round down south
+        if (b > a) DrawRectangleRec({ cx + a, cy + y - 0.5f, b - a, 1.0f }, Color{ 235, 233, 222, 255 });
+    }
+    DrawCircleLinesV({ cx, cy }, r, Fade(WHITE, 0.35f));
+}
+
+static void DrawInfoCard(const World& w, const char* name, float x0, float y0, int small, int big) {
+    float seabed = LocationHeight(w.loc, w.pos.x, w.pos.z), floorDepth = fmaxf(-seabed, 1.0f);
+    float depthNow = w.under ? fmaxf(-w.pos.y, 0.0f) : 0.0f;
+    float waterT = WaterTemperature(w.loc, depthNow, w.year), airT = AIR_TEMP[w.loc];
+    float health = 1.0f - 0.8f * powf(Pollution(w.year), 1.3f);
+    Vector3 c = CurrentAt(w, w.under ? w.pos.y : 0.0f);
+    float spd = sqrtf(c.x * c.x + c.z * c.z);
+    float curCompass = fmodf(FACING[w.loc] - atan2f(c.x, c.z) * RAD2DEG + 720.0f, 360.0f);
+    float heading = FACING[w.loc] - w.yaw * RAD2DEG;
+    static const char* DIRS[8] = { "N", "NE", "E", "SE", "S", "SW", "W", "NW" };
+    float flow = TideNow(w), height = TideHeightAt(w.loc, LocalHours(w));
+    float amp = TIDE_M2[w.loc] + TIDE_S2[w.loc] + TIDE_D[w.loc];
+    MoonInfo mi = MoonAt(w.loc, LocalHours(w));
+    float spring = cosf(4.0f * PI * mi.phase);
+    std::string phaseName = MoonPhaseName(mi.phase);
+    phaseName[0] = (char)toupper(phaseName[0]);
+    bool south = SITE_LAT[w.loc] < 0.0f;
+
+    std::vector<std::vector<InfoCell>> rows = {
+        { { IC_DEPTH, "Depth", w.under ? FormatMetres(-w.pos.y) : "At the surface" },
+          { IC_FLOOR, w.under ? "Seafloor below you" : "Seafloor below the surface", FormatMetres(fmaxf(w.under ? w.pos.y - seabed : -seabed, 0.0f)) } },
+        { { IC_WATER, "Water", TextFormat("%.1f°C", waterT) }, { IC_AIR, "Air", TextFormat("%.0f°C", airT) } },
+        { { IC_TIDE, "Tide", TextFormat("%+.2f m, %s", height, fabsf(flow) < 0.15f ? "turning" : flow > 0 ? "rising" : "falling") },
+          { IC_CURRENT, "Current", TextFormat("%.2f m/s toward %s", spd, DIRS[(int)roundf(curCompass / 45.0f) % 8]) } },
+        { { IC_WAVES, "Waves", TextFormat("%.1f m", w.waveHs) }, { IC_FISH, "Active fish", TextFormat("%d", (int)(w.fish.size() * health)) } },
+    };
+    if (w.loc == 2) rows.push_back({ { IC_ICE, "Sea ice (October)", TextFormat("%d%% of the 1981-2010 average", (int)roundf(SeaIceFraction(w.year) * 100.0f)) } });
+    rows.push_back({ { IC_MOON, "Moon", phaseName + (spring > 0.5f ? ", spring tides" : spring < -0.5f ? ", neap tides" : "") } });
+
+    float u = small * 1.25f;
+    int lf = std::max(10, (int)(small * 0.78f)), vf = small;
+    float iconW = 1.5f * u, gap = u * 0.35f, pad = u * 0.5f, colGap = u * 0.9f;
+    float rowH = std::max(1.45f * u, (float)(lf + vf + 8)), stripH = u * 1.0f;
+    auto cellW = [&](const InfoCell& ce) { return iconW + gap + (float)std::max(MeasureText(ce.label.c_str(), lf), MeasureText(ce.value.c_str(), vf)); };
+    float col0 = 0, col1 = 0, single = (float)MeasureText(name, big);
+    for (auto& r : rows) {
+        if (r.size() == 2) { col0 = std::max(col0, cellW(r[0])); col1 = std::max(col1, cellW(r[1])); }
+        else single = std::max(single, cellW(r[0]));
+    }
+    float stripW = 8 * u * 0.85f;
+    float innerW = std::max({ col0 + colGap + col1, single, stripW });
+    float headH = big + u * 0.35f;
+    float cw = pad * 2 + innerW, ch = pad * 2 + headH + rowH * rows.size() + stripH;
+    DrawRectangleRounded({ x0, y0, cw, ch }, 0.06f, 8, Fade(BLACK, 0.4f));
+    DrawRectangleRoundedLinesEx({ x0, y0, cw, ch }, 0.06f, 8, 1.0f, Fade(WHITE, 0.15f));
+    DrawText(name, (int)(x0 + pad), (int)(y0 + pad), big, WHITE);
+
+    float y = y0 + pad + headH;
+    for (auto& r : rows) {
+        for (size_t k = 0; k < r.size(); k++) {
+            const InfoCell& ce = r[k];
+            float cx = x0 + pad + (k == 1 ? col0 + colGap : 0.0f), mid = y + rowH / 2, ic = cx + iconW / 2, ih = rowH * 0.78f;
+            switch (ce.icon) {
+            case IC_DEPTH:   DrawDepthGauge(ic + u * 0.1f, mid, ih, depthNow / floorDepth, w.under); break;
+            case IC_FLOOR:   DrawSeafloorIcon(ic, mid, ih); break;
+            case IC_WATER:   DrawThermometer(ic + u * 0.15f, mid, ih, waterT, false); break;
+            case IC_AIR:     DrawThermometer(ic + u * 0.15f, mid, ih, airT, true); break;
+            case IC_TIDE:    DrawTideIcon(ic, mid, ih, height / amp, flow); break;
+            case IC_CURRENT: DrawCurrentIcon(ic, mid, ih, curCompass - heading, spd / 0.5f); break;
+            case IC_WAVES:   DrawWavesIcon(ic, mid, ih, w.waveHs); break;
+            case IC_FISH:    DrawFishIcon(ic - u * 0.1f, mid, ih, health); break;
+            case IC_ICE:     DrawIcebergIcon(ic, mid, ih, SeaIceFraction(w.year)); break;
+            case IC_MOON:    DrawMoonPhaseIcon(ic, mid, ih * 0.42f, mi.phase, south); break;
+            }
+            float tx = cx + iconW + gap, ty = mid - (lf + vf + 3) / 2.0f;
+            DrawText(ce.label.c_str(), (int)tx, (int)ty, lf, Fade(WHITE, 0.55f));
+            DrawText(ce.value.c_str(), (int)tx, (int)(ty + lf + 3), vf, WHITE);
+        }
+        y += rowH;
+    }
+    // the moon's whole cycle, with where we are in it
+    float sp = u * 0.85f, sx = x0 + pad + sp / 2, sy = y + stripH * 0.4f, rr = u * 0.28f;
+    int nowIdx = (int)floorf(fmodf(mi.phase * 8.0f + 0.5f, 8.0f));
+    for (int i = 0; i < 8; i++) {
+        float mx = sx + i * sp;
+        if (i == nowIdx) DrawCircleV({ mx, sy }, rr + 3.0f, Fade(CTRL_ACCENT, 0.9f));
+        DrawMoonPhaseIcon(mx, sy, rr, i / 8.0f, south);
+    }
+    float mk = sx + fmodf(mi.phase * 8.0f + 0.0f, 8.0f) * sp;                 // exact spot, between the icons
+    Tri2({ mk, sy + rr + 5 }, { mk - u * 0.14f, sy + rr + 5 + u * 0.2f }, { mk + u * 0.14f, sy + rr + 5 + u * 0.2f }, CTRL_ACCENT);
+}
+
+void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh) {
     const OceanEnv& e = ENVS[w.loc];
     ClearBackground(ToColor(e.waterDeep));
 
@@ -5212,29 +5684,14 @@ static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh)
     // ---- HUD ----
     if (w.under) DrawRectangle(0, 0, sw, sh, Fade(ToColor(Vector3Scale(e.waterDeep, 0.6f)), 0.12f));
     int big = sh / 26, small = sh / 48;
-    float seabed = LocationHeight(w.loc, w.pos.x, w.pos.z);
     int fps = GetFPS();                                                     // frame-rate counter, top left
     Color fpsCol = fps >= 60 ? LIME : fps >= 30 ? YELLOW : RED;
     const char* fpsTxt = TextFormat("FPS: %d", fps);
     DrawText(fpsTxt, 24 + 1, 14 + 1, small, Fade(BLACK, 0.5f));
     DrawText(fpsTxt, 24, 14, small, fpsCol);
     int top = 14 + small + 10;                                              // everything else starts below it
-    DrawText(e.name, 24 + 2, top + 2, big, Fade(BLACK, 0.4f));
-    DrawText(e.name, 24, top, big, WHITE);
-    const char* depthTxt = w.under
-        ? TextFormat("Depth: %s    Seafloor: %s below you", FormatMetres(-w.pos.y), FormatMetres(fmaxf(w.pos.y - seabed, 0.0f)))
-        : TextFormat("Seafloor: %s below the surface", FormatMetres(fmaxf(-seabed, 0.0f)));
-    DrawText(depthTxt, 24, top + big + 8, small, Fade(WHITE, 0.9f));
-    // Conditions panel (all locations)
-    float depthNow = w.under ? fmaxf(-w.pos.y, 0.0f) : 0.0f;
-    const char* info[3] = {
-        TextFormat("Temperature: water %.1f°C   air %.0f°C", WaterTemperature(w.loc, depthNow, w.year), AIR_TEMP[w.loc]),
-        TextFormat("Active fish: %d", (int)(w.fish.size() * (1.0f - 0.8f * powf(Pollution(w.year), 1.3f)))),
-        w.loc == 2 ? TextFormat("Sea ice (November): %d%% of the 1981-2010 average", (int)roundf(SeaIceFraction(w.year) * 100.0f)) : "",
-    };
-    for (int i = 0; i < 3; i++) DrawText(info[i], 24, top + big + 8 + (small + 6) * (i + 1), small, Fade(WHITE, 0.9f));
-    const char* help = "Mouse: look    Wheel: zoom    WASD: swim    Shift: faster    Ctrl: dive    Space: rise    N / B: time travel    H / J: time of day    F: flashlight    Esc: back";
-    DrawText(help, (sw - MeasureText(help, small)) / 2, sh - small - 20, small, Fade(WHITE, 0.8f));
+    DrawInfoCard(w, e.name, 20.0f, (float)top, small, big);
+    DrawControlsCard(w, sw, sh, small);
     float cr = sh / 22.0f, cy = cr + small * 1.7f + 10.0f;                 // leave room above for the "N"
     float gap = cr * 2.0f;                                                 // compass on the left, clock on the right
     DrawCompass(sw / 2.0f - gap, cy, cr, FACING[w.loc] - w.yaw * RAD2DEG, small);
@@ -5257,7 +5714,7 @@ static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh)
 }
 
 // Soft vertical streak used for the underwater light shafts
-static Texture2D MakeRayTexture() {
+Texture2D MakeRayTexture() {
     const int W = 32, H = 256;
     Color* px = (Color*)MemAlloc(W * H * sizeof(Color));
     for (int y = 0; y < H; y++)
@@ -5274,11 +5731,11 @@ static Texture2D MakeRayTexture() {
 }
 
 // =====================================================================
-//  MAIN
+//  JUMPSCARE SOUND
 // =====================================================================
 // The jumpscare's sound, made from scratch (no sound files needed): a rushing swell as it comes at you,
 // a heavy hit when it arrives, then a growling, shrieking roar.
-static Sound MakeScareSound() {
+Sound MakeScareSound() {
     const int SR = 44100;
     const float LEN = 2.8f, HIT = 0.52f;
     int n = (int)(SR * LEN);
@@ -5322,384 +5779,168 @@ static Sound MakeScareSound() {
     return LoadSoundFromWave(wv);
 }
 
-int main() {
-    InitWindow(800, 600, "Ocean Hackathon");   // temporary size, must come first
-    SetExitKey(KEY_NULL);                      // Esc is handled per screen below
-    InitAudioDevice();                         // for the monsters' roar (the game runs fine without sound)
-    g_haveAudio = IsAudioDeviceReady();
-    if (g_haveAudio) { g_scareSound = MakeScareSound(); SetSoundVolume(g_scareSound, 1.0f); }
-    // Find the PNGs: next to the program, or inside a Mac .app bundle (Contents/Resources)
-    ChangeDirectory(GetApplicationDirectory());
-    if (DirectoryExists("../Resources")) ChangeDirectory("../Resources");
+// =====================================================================
+//  GRAPHICS SETTINGS
+//  Low:    the 3D picture at a quarter of your screen's resolution, blown up with hard edges (chunky pixels),
+//          and everything trimmed back.
+//  Medium: 60% resolution (soft), a bit less around you and far away.
+//  High:   the game as designed.
+//  Ultra:  every frame drawn at twice the screen's width and height (4x the pixels) and averaged down
+//          (supersampling: no jagged edges), with far more of the world drawn in full detail.
+// =====================================================================
+const GraphicsSettings QUALITY[Q_COUNT] = {
+    //  name      blurb                                                              scale  pixel  chunks  view    lod    specks water fish
+    { "Low",    "Chunky pixels, short\nview distance. Runs\non just about anything.",  0.25f, true,  1,  800.0f, 0.5f,   250, 120, 1 },
+    { "Medium", "Softer, lower-resolution\npicture, less detail\nfar away.",          0.6f,  false, 2, 1400.0f, 0.75f,  600, 250, 2 },
+    { "High",   "The full picture, as\nthe game was designed.\n(default)",            1.0f,  false, 3, 2000.0f, 1.0f,   900, 400, 3 },
+    { "Ultra",  "2x supersampling, huge\ndraw distance. Built for\nan RTX 5090.",      2.0f,  false, 5, 3200.0f, 2.0f,  2000, 700, 4 },
+};
+int g_quality = Q_HIGH;
+const GraphicsSettings& Gfx() { return QUALITY[g_quality]; }
 
-    // ---- App icon: icon.png (next to the program) on the window and taskbar while the game runs.
-    //      Windows and Linux use this; a Mac app shows the icon its build baked into the .app instead. ----
-    if (FileExists("icon.png")) {
-        Image icon = LoadImage("icon.png");
-        ImageResize(&icon, 256, 256);
-        ImageFormat(&icon, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);   // the only format SetWindowIcon accepts
-        SetWindowIcon(icon);
-        UnloadImage(icon);
+void ApplyRenderScale(OceanGfx& g, int sw, int sh) {
+    if (g.scene.id > 0)     UnloadRenderTexture(g.scene);
+    if (g.sceneCopy.id > 0) UnloadRenderTexture(g.sceneCopy);
+    float s = Gfx().renderScale;
+    int w = std::min(16384, std::max(64, (int)roundf(sw * s))), h = std::min(16384, std::max(36, (int)roundf(sh * s)));
+    g.scene     = LoadRenderTexture(w, h);
+    g.sceneCopy = LoadRenderTexture(w, h);
+    // Low: hard square pixels when the small picture is stretched over the screen. Ultra: bilinear filtering
+    // at exactly half size averages each 2 x 2 block of pixels into one (that's the supersampling).
+    SetTextureFilter(g.scene.texture, Gfx().pixelated ? TEXTURE_FILTER_POINT : TEXTURE_FILTER_BILINEAR);
+    SetTextureFilter(g.sceneCopy.texture, TEXTURE_FILTER_BILINEAR);   // smooth refraction instead of pixel jumps
+}
+
+void BuildWaterMesh(OceanGfx& g) {
+    UnloadMeshes(g.waterMesh);
+    std::vector<float> wax = WarpedAxis(Gfx().waterGrid, 12000.0f, 0.006f);   // flat grid, waves are added in the shader
+    BuildTiledGrid(g.waterMesh, wax, wax, [](float, float) { return 0.0f; }, nullptr, false);
+}
+
+// A little seaside picture (sky, sun, waves, a clownfish, bubbles, coral) drawn the way each preset would:
+// Low in big hard pixels, Medium soft and blurry, High sharp, Ultra sharp with smoothed (anti-aliased) edges.
+static Color PreviewScene(float x, float y, float A) {      // x: 0..A across, y: 0..1 down
+    auto mixc = [](Color a, Color b, float t) { return ColorLerp(a, b, Clamp(t, 0.0f, 1.0f)); };
+    auto in = [](float x, float y, float cx, float cy, float r) { return (x - cx) * (x - cx) + (y - cy) * (y - cy) < r * r; };
+    float surf = 0.40f + 0.03f * sinf(x * 9.0f + 1.0f) + 0.012f * sinf(x * 31.0f);
+    if (y < surf) {
+        if (in(x, y, A * 0.80f, 0.17f, 0.085f)) return { 255, 226, 130, 255 };
+        return mixc({ 95, 170, 225, 255 }, { 205, 235, 250, 255 }, y / 0.4f);
     }
-
-    int monitor = GetCurrentMonitor();
-    int screenWidth  = GetMonitorWidth(monitor);
-    int screenHeight = GetMonitorHeight(monitor);
-    SetWindowSize(screenWidth, screenHeight);
-    SetWindowPosition((GetMonitorWidth(monitor) - screenWidth) / 2,
-                      (GetMonitorHeight(monitor) - screenHeight) / 2);
-
-    // ---- Backgrounds ----
-    Texture2D bgStart = LoadTexture("BeginningScreen.png");
-    if (bgStart.id == 0) TraceLog(LOG_ERROR, "BeginningScreen.png failed to load!");
-    Texture2D bg = LoadTexture("TitleScreenBackground.png");      // location selector background
-    if (bg.id == 0) TraceLog(LOG_ERROR, "Background failed to load!");
-
-    Rectangle dst      = { 0, 0, (float)screenWidth, (float)screenHeight };
-    Rectangle srcStart = CoverSource(bgStart, screenWidth, screenHeight, 0.5f);   // tweak 0.5 to shift the crop up/down
-    Rectangle src      = CoverSource(bg,      screenWidth, screenHeight, 0.5f);
-
-    // ---- Location icons (must load after InitWindow) ----
-    Texture2D icons[3];
-    const char* iconFiles[3] = { "L1_Icon.png", "L2_Icon.png", "L3_Icon.png" };
-    for (int i = 0; i < 3; i++) {
-        icons[i] = LoadTexture(iconFiles[i]);
-        if (icons[i].id == 0) TraceLog(LOG_ERROR, "%s failed to load!", iconFiles[i]);
-        else SetTextureFilter(icons[i], TEXTURE_FILTER_BILINEAR);   // smoother when scaled
+    float floorY = 0.88f + 0.04f * sinf(x * 13.0f);
+    if (in(x, y, A * 0.78f, 0.86f, 0.07f) || in(x, y, A * 0.86f, 0.83f, 0.045f) || in(x, y, A * 0.71f, 0.88f, 0.04f)) return { 240, 105, 140, 255 };
+    if (y > floorY) return { 210, 190, 140, 255 };
+    for (int i = 0; i < 6; i++) {                              // rising bubbles
+        float bx = A * (0.15f + 0.06f * i + 0.02f * sinf(i * 3.0f)), by = 0.82f - 0.07f * i, br = 0.012f + 0.004f * (i % 3);
+        if (in(x, y, bx, by, br)) return { 225, 245, 255, 255 };
     }
-
-    // ---- 3D ocean resources (shared by all locations) ----
-    OceanGfx gfx;
-    gfx.sky   = LoadShaderParts({ SKY_VS },                                             { GLSL_COMMON, SKY_FS },                              "Sky");
-    gfx.world = LoadShaderParts({ WORLD_VS },                                           { GLSL_COMMON, WORLD_FS },                            "World");
-    gfx.water = LoadShaderParts({ WATER_VS, GLSL_GERSTNER, GLSL_SHORE, GLSL_RIPPLE, WATER_VS_MAIN },
-                                { GLSL_COMMON, GLSL_GERSTNER, GLSL_SHORE, GLSL_RIPPLE, WATER_FS }, "Water");
-    gfx.skyMat   = LoadMaterialDefault(); gfx.skyMat.shader   = gfx.sky;
-    gfx.worldMat = LoadMaterialDefault(); gfx.worldMat.shader = gfx.world;
-    gfx.fish     = LoadShaderParts({ WORLD_VS_INSTANCED }, { GLSL_COMMON, WORLD_FS }, "Fish");
-#if RAYLIB_VERSION_MAJOR >= 6     // raylib 6 moved where the per-instance matrix is hooked up
-    gfx.fish.locs[SHADER_LOC_VERTEX_INSTANCETRANSFORM] = GetShaderLocationAttrib(gfx.fish, "instanceTransform");
-#else
-    gfx.fish.locs[SHADER_LOC_MATRIX_MODEL] = GetShaderLocationAttrib(gfx.fish, "instanceTransform");
-#endif
-    gfx.fishMat  = LoadMaterialDefault(); gfx.fishMat.shader  = gfx.fish;
-    gfx.waterMat = LoadMaterialDefault(); gfx.waterMat.shader = gfx.water;
-    gfx.whiteTex = gfx.waterMat.maps[MATERIAL_MAP_DIFFUSE].texture;
-    gfx.skyMesh  = GenMeshSphere(1.0f, 24, 32);
-    std::vector<float> wax = WarpedAxis(400, 12000.0f, 0.006f);   // flat grid, waves are added in the shader
-    BuildTiledGrid(gfx.waterMesh, wax, wax, [](float, float) { return 0.0f; }, nullptr, false);
-    Image dotImg = GenImageGradientRadial(32, 32, 0.0f, WHITE, BLANK);
-    gfx.dot = LoadTextureFromImage(dotImg);
-    UnloadImage(dotImg);
-    gfx.ray = MakeRayTexture();
-    gfx.scene     = LoadRenderTexture(screenWidth, screenHeight);
-    gfx.sceneCopy = LoadRenderTexture(screenWidth, screenHeight);
-    SetTextureFilter(gfx.sceneCopy.texture, TEXTURE_FILTER_BILINEAR);   // smooth refraction instead of pixel jumps
-    Image rippleImg = { MemAlloc(RippleSim::N * RippleSim::N * sizeof(float)), RippleSim::N, RippleSim::N, 1, PIXELFORMAT_UNCOMPRESSED_R32 };
-    gfx.rippleTex = LoadTextureFromImage(rippleImg);
-    UnloadImage(rippleImg);
-    SetTextureFilter(gfx.rippleTex, TEXTURE_FILTER_BILINEAR);
-    SetTextureWrap(gfx.rippleTex, TEXTURE_WRAP_CLAMP);
-
-    World world;
-    Camera3D cam = {};
-    cam.fovy = 70.0f;
-    cam.projection = CAMERA_PERSPECTIVE;
-    cam.up = { 0, 1, 0 };
-    int pendingLocation = -1;
-
-    // =====================================================
-    //  START SCREEN LAYOUT
-    // =====================================================
-    const char* startTitle = "Marine Climate Change";
-    int startTitleSize = screenHeight / 11;
-    int startTitleX    = (screenWidth - MeasureText(startTitle, startTitleSize)) / 2;
-    int startTitleY    = screenHeight * 18 / 100;
-
-    int startBtnW = screenWidth  * 30 / 100;
-    int startBtnH = screenHeight * 12 / 100;
-    Rectangle startBtn = { (screenWidth - startBtnW) / 2.0f, screenHeight * 0.34f, (float)startBtnW, (float)startBtnH };
-    float startBorder  = screenHeight * 0.004f + 2;
-
-    const char* startLabel = "Start your dive";
-    int startLabelSize = startBtnH * 40 / 100;
-    while (startLabelSize > 1 && MeasureText(startLabel, startLabelSize) > startBtnW - 60) startLabelSize--;
-
-    const Color startFill      = {  25,  85, 125, 255 };
-    const Color startFillHover = {  40, 130, 170, 255 };
-
-    // =====================================================
-    //  LOCATION SCREEN LAYOUT
-    // =====================================================
-    // ---- Title: centered horizontally ----
-    const char* title = "Choose Your Location";
-    int fontSize = screenHeight / 10;
-    int textY    = screenHeight / 10;
-    int textX    = (screenWidth - MeasureText(title, fontSize)) / 2;
-
-    // ---- Three location cards ----
-    int cardY    = textY + fontSize + screenHeight / 20;
-    int cardH    = screenHeight - cardY - screenHeight / 10;
-    int cardW    = screenWidth * 27 / 100;
-    int cardGap  = screenWidth * 45 / 1000;
-    int centredX = (screenWidth - (cardW * 3 + cardGap * 2)) / 2;   // same margin on both sides...
-    int nudge    = (int)roundf(screenWidth * 15.0f / 2560.0f);     // ...then 15 px left on a 2560-wide screen (scaled to any other)
-    int cardsX   = centredX - nudge;
-    int nameH    = cardH * 12 / 100;
-    float iconPad = cardW * 0.06f;                              // breathing room around each icon
-
-    const char* names[3] = { ENVS[0].name, ENVS[1].name, ENVS[2].name };   // names live in ENVS above
-    Rectangle cards[3];
-    for (int i = 0; i < 3; i++) {
-        cards[i] = { (float)(cardsX + i * (cardW + cardGap)), (float)cardY, (float)cardW, (float)cardH };
+    float fx = A * 0.45f, fy = 0.64f;                          // the fish
+    float ex = (x - fx) / 0.14f, ey = (y - fy) / 0.07f;
+    bool body = ex * ex + ey * ey < 1.0f;
+    float tx = x - (fx + 0.12f);                               // tail: a triangle behind the body
+    bool tail = tx > 0.0f && tx < 0.09f && fabsf(y - fy) < tx * 0.8f;
+    if (body || tail) {
+        if (in(x, y, fx - 0.085f, fy - 0.012f, 0.012f)) return { 20, 20, 30, 255 };   // eye
+        if (body && (fabsf(x - (fx - 0.04f)) < 0.012f || fabsf(x - (fx + 0.05f)) < 0.01f)) return { 250, 250, 250, 255 };   // stripes
+        return { 255, 135, 40, 255 };
     }
-
-    int nameSize = nameH / 2;
-    for (int i = 0; i < 3; i++) {
-        while (nameSize > 1 && MeasureText(names[i], nameSize) > cardW - 40) nameSize--;
-    }
-
-    // ---- Settings/credits circle ----
-    int     circleR = screenHeight * 35 / 1000;
-    Vector2 circleC = { (float)(centredX + circleR), screenHeight * 0.078f };   // the circles stay where they were
-
-    // ---- Arrow + label pointing at the circle ----
-    const char* circleLabel = "Credits / Settings";
-    int   circleLabelSize = screenHeight / 32;
-    float arrowTipX   = circleC.x + circleR + screenWidth * 0.008f;
-    float arrowTailX  = arrowTipX + screenWidth * 0.05f;
-    float arrowHead   = screenHeight * 0.015f;
-    float labelX      = arrowTailX + screenWidth * 0.008f;
-    float labelY      = circleC.y - circleLabelSize / 2.0f;
-
-    // ---- Back button: mirror image of the credits/settings circle (top-right) ----
-    Vector2 backC = { screenWidth - circleC.x, circleC.y };
-    const char* backLabel = "Back";
-    int   backLabelW  = MeasureText(backLabel, circleLabelSize);
-    float backTipX    = backC.x - circleR - screenWidth * 0.008f;
-    float backTailX   = backTipX - screenWidth * 0.05f;
-    float backLabelX  = backTailX - screenWidth * 0.008f - backLabelW;
-
-    const Color edge      = {  60, 130, 145, 255 };
-    const Color edgeHover = { 130, 235, 235, 255 };
-    const Color textCol   = { 150, 255, 250, 255 };
-
-    Screen screen = SCREEN_START;
-    bool quit = false;
-
-    SetTargetFPS(0);                 // no frame-rate cap
-    while (!WindowShouldClose() && !quit) {
-        // ---- Input ----
-        Vector2 mouse = GetMousePosition();
-        bool hoverAny = false;
-
-        if (screen == SCREEN_START) {
-            bool hover = CheckCollisionPointRec(mouse, startBtn);
-            hoverAny = hover;
-            if ((hover && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) || IsKeyPressed(KEY_ENTER)) {
-                screen = SCREEN_LOCATIONS;
-            }
-            if (IsKeyPressed(KEY_ESCAPE)) quit = true;
-        } else if (screen == SCREEN_LOCATIONS) {
-            bool overCircle = CheckCollisionPointCircle(mouse, circleC, (float)circleR);
-            if (overCircle) hoverAny = true;
-            if (overCircle && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
-                screen = SCREEN_CREDITS;
-            }
-
-            bool overBack = CheckCollisionPointCircle(mouse, backC, (float)circleR);
-            if (overBack) hoverAny = true;
-            if (overBack && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
-                screen = SCREEN_START;
-            }
-
-            for (int i = 0; i < 3; i++) {
-                if (CheckCollisionPointRec(mouse, cards[i])) {
-                    hoverAny = true;
-                    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
-                        pendingLocation = i;            // built after the loading frame is shown
-                        screen = SCREEN_LOADING;
-                    }
+    return mixc({ 45, 150, 200, 255 }, { 10, 45, 95, 255 }, (y - surf) / (1.0f - surf));
+}
+Texture2D MakeQualityPreview(int q, int w, int h) {
+    int block = q == Q_LOW ? 9 : q == Q_MEDIUM ? 3 : 1;          // picture resolution
+    int ss = q == Q_ULTRA ? 4 : 1;                               // samples per pixel, each way
+    int iw = std::max(1, w / block), ih = std::max(1, h / block);
+    float A = (float)w / (float)h;
+    Image img = GenImageColor(iw, ih, BLACK);
+    Color* px = (Color*)img.data;
+    for (int j = 0; j < ih; j++)
+        for (int i = 0; i < iw; i++) {
+            int r = 0, gg = 0, b = 0;
+            for (int sj = 0; sj < ss; sj++)
+                for (int si = 0; si < ss; si++) {
+                    float u = (i + (si + 0.5f) / ss) / iw, v = (j + (sj + 0.5f) / ss) / ih;
+                    Color c = PreviewScene(u * A, v, A);
+                    r += c.r; gg += c.g; b += c.b;
                 }
-            }
-            if (IsKeyPressed(KEY_ESCAPE)) quit = true;
-        } else if (screen == SCREEN_CREDITS) {
-            bool overBack = CheckCollisionPointCircle(mouse, backC, (float)circleR);
-            if (overBack) hoverAny = true;
-            if ((overBack && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) || IsKeyPressed(KEY_ESCAPE)) screen = SCREEN_LOCATIONS;
-        } else if (screen == SCREEN_OCEAN) {
-            UpdateOcean(world, cam, GetFrameTime());
-            if (IsKeyPressed(KEY_ESCAPE)) {
-                EnableCursor();
-                screen = SCREEN_LOCATIONS;
-            }
+            int n = ss * ss;
+            px[j * iw + i] = { (unsigned char)(r / n), (unsigned char)(gg / n), (unsigned char)(b / n), 255 };
         }
-        if (screen != SCREEN_OCEAN) SetMouseCursor(hoverAny ? MOUSE_CURSOR_POINTING_HAND : MOUSE_CURSOR_DEFAULT);
+    Texture2D t = LoadTextureFromImage(img);
+    UnloadImage(img);
+    SetTextureFilter(t, q == Q_MEDIUM ? TEXTURE_FILTER_BILINEAR : TEXTURE_FILTER_POINT);
+    return t;
+}
 
-        // ---- Drawing ----
-        BeginDrawing();
-            ClearBackground(RAYWHITE);
-
-            if (screen == SCREEN_START) {
-                DrawTexturePro(bgStart, srcStart, dst, (Vector2){ 0, 0 }, 0.0f, WHITE);
-
-                // Title with a soft drop shadow
-                int shadow = screenHeight / 250 + 2;
-                DrawText(startTitle, startTitleX + shadow, startTitleY + shadow, startTitleSize, Fade(BLACK, 0.35f));
-                DrawText(startTitle, startTitleX, startTitleY, startTitleSize, WHITE);
-
-                // Start button: pulsing glow, white border, filled rounded body
-                bool hover = CheckCollisionPointRec(mouse, startBtn);
-                float pulse = 0.5f + 0.5f * sinf((float)GetTime() * 2.0f);
-                float grow  = screenHeight * 0.008f * (1.0f + pulse);
-                Rectangle glow = { startBtn.x - grow, startBtn.y - grow, startBtn.width + grow * 2, startBtn.height + grow * 2 };
-                DrawRectangleRounded(glow, 0.5f, 24, Fade(WHITE, 0.08f + 0.10f * pulse));
-
-                DrawRectangleRounded(startBtn, 0.5f, 24, Fade(WHITE, hover ? 1.0f : 0.85f));
-                Rectangle inner = { startBtn.x + startBorder, startBtn.y + startBorder,
-                                    startBtn.width - startBorder * 2, startBtn.height - startBorder * 2 };
-                DrawRectangleRounded(inner, 0.5f, 24, hover ? startFillHover : startFill);
-                DrawCenteredLabel(startBtn, startLabel, startLabelSize, WHITE);
-
-                DrawFPS(10, 10);
-            } else if (screen == SCREEN_LOCATIONS) {
-                DrawTexturePro(bg, src, dst, (Vector2){ 0, 0 }, 0.0f, WHITE);
-                DrawPixelGrid(screenWidth, screenHeight, 100, 2);
-                DrawText(title, textX, textY, fontSize, WHITE);
-
-                // Circle button
-                bool overCircle = CheckCollisionPointCircle(mouse, circleC, (float)circleR);
-                DrawCircleV(circleC, (float)circleR, Fade(BLACK, overCircle ? 0.35f : 0.15f));
-                DrawRing(circleC, circleR - 5.0f, (float)circleR, 0.0f, 360.0f, 48, overCircle ? edgeHover : textCol);
-
-                // Arrow pointing left at the circle, with its label
-                Vector2 tip  = { arrowTipX,  circleC.y };
-                Vector2 tail = { arrowTailX, circleC.y };
-                DrawLineEx(tail, tip, 3, textCol);
-                DrawLineEx(tip, (Vector2){ tip.x + arrowHead, tip.y - arrowHead / 2 }, 3, textCol);
-                DrawLineEx(tip, (Vector2){ tip.x + arrowHead, tip.y + arrowHead / 2 }, 3, textCol);
-                DrawText(circleLabel, (int)labelX, (int)labelY, circleLabelSize, textCol);
-
-                // Back button (mirrors the credits/settings button)
-                bool overBack = CheckCollisionPointCircle(mouse, backC, (float)circleR);
-                {   // the back button is an X, the same size and line thickness as the circle it replaced
-                    Color xc = overBack ? edgeHover : textCol;
-                    float a = circleR * 0.72f;                        // half-width of the X (fits inside the old circle)
-                    DrawLineEx({ backC.x - a, backC.y - a }, { backC.x + a, backC.y + a }, 5.0f, xc);
-                    DrawLineEx({ backC.x - a, backC.y + a }, { backC.x + a, backC.y - a }, 5.0f, xc);
-                }
-
-                // Arrow pointing right at the circle, with its label on the left
-                Vector2 bTip  = { backTipX,  backC.y };
-                Vector2 bTail = { backTailX, backC.y };
-                DrawLineEx(bTail, bTip, 3, textCol);
-                DrawLineEx(bTip, (Vector2){ bTip.x - arrowHead, bTip.y - arrowHead / 2 }, 3, textCol);
-                DrawLineEx(bTip, (Vector2){ bTip.x - arrowHead, bTip.y + arrowHead / 2 }, 3, textCol);
-                DrawText(backLabel, (int)backLabelX, (int)labelY, circleLabelSize, textCol);
-
-                // Location cards
-                for (int i = 0; i < 3; i++) {
-                    bool hover = CheckCollisionPointRec(mouse, cards[i]);
-                    Rectangle c = cards[i];
-
-                    DrawRectangleRec(c, Fade(BLACK, hover ? 0.35f : 0.15f));
-
-                    // Icon in the drawing area (everything above the name strip)
-                    Rectangle art = { c.x, c.y, c.width, c.height - nameH };
-                    if (icons[i].id != 0) DrawTextureFit(icons[i], art, iconPad);
-                    else DrawCenteredLabel(art, "Missing image", nameSize, Fade(textCol, 0.5f));
-
-                    DrawRectangleLinesEx(c, 5, hover ? edgeHover : edge);
-
-                    // Name strip: divider line + centered label
-                    Rectangle strip = { c.x, c.y + c.height - nameH, c.width, (float)nameH };
-                    DrawLineEx((Vector2){ strip.x, strip.y }, (Vector2){ strip.x + strip.width, strip.y }, 3, textCol);
-                    DrawCenteredLabel(strip, names[i], nameSize, textCol);
-                }
-
-                DrawFPS(10, 10);
-            } else if (screen == SCREEN_CREDITS) {
-                DrawTexturePro(bg, src, dst, (Vector2){ 0, 0 }, 0.0f, WHITE);
-                DrawPixelGrid(screenWidth, screenHeight, 100, 2);
-                DrawRectangle(0, 0, screenWidth, screenHeight, Fade(BLACK, 0.45f));
-                const char* ct = "Credits";
-                DrawText(ct, (screenWidth - MeasureText(ct, fontSize)) / 2, textY, fontSize, WHITE);
-
-                // the names: role in small letters, name big underneath, one under another down the middle
-                int roleSize = screenHeight / 30, nameBig = screenHeight / 16;
-                int rowH = roleSize + nameBig + screenHeight / 18;
-                int y = (screenHeight - rowH * CREDIT_COUNT) / 2 + screenHeight / 20;
-                float panelW = screenWidth * 0.42f;
-                Rectangle panel = { (screenWidth - panelW) / 2.0f, y - screenHeight * 0.04f, panelW, rowH * CREDIT_COUNT + screenHeight * 0.05f };
-                DrawRectangleRec(panel, Fade(BLACK, 0.3f));
-                DrawRectangleLinesEx(panel, 5, edge);
-                for (int i = 0; i < CREDIT_COUNT; i++) {
-                    const char* role = CREDITS[i][0];
-                    const char* who  = CREDITS[i][1];
-                    int ns = nameBig;
-                    while (ns > 8 && MeasureText(who, ns) > panelW - 60) ns--;   // long names shrink to fit
-                    DrawText(role, (screenWidth - MeasureText(role, roleSize)) / 2, y, roleSize, textCol);
-                    DrawText(who, (screenWidth - MeasureText(who, ns)) / 2, y + roleSize + 10, ns, WHITE);
-                    y += rowH;
-                }
-                const char* made = "Made with raylib";
-                int ms = screenHeight / 45;
-                DrawText(made, (screenWidth - MeasureText(made, ms)) / 2, screenHeight - ms - screenHeight / 25, ms, Fade(textCol, 0.7f));
-
-                // the same X as the location screen, back to it
-                bool overBack = CheckCollisionPointCircle(mouse, backC, (float)circleR);
-                {
-                    Color xc = overBack ? edgeHover : textCol;
-                    float a = circleR * 0.72f;
-                    DrawLineEx({ backC.x - a, backC.y - a }, { backC.x + a, backC.y + a }, 5.0f, xc);
-                    DrawLineEx({ backC.x - a, backC.y + a }, { backC.x + a, backC.y - a }, 5.0f, xc);
-                }
-                Vector2 bTip  = { backTipX,  backC.y };
-                Vector2 bTail = { backTailX, backC.y };
-                DrawLineEx(bTail, bTip, 3, textCol);
-                DrawLineEx(bTip, (Vector2){ bTip.x - arrowHead, bTip.y - arrowHead / 2 }, 3, textCol);
-                DrawLineEx(bTip, (Vector2){ bTip.x - arrowHead, bTip.y + arrowHead / 2 }, 3, textCol);
-                DrawText(backLabel, (int)backLabelX, (int)labelY, circleLabelSize, textCol);
-            } else if (screen == SCREEN_LOADING) {
-                DrawTexturePro(bg, src, dst, (Vector2){ 0, 0 }, 0.0f, WHITE);
-                DrawRectangle(0, 0, screenWidth, screenHeight, Fade(BLACK, 0.55f));
-                const char* msg = TextFormat("Heading to %s...", ENVS[pendingLocation].name);
-                DrawCenteredLabel(dst, msg, screenHeight / 18, textCol);
-            } else {
-                DrawOcean(world, cam, gfx, screenWidth, screenHeight);
-            }
-        EndDrawing();
-
-        // Build the chosen location after the loading message is on screen
-        if (screen == SCREEN_LOADING) {
-            BuildWorld(world, pendingLocation);
-            UpdateOcean(world, cam, 0.0f);
-            DisableCursor();
-            screen = SCREEN_OCEAN;
-        }
+// ---------------- Menu art ----------------
+void DrawGear(Vector2 c, float r, float angle, Color col) {
+    const int teeth = 8;
+    DrawRing(c, r * 0.30f, r * 0.72f, 0.0f, 360.0f, 48, col);
+    for (int i = 0; i < teeth; i++) {
+        float a = angle + i * 2.0f * PI / teeth;
+        Vector2 d = { cosf(a), sinf(a) }, s = { -d.y, d.x };
+        float r0 = r * 0.66f, r1 = r, w0 = r * 0.19f, w1 = r * 0.13f;
+        Vector2 p1 = { c.x + d.x * r0 + s.x * w0, c.y + d.y * r0 + s.y * w0 }, p2 = { c.x + d.x * r0 - s.x * w0, c.y + d.y * r0 - s.y * w0 };
+        Vector2 p3 = { c.x + d.x * r1 - s.x * w1, c.y + d.y * r1 - s.y * w1 }, p4 = { c.x + d.x * r1 + s.x * w1, c.y + d.y * r1 + s.y * w1 };
+        Tri2(p1, p2, p3, col); Tri2(p1, p3, p4, col);
     }
-
-    UnloadWorld(world);
-    UnloadMesh(gfx.skyMesh);
-    UnloadMeshes(gfx.waterMesh);
-    UnloadShader(gfx.sky);
-    UnloadShader(gfx.world);
-    UnloadShader(gfx.water);
-    UnloadShader(gfx.fish);
-    MemFree(gfx.fishMat.maps);
-    MemFree(gfx.skyMat.maps);
-    MemFree(gfx.worldMat.maps);
-    MemFree(gfx.waterMat.maps);
-    UnloadTexture(gfx.dot);
-    UnloadTexture(gfx.ray);
-    UnloadTexture(gfx.rippleTex);
-    UnloadRenderTexture(gfx.scene);
-    UnloadRenderTexture(gfx.sceneCopy);
-
-    UnloadTexture(bgStart);
-    UnloadTexture(bg);
-    for (int i = 0; i < 3; i++) UnloadTexture(icons[i]);
-    if (g_haveAudio) { UnloadSound(g_scareSound); CloseAudioDevice(); }
-    CloseWindow();
-    return 0;
+}
+void DrawShell(Vector2 c, float r, Color col) {            // a scallop shell: a fan of ribs over a little hinge
+    Vector2 hinge = { c.x, c.y + r * 0.55f };
+    DrawCircleSector(hinge, r * 1.15f, 205.0f, 335.0f, 40, col);
+    Color rib = ColorBrightness(col, -0.35f);
+    for (int i = 0; i <= 6; i++) {
+        float a = (210.0f + i * 20.0f) * DEG2RAD;
+        DrawLineEx(hinge, { hinge.x + cosf(a) * r * 1.13f, hinge.y + sinf(a) * r * 1.13f }, std::max(2.0f, r * 0.05f), rib);
+    }
+    for (int i = 0; i < 7; i++) {                            // scalloped edge
+        float a = (211.0f + i * 19.7f) * DEG2RAD;
+        DrawCircleV({ hinge.x + cosf(a) * r * 1.12f, hinge.y + sinf(a) * r * 1.12f }, r * 0.12f, col);
+    }
+    Rectangle h = { hinge.x - r * 0.28f, hinge.y - r * 0.06f, r * 0.56f, r * 0.26f };
+    DrawRectangleRounded(h, 0.4f, 6, col);
+    DrawRectangleRoundedLinesEx(h, 0.4f, 6, 2.0f, rib);
+}
+void DrawPorthole(Vector2 c, float r, bool hover, float t, int icon, Color edgeCol) {
+    // brass-and-sea porthole: a thick riveted rim, a round window of water sloshing inside, the icon behind the glass
+    DrawCircleV(c, r, Color{ 20, 55, 70, 255 });
+    DrawRing(c, r * 0.80f, r, 0.0f, 360.0f, 64, hover ? ColorBrightness(edgeCol, 0.25f) : edgeCol);
+    for (int i = 0; i < 12; i++) {
+        float a = i * 2.0f * PI / 12.0f + 0.13f;
+        Vector2 p = { c.x + cosf(a) * r * 0.90f, c.y + sinf(a) * r * 0.90f };
+        DrawCircleV(p, r * 0.035f, Color{ 15, 40, 55, 255 });
+        DrawCircleV({ p.x - r * 0.008f, p.y - r * 0.008f }, r * 0.022f, Fade(WHITE, 0.55f));
+    }
+    float gr = r * 0.80f;                                     // the glass
+    DrawCircleV(c, gr, Color{ 30, 90, 125, 255 });
+    float level = c.y - gr * (hover ? 0.30f : 0.05f);
+    for (int x = (int)(c.x - gr); x <= (int)(c.x + gr); x++) {   // water, one column at a time, with a moving wave on top
+        float dx = x + 0.5f - c.x;
+        if (fabsf(dx) >= gr) continue;
+        float hh = sqrtf(gr * gr - dx * dx);
+        float ys = level + gr * 0.05f * sinf(dx / gr * 5.0f + t * 2.2f) + gr * 0.025f * sinf(dx / gr * 11.0f - t * 3.1f);
+        float y0 = std::max(ys, c.y - hh), y1 = c.y + hh;
+        if (y1 <= y0) continue;
+        DrawRectangleGradientV(x, (int)y0, 1, (int)(y1 - y0) + 1, Color{ 60, 170, 210, 255 }, Color{ 10, 50, 100, 255 });
+        if (ys > c.y - hh) DrawRectangle(x, (int)ys, 1, 2, Fade(WHITE, 0.6f));   // foam line
+    }
+    for (int i = 0; i < 7; i++) {                             // bubbles drifting up behind the glass
+        float sp = 0.18f + 0.07f * (i % 3), ph = fmodf(t * sp + i * 0.37f, 1.0f);
+        Vector2 b = { c.x + gr * (-0.6f + 0.2f * i) + sinf(t * 1.5f + i) * gr * 0.05f, c.y + gr * 0.9f - ph * gr * 1.6f };
+        if (b.y > level && Vector2Distance(b, c) < gr * 0.92f) DrawCircleLinesV(b, gr * (0.03f + 0.012f * (i % 3)), Fade(WHITE, 0.7f));
+    }
+    Color ic = { 235, 250, 250, 255 };
+    if (icon == 1) DrawGear(c, gr * 0.55f, t * (hover ? 0.8f : 0.15f), ic);
+    else           DrawShell({ c.x, c.y - gr * 0.08f }, gr * 0.48f, Color{ 250, 205, 185, 255 });
+    DrawRing(c, gr * 0.62f, gr * 0.70f, 200.0f, 250.0f, 16, Fade(WHITE, 0.18f));   // a glint on the glass
+    DrawRing(c, gr - 3.0f, gr, 0.0f, 360.0f, 64, Fade(BLACK, 0.4f));
+}
+void DrawRisingBubbles(int sw, int sh, float t, int count) {
+    for (int i = 0; i < count; i++) {
+        float h1 = fmodf(sinf(i * 12.9898f) * 43758.5453f, 1.0f), h2 = fmodf(sinf(i * 78.233f) * 12345.678f, 1.0f);
+        h1 = fabsf(h1); h2 = fabsf(h2);
+        float speed = 40.0f + 90.0f * h2, r = 2.0f + 7.0f * h1 * h2;
+        float y = sh + 20.0f - fmodf(t * speed + h1 * (sh + 40.0f), sh + 40.0f);
+        float x = h1 * sw + sinf(t * (0.6f + h2) + i) * 12.0f;
+        DrawCircleLinesV({ x, y }, r, Fade(WHITE, 0.25f + 0.25f * h2));
+    }
 }

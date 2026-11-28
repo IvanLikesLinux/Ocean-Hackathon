@@ -4,7 +4,7 @@
 #   For players:  push a tag (git tag v1.0 && git push --tags) and the .dmg is attached to a
 #                 GitHub Release, giving you a normal public download link.
 #
-# Assumes OceanHackathon.cpp and the .png files are in the root of the repo (change SRC_DIR if not).
+# Assumes OceanMain.cpp, OceanHeader.cpp, OceanHeader.h and the .png files are in the root of the repo (change SRC_DIR if not).
 
 name: Build macOS
 
@@ -38,7 +38,7 @@ jobs:
       - name: Build program
         run: |
           clang++ -std=c++17 -O2 -arch arm64 -arch x86_64 -mmacosx-version-min=11.0 \
-            "$SRC_DIR/OceanHackathon.cpp" -o Trajectory \
+            "$SRC_DIR/OceanMain.cpp" "$SRC_DIR/OceanHeader.cpp" -I"$SRC_DIR" -o Trajectory \
             -Iraylib/src raylib/build/raylib/libraylib.a \
             -framework OpenGL -framework Cocoa -framework IOKit -framework CoreAudio \
             -framework CoreVideo -framework QuartzCore
