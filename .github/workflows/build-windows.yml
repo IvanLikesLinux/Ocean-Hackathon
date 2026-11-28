@@ -6,7 +6,7 @@
 #   For players:  push a tag (git tag v1.0 && git push --tags) and the .zip is attached to a GitHub Release.
 #
 # Players unzip it and double-click Trajectory.exe (the .png files must stay next to it).
-# Assumes OceanMain.cpp, OceanHeader.cpp, OceanHeader.h and the .png files are in the root of the repo (change SRC_DIR if not).
+# Finds OceanMain.cpp, OceanHeader.cpp, OceanHeader.h and the .png files by itself, in whatever folder they are.
 
 name: Build Windows
 
@@ -15,7 +15,6 @@ on:
   workflow_dispatch:        # adds a "Run workflow" button in the Actions tab
 
 env:
-  SRC_DIR: .
   APP_NAME: Ocean Hackathon
 
 permissions:
@@ -26,6 +25,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
+      # Finds the folder your code and images are in, whatever it's called (repo root, "src",
+      # "Project Source Code", ...), so moving them around doesn't break the build.
+      - name: Find the source folder
+        run: |
+          main=$(find . -name OceanMain.cpp -not -path "./raylib/*" | head -n 1)
+          if [ -z "$main" ]; then echo "::error::Couldn't find OceanMain.cpp anywhere in the repo"; exit 1; fi
+          png=$(find . -name BeginningScreen.png -not -path "./raylib/*" | head -n 1)
+          echo "SRC_DIR=$(dirname "$main")" >> "$GITHUB_ENV"
+          echo "PNG_DIR=$(dirname "${png:-$main}")" >> "$GITHUB_ENV"
+          echo "Code in: $(dirname "$main")    Images in: $(dirname "${png:-$main}")"
 
       - name: Install the Windows cross-compiler
         run: |
@@ -43,8 +53,8 @@ jobs:
       # icon.png -> icon.ico, baked into the .exe so Explorer, the desktop and the taskbar show it
       - name: Make the icon
         run: |
-          if [ -f "$SRC_DIR/icon.png" ]; then
-            python3 -c "from PIL import Image; Image.open('$SRC_DIR/icon.png').convert('RGBA').save('icon.ico', sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])"
+          if [ -f "$PNG_DIR/icon.png" ]; then
+            python3 -c "from PIL import Image; Image.open('$PNG_DIR/icon.png').convert('RGBA').save('icon.ico', sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])"
             echo 'IDI_ICON1 ICON "icon.ico"' > icon.rc
             x86_64-w64-mingw32-windres icon.rc -O coff -o icon.o
           fi
@@ -60,7 +70,7 @@ jobs:
       - name: Package
         run: |
           mkdir -p "dist/$APP_NAME"
-          cp Trajectory.exe "$SRC_DIR"/*.png "dist/$APP_NAME/"
+          cp Trajectory.exe "$PNG_DIR"/*.png "dist/$APP_NAME/"
           cd dist && zip -r ../OceanHackathon-Windows.zip "$APP_NAME"
 
       - uses: actions/upload-artifact@v4
