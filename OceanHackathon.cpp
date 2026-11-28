@@ -470,6 +470,9 @@ uniform vec3  absorb;      // per-channel light loss per metre of water
 uniform float camUnder;    // 1 when the camera is below the water surface
 uniform float daylight;    // 1 = day, 0 = night (from the time of day)
 uniform float aurora;      // northern lights (Fram Strait in the polar night)
+uniform float beaconOn;    // the lighthouse (Fram Strait)
+uniform vec3  beaconPos;   // its lamp
+uniform vec3  beaconDir;   // one of its two beams (the other points the opposite way)
 uniform float pollution;   // 0 in 1950 .. 1 in 2100: colour drains out, the water turns murky
 uniform float bleachable;  // 1 = this can bleach and grey (corals, seabed, land); 0 = keeps its colours (fish, plastic)
 uniform float darkness;    // 0..0.85: how much darker everything gets the deeper you are (your lamp isn't dimmed)
@@ -753,7 +756,7 @@ void main() {
     col *= 1.0 - darkness;                     // the deeper you are, the darker the world...
 
     float inBeam = 0.0;
-    if (lampOn > 0.0 && camUnder > 0.5) {      // ...except what your flashlight hits: a wide beam with a bright hot spot
+    if (lampOn > 0.0) {                        // ...except what your flashlight hits: a wide beam with a bright hot spot
         vec3 Ld = toFrag / max(dist, 0.001);
         float k = dot(Ld, lampDir);
         float beam = smoothstep(0.62, 0.95, k) + 0.5 * smoothstep(0.94, 1.0, k);
@@ -761,6 +764,15 @@ void main() {
         float facing = 0.4 + 0.6 * max(dot(N, -Ld), 0.0);
         col += base * vec3(1.0, 0.96, 0.88) * lampOn * (beam * 2.4 + 0.35) * att * facing;
         inBeam = lampOn * smoothstep(0.62, 0.95, k);
+    }
+
+    if (beaconOn > 0.0) {                      // the lighthouse: a glow all round it, and its two sweeping beams
+        vec3 tb = vPos - beaconPos; float db = length(tb); vec3 bd = tb / max(db, 0.001);
+        float bm = max(smoothstep(0.990, 0.9985, dot(bd, beaconDir)), smoothstep(0.990, 0.9985, dot(bd, vec3(-beaconDir.x, beaconDir.y, -beaconDir.z))));
+        float omni = 1.4 / (1.0 + db * db * 0.0005);
+        float beamL = bm * 10.0 / (1.0 + db * db * 0.000006);
+        float face = 0.3 + 0.7 * max(dot(N, -bd), 0.0);
+        col += base * vec3(1.0, 0.93, 0.75) * (omni + beamL) * face * exp(-max(-vPos.y, 0.0) * 0.08) * beaconOn;
     }
 
     float frac = underFrac(vPos.y);
@@ -921,6 +933,12 @@ void main() {
                     * (1.0 - smoothstep(300.0, 2500.0, dist));
         vec3 rainbow = 0.5 + 0.5 * cos(6.2831 * (vec3(0.0, 0.33, 0.67) + fbm(vXZ * 0.07) * 2.5 + dot(N, V) * 1.5));
         col = mix(col, col * 0.8 + rainbow * 0.06, slick * 0.45);   // a faint sheen, not a rainbow
+    }
+    if (beaconOn > 0.0) {                     // the lighthouse: a glittering path on the water, and the beams sweeping over it
+        vec3 toB = beaconPos - vPos; float dB = length(toB); vec3 Lb = toB / dB;
+        float glit = pow(max(dot(R, Lb), 0.0), 350.0) * 30.0 / (1.0 + dB * dB * 0.00001);
+        float bm = max(smoothstep(0.990, 0.9985, dot(-Lb, beaconDir)), smoothstep(0.990, 0.9985, dot(-Lb, vec3(-beaconDir.x, beaconDir.y, -beaconDir.z))));
+        col += vec3(1.0, 0.93, 0.75) * (glit + bm * 0.45 / (1.0 + dB * dB * 0.000004) + 0.35 / (1.0 + dB * dB * 0.0003)) * beaconOn;
     }
     vec3 foamCol = mix(vec3(0.94, 0.97, 0.98), vec3(0.66, 0.60, 0.50), pollution * 0.8);   // foam turns into brown scum
     col = mix(col, foamCol * (0.75 + 0.25*max(dot(N, sunDir), 0.0)), foam);
@@ -1637,6 +1655,8 @@ struct BergShape {
     std::vector<float> levelY;          // heights of the levels, top (cliff rim) to bottom
     std::vector<float> R;               // levelY.size() * A radii
     float top = 0;                      // highest point
+    int type = 0;
+    std::vector<Vector3> spots;         // flat places on top (local), where penguins can stand
     float radiusAt(float y, float ang) const {   // 0 when y is above / below the berg
         if (levelY.empty() || y > levelY.front() + 0.5f || y < levelY.back()) return 0.0f;
         int l = 0;
@@ -1721,6 +1741,9 @@ static Mesh BuildIceberg(BergShape& sh, int type, float R0, float seed) {
             topv[k * A + i] = { rimP.x * rho, k == RT ? rimP.y : topH(rho, a, rimP.y), rimP.z * rho };
         }
     float top = 0; for (auto& v : topv) top = fmaxf(top, v.y);
+    sh.type = type;
+    if (type != BERG_PINNACLE)
+        for (int k = 2; k <= 6; k += 2) for (int i = k; i < A; i += 7) sh.spots.push_back(topv[k * A + i]);
     sh.top = top;
     // ---- colours ----
     MeshBuilder mb;
@@ -1903,7 +1926,7 @@ static const FishSpecies FISH[] = {
     // ---- Fram Strait (HAUSGARTEN, 79 N). Depths below the surface, except the bottom dwellers further down ----
     // Greenland sharks patrol the deep slopes off Svalbard; polar cod live near the ice; glacier lanternfish, armhook
     // squid and beaked redfish are the common mid-water animals in the Atlantic Water of the West Spitsbergen Current.
-    { "Greenland shark",         BODY_SHARK,   PAT_SHARK,     4.5f,  6.5f, 3,  1, 0.35f, 200.0f, 1500.0f, { 0.30f, 0.30f, 0.29f }, { 0.40f, 0.40f, 0.38f }, { 0.32f, 0.32f, 0.30f }, 2, true },
+    { "Greenland shark",         BODY_SHARK,   PAT_SHARK,     4.5f,  6.5f, 10, 1, 0.35f, 15.0f, 900.0f, { 0.30f, 0.30f, 0.29f }, { 0.40f, 0.40f, 0.38f }, { 0.32f, 0.32f, 0.30f }, 2, true },
     { "Polar cod",               BODY_TORPEDO, PAT_GRADIENT,  0.15f, 0.25f, 4, 35, 0.7f,   5.0f, 150.0f, { 0.45f, 0.42f, 0.35f }, { 0.85f, 0.85f, 0.82f }, { 0.55f, 0.52f, 0.45f }, 2, true },
     { "Glacier lanternfish",     BODY_SMALL,   PAT_GRADIENT,  0.05f, 0.08f, 4, 40, 0.6f, 200.0f, 600.0f, { 0.12f, 0.14f, 0.18f }, { 0.75f, 0.78f, 0.82f }, { 0.20f, 0.22f, 0.26f }, 2, true },
     { "Armhook squid",           BODY_SQUID,   PAT_SHARK,     0.20f, 0.35f, 3, 10, 0.9f, 100.0f, 500.0f, { 0.62f, 0.30f, 0.22f }, { 0.85f, 0.55f, 0.45f }, { 0.50f, 0.22f, 0.16f }, 2, true },
@@ -2113,6 +2136,9 @@ struct Walker { Vector3 pos; float heading, speed, seed; };   // crabs walking a
 
 struct Particle { Vector3 p, v; float life, maxLife, size, seed; };
 struct Floe { float x, z, scale, rot; };
+struct Orca { Vector3 pos, vel; float phase, breath, seed; int pod; Vector3 slot; };
+// A penguin: standing on a floe (floe >= 0), on an iceberg (berg >= 0), or swimming (both -1)
+struct Penguin { int floe, berg; Vector3 at; float yaw, seed; bool walker; };
 struct CoralChunk { int cx, cz; Mesh mesh; std::vector<Obstacle> obs; };
 struct FarTile {                   // low-detail seabed life for a 200 x 200 m square (see UpdateFarTiles)
     int tx, tz;
@@ -2221,6 +2247,13 @@ struct World {
     Texture2D shoreTex = {};
     std::vector<Mesh> bergs;
     std::vector<BergShape> bergShape;   // where each iceberg is and its outline (for bumping into it)
+    // Fram Strait extras: lighthouse, orcas, penguins (see FRAM EXTRAS)
+    Mesh isletMesh = {}, towerMesh = {}, orcaBody = {}, orcaFlukes = {}, penguinMesh = {};
+    BergShape isletShape;
+    bool hasLighthouse = false;
+    Vector3 isletPos = {}, beaconPos = {};
+    std::vector<Orca> orcas;
+    std::vector<Penguin> penguins;
     Mesh floeMesh = {};
     std::vector<Floe> floes;
     Mesh turtleMesh = {}, crabMesh = {}, birdBody = {}, birdWing = {};
@@ -2282,7 +2315,8 @@ static void UnloadWorld(World& w) {
     UnloadMeshes(w.terrain); UnloadMeshes(w.islandPatches); UnloadMeshes(w.vegetation); UnloadMeshes(w.bergs); UnloadMeshes(w.fishMesh);
     for (CoralChunk& c : w.chunks) if (c.mesh.vertexCount > 0) UnloadMesh(c.mesh);
     for (FarTile& t : w.tiles) UnloadFarTile(t);
-    Mesh* ms[] = { &w.floeMesh, &w.turtleMesh, &w.crabMesh, &w.birdBody, &w.birdWing, &w.monBody, &w.monUpper, &w.monLower, &w.monTail };
+    Mesh* ms[] = { &w.floeMesh, &w.turtleMesh, &w.crabMesh, &w.birdBody, &w.birdWing, &w.monBody, &w.monUpper, &w.monLower, &w.monTail,
+                   &w.isletMesh, &w.towerMesh, &w.orcaBody, &w.orcaFlukes, &w.penguinMesh };
     for (Mesh* m : ms) if (m->vertexCount > 0) UnloadMesh(*m);
     if (w.shoreTex.id > 0) UnloadTexture(w.shoreTex);
     w = World();
@@ -3390,6 +3424,46 @@ static void BuildMonster(Mesh& body, Mesh& upper, Mesh& lower, Mesh& tail) {
 static float WrapAxis(float p, float c, float half);
 static float Pollution(float year) { return powf(Clamp((year - 1950.0f) / 150.0f, 0.0f, 1.0f), 1.15f); }
 
+// ---------------- Climate change in the Fram Strait, by year ----------------
+// Sea ice: Arctic sea-ice extent in November has fallen ~4.9% per decade since satellites began in 1979 (relative to
+// the 1981-2010 average; NSIDC). Before 1979 there's no satellite record, so it stays at the 1979 level; after 2025 the
+// same trend just carries on (a straight line, not a climate model). 1.0 = the 1981-2010 average.
+static float SeaIceFraction(float year) {
+    float y = fmaxf(year, 1979.0f);
+    return Clamp(1.0f - 0.049f * (y - 1995.5f) / 10.0f, 0.0f, 1.2f);
+}
+// Icebergs melt faster in warmer water: they shrink with the upper-ocean warming (~0.3 °C per decade since 1982, the
+// trend used for the water temperature). 1.0 = their size in 1982 and before; ~0.3 by 2100.
+static float BergMeltScale(float year) {
+    float warming = 0.03f * (fmaxf(year, 1982.0f) - 1982.0f);
+    return Clamp(1.0f - 0.2f * warming, 0.25f, 1.0f);
+}
+// King penguins: under business-as-usual warming, ~70% are expected to relocate or disappear before 2100
+// (Cristofari et al. 2018, Nature Climate Change). Fraction still alive here: all of them until 2000, 30% by 2100.
+static float PenguinsAlive(float year) { return Lerp(1.0f, 0.3f, Clamp((year - 2000.0f) / 100.0f, 0.0f, 1.0f)); }
+// Orcas: as the sea ice that used to keep them out disappears, killer whales are moving into the Arctic (e.g. Kimber
+// et al. 2025). More of them the less ice there is: 3 in the 1970s, ~7 today, up to 14 by 2100.
+static int OrcaCount(float year) {
+    float lost = Clamp((1.08f - SeaIceFraction(year)) / 0.6f, 0.0f, 1.0f);
+    return (int)roundf(Lerp(3.0f, 14.0f, lost));
+}
+// How big an iceberg is this year (0 = it has melted away completely)
+static float BergScaleOf(float year, const BergShape& b) {
+    float s = BergMeltScale(year);
+    return b.radiusAt(0.0f, 0.0f) * s < 12.0f ? 0.0f : s;
+}
+// Is this ice floe still there this year (fewer as the sea ice declines), and how big
+static float FloeScaleOf(float year, int i, float scale) {
+    float ice = Clamp(SeaIceFraction(year) / 1.08f, 0.0f, 1.0f);
+    if (Hash2i(i, 4711) > ice) return 0.0f;
+    return scale * (0.6f + 0.4f * ice);
+}
+// 0 = alive, 1 = dead, 2 = gone (moved away / never found)
+static int PenguinFate(float year, float seed) {
+    float P = PenguinsAlive(year), r = Hash2i((int)(seed * 1000.0f), 977);
+    return r < P ? 0 : r < P + 0.4f * (1.0f - P) ? 1 : 2;
+}
+
 enum TrashKind { TR_BOTTLE_CLEAR, TR_BOTTLE_GREEN, TR_BAG_WHITE, TR_BAG_BLUE, TR_CAN, TR_FOAM, TR_TYRE, TR_JERRYCAN,
                  TR_FLIPFLOP, TR_NET, TR_BUOY, TR_CRATE, TRASH_KINDS };
 static const float TRASH_SCALE[TRASH_KINDS] = { 2.6f, 2.6f, 2.2f, 2.2f, 3.2f, 1.6f, 1.4f, 1.7f, 2.6f, 1.2f, 2.0f, 1.4f };
@@ -3599,6 +3673,228 @@ static void UpdatePollution(World& w, float dt) {
     }
 }
 
+// =====================================================================
+//  FRAM EXTRAS: a lighthouse on a rock, orcas, and penguins.
+//  (The lighthouse and its rock are made up - there's no land for ~100 km around HAUSGARTEN - and so are the
+//  penguins: real penguins only live in the southern hemisphere. The orcas are real visitors to these waters.)
+// =====================================================================
+static const Vector3 ISLET_POS = { -450.0f, 0.0f, 650.0f };       // ahead and to the right when you arrive
+static float IsletRadius(float y, float a) {                     // the rock's outline at height y, direction a
+    float n = 1.0f + 0.12f * (Fbm2(cosf(a) * 2.0f + 7.0f, sinf(a) * 2.0f + y * 0.002f, 3) - 0.5f) * 2.0f;
+    float r = y > 0.0f ? Lerp(55.0f, 44.0f, SmoothStepF(0.0f, 16.0f, y)) : 55.0f + 0.42f * (-y);   // a steep seamount below
+    return r * n;
+}
+static void BuildLighthouse(World& w) {
+    const int A = BergShape::A;
+    std::vector<float> ly = { 14.0f, 9.0f, 4.0f, 1.0f, -2.0f, -12.0f, -40.0f, -120.0f, -300.0f, -700.0f, -1300.0f, -1900.0f, -2520.0f };
+    BergShape& sh = w.isletShape;
+    sh.levelY = ly; sh.R.assign(ly.size() * A, 0.0f); sh.pos = ISLET_POS; sh.top = 16.0f;
+    std::vector<Vector3> ring(ly.size() * A);
+    for (size_t l = 0; l < ly.size(); l++)
+        for (int i = 0; i < A; i++) {
+            float a = 2.0f * PI * i / A, r = IsletRadius(ly[l], a);
+            float y = ly[l] + (l == 0 ? 2.0f * (Noise2(i * 0.7f, 3.0f) - 0.5f) : 0.0f);
+            ring[l * A + i] = { cosf(a) * r, y, sinf(a) * r };
+            sh.R[l * A + i] = r;
+        }
+    MeshBuilder mb;
+    auto rockCol = [&](Vector3 c, Vector3 n) {
+        float k = 0.85f + 0.3f * Noise2(c.x * 0.2f + c.y * 0.1f, c.z * 0.2f);
+        if (c.y > 5.0f && n.y > 0.75f) return ToColor(Vector3Scale({ 0.93f, 0.95f, 0.98f }, 0.95f + 0.05f * k));   // snow
+        if (c.y > 1.5f) return ToColor(Vector3Scale({ 0.36f, 0.35f, 0.34f }, k));                                   // grey rock cliffs
+        if (c.y > -1.5f) return ToColor(Vector3Scale({ 0.20f, 0.19f, 0.18f }, k));                                  // wet black rock
+        if (c.y > -40.0f) return ToColor(Vector3Scale({ 0.42f, 0.30f, 0.32f }, k));                                 // pink coralline crust
+        return ToColor(Vector3Scale({ 0.30f, 0.29f, 0.28f }, k));
+    };
+    Vector3 centre = { 0, -300, 0 };
+    for (size_t l = 0; l + 1 < ly.size(); l++)
+        for (int i = 0; i < A; i++) {
+            int j = (i + 1) % A;
+            Vector3 a = ring[l * A + i], b = ring[l * A + j], c = ring[(l + 1) * A + i], d = ring[(l + 1) * A + j];
+            Vector3 mid = Vector3Scale(Vector3Add(Vector3Add(a, b), Vector3Add(c, d)), 0.25f);
+            Vector3 out = Vector3Subtract(mid, { 0, mid.y, 0 });
+            Vector3 n = Vector3Normalize(Vector3CrossProduct(Vector3Subtract(b, a), Vector3Subtract(c, a)));
+            if (Vector3DotProduct(n, out) < 0) n = Vector3Negate(n);
+            Color col = rockCol(mid, n);
+            mb.tri(a, b, d, col, out); mb.tri(a, d, c, col, out);
+        }
+    Vector3 cap = { 0, 16.0f, 0 };                                    // the top: a snowy dome of rock
+    for (int i = 0; i < A; i++) {
+        int j = (i + 1) % A;
+        Vector3 a = ring[i], b = ring[j];
+        Vector3 m1 = Vector3Lerp(cap, a, 0.55f), m2 = Vector3Lerp(cap, b, 0.55f);
+        m1.y += 0.8f; m2.y += 0.8f;
+        mb.tri(cap, m1, m2, rockCol({ 0, 15, 0 }, UP), UP);
+        mb.tri(m1, a, b, rockCol(Vector3Lerp(m1, b, 0.5f), UP), UP); mb.tri(m1, b, m2, rockCol(Vector3Lerp(m1, b, 0.5f), UP), UP);
+    }
+    (void)centre;
+    w.isletMesh = mb.build();
+    // the lighthouse: a red-and-white striped tower, a gallery, the lantern, and a keeper's hut
+    MeshBuilder tb;
+    float base = 15.5f;
+    Color red = { 190, 30, 35, 255 }, white = { 240, 240, 236, 255 };
+    for (int k = 0; k < 6; k++) {
+        float y0 = base + k * 4.0f, y1 = y0 + 4.0f;
+        Color c = (k % 2 == 0) ? red : white;
+        AddTube(tb, { 0, y0, 0 }, { 0, y1, 0 }, Lerp(3.2f, 2.3f, k / 6.0f), Lerp(3.2f, 2.3f, (k + 1) / 6.0f), 16, c, c, c, CAP_NONE);
+    }
+    float top = base + 24.0f;
+    AddTube(tb, { 0, top, 0 }, { 0, top + 0.4f, 0 }, 3.4f, 3.4f, 16, { 40, 40, 42, 255 }, { 40, 40, 42, 255 }, { 50, 50, 52, 255 }, CAP_SOLID);   // gallery
+    AddTube(tb, { 0, top + 0.4f, 0 }, { 0, top + 3.4f, 0 }, 1.9f, 1.9f, 12, { 255, 245, 200, 255 }, { 255, 245, 200, 255 }, { 255, 245, 200, 255 }, CAP_NONE);   // the lantern
+    AddTube(tb, { 0, top + 3.4f, 0 }, { 0, top + 5.2f, 0 }, 2.1f, 0.2f, 12, { 30, 30, 32, 255 }, { 30, 30, 32, 255 }, { 30, 30, 32, 255 }, CAP_SOLID);   // dome
+    TrashBox(tb, { 5.0f, base - 0.5f, -3.0f }, { 11.0f, base + 3.5f, 3.0f }, { 200, 60, 50, 255 });                         // keeper's hut
+    TrashBox(tb, { 4.6f, base + 3.5f, -3.4f }, { 11.4f, base + 4.1f, 3.4f }, { 60, 60, 64, 255 });
+    w.towerMesh = tb.build();
+    w.isletPos = ISLET_POS;
+    w.beaconPos = Vector3Add(ISLET_POS, { 0, top + 1.9f, 0 });
+    w.hasLighthouse = true;
+}
+// Orca (killer whale): ~7 m, black with a white chin and belly, white eye patch, grey saddle, tall dorsal fin.
+// The flukes are a separate mesh so they can beat up and down. Local: +Z = snout, +Y = up.
+static void BuildOrca(Mesh& body, Mesh& flukes) {
+    const int SL = 24, AR = 16;
+    auto rad = [](float t) { return 0.05f + 0.88f * powf(sinf(PI * powf(Clamp(t, 0.0f, 1.0f), 0.85f)), 0.75f); };   // t: 0 tail .. 1 snout
+    auto col = [](Vector3 p, float r) -> Color {
+        Vector3 black = { 0.04f, 0.04f, 0.05f }, white = { 0.93f, 0.93f, 0.92f }, grey = { 0.42f, 0.43f, 0.45f };
+        float yr = p.y / fmaxf(r, 0.01f);
+        if (p.z > 1.0f && yr < -0.25f) return ToColor(white);                                            // chin and belly
+        if (p.z > -1.9f && p.z < -0.5f && yr < 0.15f && fabsf(p.x) > 0.2f * r) return ToColor(white);     // the white flank sweep
+        if (p.z > -1.6f && p.z < 1.0f && yr < -0.55f) return ToColor(white);
+        if (p.z > 1.7f && p.z < 2.7f && yr > 0.1f && yr < 0.55f && fabsf(p.x) > 0.55f * r) return ToColor(white);   // eye patch
+        if (p.z > -1.0f && p.z < 0.1f && yr > 0.75f) return ToColor(grey);                               // saddle patch
+        return ToColor(black);
+    };
+    MeshBuilder mb;
+    std::vector<Vector3> g((SL + 1) * AR);
+    std::vector<float> R(SL + 1);
+    for (int i = 0; i <= SL; i++) {
+        float t = (float)i / SL, z = -3.5f + 7.0f * t, r = rad(t);
+        R[i] = r;
+        for (int k = 0; k < AR; k++) {
+            float a = 2 * PI * k / AR;
+            g[i * AR + k] = { cosf(a) * r * 0.9f, sinf(a) * r * 1.05f, z };
+        }
+    }
+    for (int i = 0; i < SL; i++)
+        for (int k = 0; k < AR; k++) {
+            int k1 = (k + 1) % AR;
+            Vector3 a = g[i * AR + k], b = g[i * AR + k1], c = g[(i + 1) * AR + k], d = g[(i + 1) * AR + k1];
+            Vector3 mid = Vector3Scale(Vector3Add(Vector3Add(a, b), Vector3Add(c, d)), 0.25f);
+            Vector3 out = { mid.x, mid.y, 0 };
+            float r = 0.5f * (R[i] + R[i + 1]);
+            mb.tri(a, b, d, col(a, r), col(b, r), col(d, r), out); mb.tri(a, d, c, col(a, r), col(d, r), col(c, r), out);
+        }
+    Color fin = ToColor({ 0.04f, 0.04f, 0.05f });
+    float rTop = rad((0.3f + 3.5f) / 7.0f) * 1.05f;
+    for (int s2 = -1; s2 <= 1; s2 += 2) {                              // dorsal fin (two faces)
+        Vector3 f0 = { 0.06f * s2, rTop - 0.1f, 0.9f }, f1 = { 0.06f * s2, rTop - 0.1f, -0.4f }, tip = { 0.0f, rTop + 1.55f, -0.35f };
+        mb.tri(f0, f1, tip, fin, { (float)s2, 0, 0 });
+    }
+    for (int s2 = -1; s2 <= 1; s2 += 2) {                              // pectoral flippers: big paddles
+        Vector3 root = { 0.7f * s2, -0.45f, 1.7f };
+        Vector3 out = { 1.5f * s2, -0.9f, 1.1f }, fwd = { 1.1f * s2, -0.75f, 1.75f }, back = { 1.0f * s2, -0.75f, 0.95f };
+        mb.tri(root, fwd, out, fin, { 0, 1, 0 }); mb.tri(root, out, back, fin, { 0, 1, 0 });
+        mb.tri(root, out, fwd, fin, { 0, -1, 0 }); mb.tri(root, back, out, fin, { 0, -1, 0 });
+    }
+    body = mb.build();
+    MeshBuilder fb;                                                     // flukes, pivot at the origin (placed at z = -3.4)
+    Color top = fin, under = ToColor({ 0.85f, 0.85f, 0.84f });
+    for (int s2 = -1; s2 <= 1; s2 += 2) {
+        Vector3 root0 = { 0.0f, 0.0f, 0.1f }, root1 = { 0.0f, 0.0f, -0.35f };
+        Vector3 tipF = { 1.25f * s2, 0.0f, -0.45f }, tipB = { 1.2f * s2, 0.0f, -0.75f }, notch = { 0.15f * s2, 0.0f, -0.6f };
+        fb.tri(root0, tipF, tipB, top, UP); fb.tri(root0, tipB, notch, top, UP); fb.tri(root0, notch, root1, top, UP);
+        fb.tri(root0, tipB, tipF, under, Vector3Negate(UP)); fb.tri(root0, notch, tipB, under, Vector3Negate(UP)); fb.tri(root0, root1, notch, under, Vector3Negate(UP));
+    }
+    flukes = fb.build();
+}
+// Penguin (king penguin, ~0.95 m): black back, white front, orange ear patches and chest, a long beak. +Z = front.
+static Mesh BuildPenguin() {
+    MeshBuilder mb;
+    const int SL = 12, AR = 12;
+    auto col = [](Vector3 p) -> Color {
+        Vector3 back = { 0.10f, 0.11f, 0.13f }, front = { 0.95f, 0.95f, 0.93f }, orange = { 1.0f, 0.62f, 0.12f };
+        float ang = atan2f(p.x, p.z);                                   // 0 = straight ahead
+        bool isFront = fabsf(ang) < 1.05f;
+        if (p.y > 0.78f) {                                              // head: black, with orange ear patches
+            if (p.y < 0.9f && fabsf(fabsf(ang) - 1.4f) < 0.35f) return ToColor(orange);
+            return ToColor(back);
+        }
+        if (isFront && p.y > 0.62f) return ToColor(Vector3Lerp(front, orange, SmoothStepF(0.62f, 0.76f, p.y)));   // orange upper chest
+        return ToColor(isFront ? front : back);
+    };
+    auto rad = [](float y) {                                            // body + head profile
+        if (y < 0.75f) return 0.21f * powf(sinf(PI * Clamp((y + 0.02f) / 0.82f, 0.0f, 1.0f)), 0.55f) + 0.02f;
+        return 0.1f * sqrtf(Clamp(1.0f - powf((y - 0.86f) / 0.12f, 2.0f), 0.0f, 1.0f)) + 0.005f;
+    };
+    std::vector<Vector3> g((SL + 1) * AR);
+    for (int i = 0; i <= SL; i++) {
+        float y = 0.98f * i / SL, r = rad(y), lean = y > 0.75f ? 0.03f : 0.0f;
+        for (int k = 0; k < AR; k++) {
+            float a = 2 * PI * k / AR;
+            g[i * AR + k] = { sinf(a) * r * 0.9f, y, cosf(a) * r + lean };
+        }
+    }
+    for (int i = 0; i < SL; i++)
+        for (int k = 0; k < AR; k++) {
+            int k1 = (k + 1) % AR;
+            Vector3 a = g[i * AR + k], b = g[i * AR + k1], c = g[(i + 1) * AR + k], d = g[(i + 1) * AR + k1];
+            Vector3 mid = Vector3Scale(Vector3Add(Vector3Add(a, b), Vector3Add(c, d)), 0.25f);
+            Vector3 out = { mid.x, 0, mid.z - 0.01f };
+            mb.tri(a, b, d, col(a), col(b), col(d), out); mb.tri(a, d, c, col(a), col(d), col(c), out);
+        }
+    Color beak = { 30, 30, 32, 255 }, beakLow = { 240, 120, 40, 255 }, flip = { 26, 28, 33, 255 };
+    AddTube(mb, { 0, 0.86f, 0.09f }, { 0, 0.83f, 0.23f }, 0.025f, 0.004f, 5, beak, beakLow, beak, CAP_NONE);   // beak
+    for (int s2 = -1; s2 <= 1; s2 += 2) {                                 // flippers held slightly out
+        Vector3 r0 = { 0.19f * s2, 0.6f, 0.0f }, r1 = { 0.19f * s2, 0.42f, -0.05f }, tip = { 0.27f * s2, 0.22f, 0.02f };
+        mb.tri(r0, r1, tip, flip, { (float)s2, 0, 0 }); mb.tri(r0, tip, r1, flip, { -(float)s2, 0, 0 });
+    }
+    for (int s2 = -1; s2 <= 1; s2 += 2) {                                 // feet
+        Vector3 f = { 0.07f * s2, 0.0f, 0.06f };
+        mb.tri(Vector3Add(f, { -0.04f, 0.01f, -0.04f }), Vector3Add(f, { 0.04f, 0.01f, -0.04f }), Vector3Add(f, { 0.0f, 0.01f, 0.07f }), { 60, 50, 45, 255 }, UP);
+    }
+    return mb.build();
+}
+static void SpawnFramExtras(World& w) {
+    BuildLighthouse(w);
+    BuildOrca(w.orcaBody, w.orcaFlukes);
+    w.penguinMesh = BuildPenguin();
+    // keep sea ice and icebergs off the rock
+    for (size_t i = 0; i < w.floes.size();) {
+        float d = Vector2Distance({ w.floes[i].x, w.floes[i].z }, { ISLET_POS.x, ISLET_POS.z });
+        if (d < IsletRadius(0.0f, 0.0f) * 1.3f + w.floes[i].scale) { w.floes[i] = w.floes.back(); w.floes.pop_back(); } else i++;
+    }
+    // up to three pods of orcas (how many show up depends on the year, see OrcaCount)
+    for (int i = 0; i < 14; i++) {
+        Orca o = {};
+        o.pod = i < 5 ? 0 : i < 9 ? 1 : 0;
+        o.slot = { RandRange(-12.0f, 12.0f), RandRange(-3.0f, 0.0f), RandRange(-15.0f, 15.0f) };
+        o.pos = { (o.pod == 0 ? 120.0f : -160.0f) + o.slot.x, -5.0f, (o.pod == 0 ? 220.0f : 120.0f) + o.slot.z };
+        o.vel = { 0, 0, 3.0f };
+        o.phase = RandRange(0, 6.28f); o.breath = RandRange(5.0f, 30.0f); o.seed = RandRange(0, 100);
+        w.orcas.push_back(o);
+    }
+    // penguins on the floes in front of you (the first 14 floes), and on the flat-topped icebergs nearby
+    for (int f = 0; f < 14 && f < (int)w.floes.size(); f++) {
+        int n = GetRandomValue(1, 6);
+        for (int k = 0; k < n; k++) {
+            float a = RandRange(0, 2 * PI), r = RandRange(0.0f, 0.55f) * w.floes[f].scale;
+            w.penguins.push_back({ f, -1, { cosf(a) * r, 0.22f, sinf(a) * r }, RandRange(0, 2 * PI), RandRange(0, 100), Rand01() < 0.3f });
+        }
+    }
+    for (size_t b = 0; b < w.bergShape.size(); b++) {
+        const BergShape& bs = w.bergShape[b];
+        if (Vector2Length({ bs.pos.x, bs.pos.z }) > 2500.0f || bs.spots.empty()) continue;
+        int n = GetRandomValue(4, 14);
+        for (int k = 0; k < n; k++) {
+            Vector3 sp = bs.spots[GetRandomValue(0, (int)bs.spots.size() - 1)];
+            sp.x += RandRange(-1.5f, 1.5f); sp.z += RandRange(-1.5f, 1.5f);
+            w.penguins.push_back({ -1, (int)b, sp, RandRange(0, 2 * PI), RandRange(0, 100), false });
+        }
+    }
+    for (int k = 0; k < 16; k++)                                        // and a group swimming near you
+        w.penguins.push_back({ -1, -1, { RandRange(-4.0f, 4.0f), RandRange(-1.5f, 1.5f), RandRange(-4.0f, 4.0f) }, 0, RandRange(0, 100), false });
+}
+
 static void BuildWorld(World& w, int loc) {
     float keepYear = w.year;
     UnloadWorld(w);
@@ -3644,12 +3940,29 @@ static void BuildWorld(World& w, int loc) {
             { {   300.0f, 0, 4300.0f }, BERG_DOME,    55.0f },
             { { -1900.0f, 0, 4700.0f }, BERG_PINNACLE, 40.0f },
             { {  1800.0f, 0, 4900.0f }, BERG_TABULAR, 80.0f },
+            // more, some close: you meet these on your way out to the ice
+            { {   320.0f, 0,  520.0f }, BERG_DOME,    32.0f },
+            { {  -120.0f, 0,  340.0f }, BERG_BLOCKY,  22.0f },
+            { {   900.0f, 0, 1100.0f }, BERG_PINNACLE, 38.0f },
+            { { -1300.0f, 0, 1600.0f }, BERG_TABULAR, 60.0f },
+            { {   -80.0f, 0, -600.0f }, BERG_DOME,    28.0f },
+            { {   600.0f, 0, -350.0f }, BERG_BLOCKY,  25.0f },
+            { { -1600.0f, 0,  -500.0f }, BERG_TABULAR, 45.0f },
+            { {  1500.0f, 0, 2200.0f }, BERG_DOME,    50.0f },
+            { { -2600.0f, 0, 3200.0f }, BERG_BLOCKY,  60.0f },
+            { {  2600.0f, 0, 3600.0f }, BERG_PINNACLE, 45.0f },
+            { {  -400.0f, 0, 2400.0f }, BERG_TABULAR, 75.0f },
         };
         for (size_t i = 0; i < plan.size(); i++) {
             BergShape sh;
             w.bergs.push_back(BuildIceberg(sh, plan[i].type, plan[i].R, (float)i * 13.7f + 3.1f));
             sh.pos = plan[i].p;
             w.bergShape.push_back(sh);
+        }
+        // a little group of floes right in front of you (the penguins stand on these)
+        for (int i = 0; i < 14; i++) {
+            float a = RandRange(-1.0f, 1.0f), d = RandRange(30.0f, 170.0f);
+            w.floes.push_back({ sinf(a) * d, cosf(a) * d, RandRange(4.0f, 10.0f), RandRange(0, 360) });
         }
         // sea ice: a few loose floes nearby, more and bigger toward the west, close pack beyond ~3.5 km
         for (int i = 0; i < 420; i++) {
@@ -3709,6 +4022,7 @@ static void BuildWorld(World& w, int loc) {
     UpdateFarTiles(w, 100000);
     SpawnLife(w);
     SpawnPollution(w);
+    if (loc == 2) SpawnFramExtras(w);
     if (loc == 1 || loc == 2) {                 // sea monsters lurk at the bottom of the canyon and the Fram Strait
         BuildMonster(w.monBody, w.monUpper, w.monLower, w.monTail);
         w.lurkers.resize(6);
@@ -3769,6 +4083,65 @@ static void SpawnBubbles(World& w, Vector3 at, int count, float spread) {
 // ---------------- Monsters: lurking, and the jumpscare when you reach the bottom ----------------
 static Sound g_scareSound = {};          // made in main() (see MakeScareSound); silent if there's no audio device
 static bool  g_haveAudio = false;
+
+// ---------------- Fram extras: moving the orcas and penguins ----------------
+static Vector3 BeaconBeamDir(const World& w) {                    // the lighthouse turns once every 10 s (two beams)
+    float a = w.time * 2.0f * PI / 10.0f;
+    return Vector3Normalize({ cosf(a), -0.015f, sinf(a) });
+}
+static float BeaconFlash(const World& w, Vector3 camPos) {        // 0..1: how directly a beam is pointing at you
+    if (!w.hasLighthouse) return 0.0f;
+    Vector3 d = BeaconBeamDir(w), to = Vector3Subtract(camPos, w.beaconPos);
+    float dist = Vector3Length(to);
+    to = Vector3Scale(to, 1.0f / fmaxf(dist, 0.01f));
+    float k = fmaxf(Vector3DotProduct(d, to), Vector3DotProduct({ -d.x, d.y, -d.z }, to));
+    return SmoothStepF(0.990f, 0.9993f, k) * Clamp(1.2f - dist / 6000.0f, 0.0f, 1.0f);
+}
+static void UpdateFramExtras(World& w, float dt) {
+    if (!w.hasLighthouse) return;
+    // orcas: two pods cruising round you a couple of hundred metres out, coming up to breathe now and then
+    for (int pod = 0; pod < 2; pod++) {
+        float ang = (pod == 0 ? 0.0f : 3.0f) + w.time * (pod == 0 ? 0.025f : -0.02f), R = pod == 0 ? 150.0f : 230.0f;
+        Vector3 centre = { w.pos.x + cosf(ang) * R, 0, w.pos.z + sinf(ang) * R };
+        Vector3 travel = Vector3Normalize({ -sinf(ang) * (pod == 0 ? 1.0f : -1.0f), 0, cosf(ang) * (pod == 0 ? 1.0f : -1.0f) });
+        Vector3 side = { -travel.z, 0, travel.x };
+        int nOrca = OrcaCount(w.year), idx = -1;
+        for (Orca& o : w.orcas) {
+            idx++;
+            if (o.pod != pod || idx >= nOrca) continue;
+            Vector3 want = Vector3Add(centre, Vector3Add(Vector3Scale(side, o.slot.x), Vector3Scale(travel, o.slot.z)));
+            Vector3 to = Vector3Subtract({ want.x, o.pos.y, want.z }, o.pos);
+            float d = Vector3Length(to);
+            float spd = Clamp(d * 0.25f, 2.5f, 9.0f);
+            Vector3 desired = d > 0.1f ? Vector3Scale(to, spd / d) : Vector3Scale(travel, 2.5f);
+            o.breath -= dt;
+            float targetY = o.breath < 0.0f ? -0.35f : -6.0f + o.slot.y;
+            if (o.breath < -4.0f) o.breath = RandRange(15.0f, 35.0f);
+            if (o.breath < 0.0f && o.breath + dt >= 0.0f && Vector3Distance(o.pos, w.pos) < 700.0f) {   // the blow
+                Vector3 fwd = Vector3Normalize({ o.vel.x, 0, o.vel.z });
+                SpawnSplash(w, { o.pos.x + fwd.x * 2.4f, 0.4f, o.pos.z + fwd.z * 2.4f }, 30, 1.5f);
+            }
+            desired.y = Clamp((targetY - o.pos.y) * 0.8f, -1.5f, 1.5f);
+            o.vel = Vector3Lerp(o.vel, desired, 1.0f - expf(-dt * 1.2f));
+            o.pos = Vector3Add(o.pos, Vector3Scale(o.vel, dt));
+            o.phase += dt * (1.6f + Vector3Length(o.vel) * 0.35f);
+        }
+    }
+    // penguins: the standing ones shuffle round; the walkers wander about their floe; the swimmers shoot along near you
+    for (Penguin& p : w.penguins) {
+        if (p.floe >= 0) {
+            p.yaw += 0.25f * sinf(w.time * 0.3f + p.seed) * dt;
+            if (p.walker) {
+                const Floe& f = w.floes[p.floe];
+                p.at.x += sinf(p.yaw) * 0.25f * dt; p.at.z += cosf(p.yaw) * 0.25f * dt;
+                float r = sqrtf(p.at.x * p.at.x + p.at.z * p.at.z), lim = 0.6f * f.scale;
+                if (r > lim) { p.at.x *= lim / r; p.at.z *= lim / r; p.yaw += PI * 0.7f; }
+            }
+        } else if (p.berg >= 0) {
+            p.yaw += 0.2f * sinf(w.time * 0.25f + p.seed) * dt;
+        }
+    }
+}
 
 static Matrix MonsterMatrix(const MonsterPose& p) {
     Vector3 F = Vector3Normalize(p.fwd);
@@ -3930,10 +4303,16 @@ static void UpdateOcean(World& w, Camera3D& cam, float dt) {
     if (r > 5500.0f) { w.pos.x *= 5500.0f / r; w.pos.z *= 5500.0f / r; }
 
     PushOutOfLand(w.loc, w.pos, w.vel);
-    for (const BergShape& b : w.bergShape) {        // you can't swim through icebergs, above or below the water
+    std::vector<const BergShape*> solid;
+    for (const BergShape& b : w.bergShape) solid.push_back(&b);
+    if (w.hasLighthouse) solid.push_back(&w.isletShape);
+    for (const BergShape* bp : solid) {             // you can't swim through icebergs (or the lighthouse rock), above or below the water
+        const BergShape& b = *bp;
+        float sc = bp == &w.isletShape ? 1.0f : BergScaleOf(w.year, b);   // icebergs shrink as the years go by
+        if (sc <= 0.0f) continue;
         float dx = w.pos.x - b.pos.x, dz = w.pos.z - b.pos.z, d = sqrtf(dx * dx + dz * dz);
         float eyeY = w.pos.y;                       // your height (from last frame; close enough)
-        float R = b.radiusAt(fminf(eyeY, b.levelY.front()), atan2f(dz, dx));
+        float R = b.radiusAt(fminf(eyeY / sc, b.levelY.front()), atan2f(dz, dx)) * sc;
         if (R <= 0.0f) continue;
         R += 1.5f;                                  // keep your face a little off the ice
         if (d < R) {
@@ -4005,6 +4384,7 @@ static void UpdateOcean(World& w, Camera3D& cam, float dt) {
     cam.up       = w.up;
     UpdateMonsters(w, cam, look, right, dt);
     UpdatePollution(w, dt);
+    UpdateFramExtras(w, dt);
 
     UpdateCoralChunks(w, 1);
     UpdateFarTiles(w, 1);
@@ -4127,8 +4507,11 @@ static float DepthDarkness(const World& w) {
     return w.under ? 0.85f * Clamp(-w.pos.y / floorDepth[w.loc], 0.0f, 1.0f) : 0.0f;
 }
 // Your flashlight: on underwater (F turns it off), and stronger the darker it is around you
+static float Daylight(const World&, float el);
+static Vector3 SunNow(const World& w, float* elevation);
 static float LampStrength(const World& w) {
-    if (!w.under || w.lampOff) return 0.0f;
+    if (w.lampOff) return 0.0f;
+    if (!w.under) { float el; SunNow(w, &el); return 0.8f * (1.0f - Daylight(w, el)); }   // above water: only in the dark
     return 0.7f + 0.3f * DepthDarkness(w) / 0.85f;
 }
 // Local clock time at this location (0..24): when you arrived, plus time passed, plus J / H
@@ -4168,6 +4551,9 @@ static void SetEnvUniforms(Shader s, const World& w, Vector3 camPos) {
     SetU3(s, "skyHorizon", Vector3Lerp(hor, Vector3Scale({ 0.74f, 0.70f, 0.62f }, day), 0.65f * pol));
     SetU1(s, "daylight", day);
     SetU1(s, "aurora", w.loc == 2 ? 1.0f - day : 0.0f);   // northern lights over the Fram Strait in the polar night
+    SetU1(s, "beaconOn", w.hasLighthouse ? 1.0f : 0.0f);
+    SetU3(s, "beaconPos", w.beaconPos);
+    SetU3(s, "beaconDir", BeaconBeamDir(w));
     SetU1(s, "cloudCover", Lerp(e.cloudCover, 0.75f, 0.5f * pol));
     SetU1(s, "time", w.time);
     SetU3(s, "camPos", camPos);
@@ -4525,6 +4911,100 @@ static void DrawPollution(const World& w, Camera3D cam, OceanGfx& g) {
         if (!fishBatch[sp].empty()) DrawMeshInstanced(w.fishMesh[sp], g.fishMat, fishBatch[sp].data(), (int)fishBatch[sp].size());
 }
 
+// The lighthouse rock and tower, the orcas and the penguins
+static void DrawFramExtras(const World& w, Camera3D cam, OceanGfx& g) {
+    if (!w.hasLighthouse) return;
+    DrawMesh(w.isletMesh, g.worldMat, MatrixTranslate(w.isletPos.x, 0, w.isletPos.z));
+    DrawMesh(w.towerMesh, g.worldMat, MatrixTranslate(w.isletPos.x, 0, w.isletPos.z));
+    int nOrca = OrcaCount(w.year), oi = -1;
+    for (const Orca& o : w.orcas) {
+        if (++oi >= nOrca) break;
+        if (Vector3Distance(o.pos, cam.position) > 900.0f) continue;
+        float yaw = atan2f(o.vel.x, o.vel.z), hs = sqrtf(o.vel.x * o.vel.x + o.vel.z * o.vel.z);
+        float pitch = atan2f(o.vel.y, fmaxf(hs, 0.1f)) + 0.04f * sinf(o.phase);
+        Matrix body = MatrixMultiply(MatrixMultiply(MatrixRotateX(-pitch), MatrixRotateY(yaw)), MatrixTranslate(o.pos.x, o.pos.y, o.pos.z));
+        DrawMesh(w.orcaBody, g.worldMat, body);
+        Matrix fl = MatrixMultiply(MatrixMultiply(MatrixRotateX(0.38f * sinf(o.phase)), MatrixTranslate(0, 0, -3.4f)), body);
+        DrawMesh(w.orcaFlukes, g.worldMat, fl);
+    }
+    // swimming penguins follow a point that circles you, a few metres down
+    float sa = w.time * 0.22f;
+    Vector3 sc = { w.pos.x + cosf(sa) * 16.0f, Clamp(w.pos.y, -60.0f, -2.5f), w.pos.z + sinf(sa) * 16.0f };
+    Vector3 sdir = { -sinf(sa), 0, cosf(sa) };
+    float syaw = atan2f(sdir.x, sdir.z);
+    Matrix lying = MatrixMultiply(MatrixRotateZ(PI / 2), MatrixTranslate(0, 0.17f, 0));   // a dead penguin, on its side
+    for (const Penguin& p : w.penguins) {
+        Matrix m;
+        int fate = PenguinFate(w.year, p.seed);
+        if (fate == 2) continue;
+        if (p.floe >= 0) {
+            const Floe& f = w.floes[p.floe];
+            float fs = FloeScaleOf(w.year, p.floe, f.scale);
+            if (fs <= 0.0f) continue;                                  // its floe has melted
+            float y = Gerstner(w.waves, f.x, f.z, w.time, nullptr).y;
+            float k = fs / f.scale;
+            Vector3 pos = { f.x + p.at.x * k, y + p.at.y, f.z + p.at.z * k };
+            if (Vector3Distance(pos, cam.position) > 600.0f) continue;
+            if (fate == 1) m = MatrixMultiply(MatrixMultiply(lying, MatrixRotateY(p.yaw)), MatrixTranslate(pos.x, pos.y, pos.z));
+            else {
+                float waddle = p.walker ? 0.08f * sinf(w.time * 7.0f + p.seed) : 0.02f * sinf(w.time * 1.5f + p.seed);
+                m = MatrixMultiply(MatrixMultiply(MatrixRotateZ(waddle), MatrixRotateY(p.yaw)), MatrixTranslate(pos.x, pos.y, pos.z));
+            }
+        } else if (p.berg >= 0) {
+            const BergShape& b = w.bergShape[p.berg];
+            float sc = BergScaleOf(w.year, b);
+            if (sc <= 0.0f) continue;                                  // its iceberg has melted away
+            Vector3 pos = Vector3Add(b.pos, Vector3Scale(p.at, sc));
+            if (Vector3Distance(pos, cam.position) > 900.0f) continue;
+            m = MatrixMultiply(fate == 1 ? MatrixMultiply(lying, MatrixRotateY(p.yaw)) : MatrixRotateY(p.yaw), MatrixTranslate(pos.x, pos.y, pos.z));
+        } else if (fate == 1) {                                        // dead swimmers float belly-up near where you start
+            Vector3 pos = { p.at.x * 4.0f, 0, 40.0f + p.at.z * 4.0f };
+            pos.y = Gerstner(w.waves, pos.x, pos.z, w.time, nullptr).y - 0.05f;
+            if (Vector3Distance(pos, cam.position) > 600.0f) continue;
+            m = MatrixMultiply(MatrixMultiply(MatrixMultiply(MatrixTranslate(0, -0.45f, 0), MatrixRotateX(-PI / 2)), MatrixRotateY(p.yaw + p.seed)),
+                               MatrixTranslate(pos.x, pos.y, pos.z));
+        } else {
+            Vector3 pos = Vector3Add(sc, { p.at.x + 0.6f * sinf(w.time * 1.3f + p.seed), p.at.y + 0.5f * sinf(w.time * 2.1f + p.seed), p.at.z });
+            if (pos.y > -0.6f) pos.y = -0.6f;
+            m = MatrixMultiply(MatrixMultiply(MatrixMultiply(MatrixTranslate(0, -0.45f, 0), MatrixRotateX(PI / 2)),
+                               MatrixRotateY(syaw + 0.15f * sinf(w.time * 1.7f + p.seed))), MatrixTranslate(pos.x, pos.y, pos.z));
+        }
+        DrawMesh(w.penguinMesh, g.worldMat, m);
+    }
+}
+// The lighthouse beams: two long cones of light sweeping round, and the blazing lamp itself
+static void DrawLighthouseBeams(const World& w, Camera3D cam, OceanGfx& g) {
+    if (!w.hasLighthouse) return;
+    Vector3 L = w.beaconPos, d = BeaconBeamDir(w);
+    rlDrawRenderBatchActive(); rlDisableDepthMask(); rlDisableBackfaceCulling();
+    BeginBlendMode(BLEND_ADDITIVE);
+    for (int b = 0; b < 2; b++) {
+        Vector3 axis = b == 0 ? d : Vector3{ -d.x, d.y, -d.z };
+        Vector3 u = Vector3Normalize(Vector3CrossProduct(axis, UP)), v = Vector3CrossProduct(u, axis);
+        for (int layer = 0; layer < 2; layer++) {                  // a soft wide cone and a bright narrow core
+            float len = layer == 0 ? 2600.0f : 1800.0f, half = layer == 0 ? 0.065f : 0.022f;
+            unsigned char a0 = layer == 0 ? 90 : 200;
+            const int N = 16;
+            rlBegin(RL_TRIANGLES);
+            for (int k = 0; k < N; k++) {
+                float t0 = 2 * PI * k / N, t1 = 2 * PI * (k + 1) / N;
+                Vector3 e = Vector3Add(L, Vector3Scale(axis, len));
+                Vector3 p0 = Vector3Add(e, Vector3Add(Vector3Scale(u, cosf(t0) * len * half), Vector3Scale(v, sinf(t0) * len * half)));
+                Vector3 p1 = Vector3Add(e, Vector3Add(Vector3Scale(u, cosf(t1) * len * half), Vector3Scale(v, sinf(t1) * len * half)));
+                rlColor4ub(255, 240, 200, a0); rlVertex3f(L.x, L.y, L.z);
+                rlColor4ub(255, 230, 180, 0);  rlVertex3f(p0.x, p0.y, p0.z);
+                rlColor4ub(255, 230, 180, 0);  rlVertex3f(p1.x, p1.y, p1.z);
+            }
+            rlEnd();
+        }
+    }
+    float flash = BeaconFlash(w, cam.position);
+    DrawBillboard(cam, g.dot, L, 14.0f + 220.0f * flash, Fade({ 255, 245, 215, 255 }, 1.0f));
+    DrawBillboard(cam, g.dot, L, 5.0f, WHITE);
+    EndBlendMode();
+    rlDrawRenderBatchActive(); rlEnableBackfaceCulling(); rlEnableDepthMask();
+}
+
 // Draws the lurking monsters and the one in the middle of a jumpscare, plus the glow of their eyes and lures
 static void DrawMonsters(const World& w, Camera3D cam, OceanGfx& g) {
     if (w.monBody.vertexCount == 0 || !w.under) return;
@@ -4599,15 +5079,23 @@ static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh)
         DrawAnimals(w, cam, g);
         DrawMonsters(w, cam, g);
         DrawPollution(w, cam, g);
+        DrawFramExtras(w, cam, g);
         for (size_t i = 0; i < w.bergs.size(); i++)
-            DrawMesh(w.bergs[i], g.worldMat, MatrixTranslate(w.bergShape[i].pos.x, 0, w.bergShape[i].pos.z));
-        for (const Floe& f : w.floes) {
+        {
+            float sc = BergScaleOf(w.year, w.bergShape[i]);        // melting as the water warms
+            if (sc > 0.0f) DrawMesh(w.bergs[i], g.worldMat, MatrixMultiply(MatrixScale(sc, sc, sc), MatrixTranslate(w.bergShape[i].pos.x, 0, w.bergShape[i].pos.z)));
+        }
+        for (size_t fi = 0; fi < w.floes.size(); fi++) {
+            const Floe& f = w.floes[fi];
+            float fs = FloeScaleOf(w.year, (int)fi, f.scale);     // less sea ice every decade
+            if (fs <= 0.0f) continue;
             float y = Gerstner(w.waves, f.x, f.z, w.time, nullptr).y;
-            Matrix m = MatrixMultiply(MatrixMultiply(MatrixScale(f.scale, 1, f.scale), MatrixRotateY(f.rot * DEG2RAD)),
+            Matrix m = MatrixMultiply(MatrixMultiply(MatrixScale(fs, 1, fs), MatrixRotateY(f.rot * DEG2RAD)),
                                       MatrixTranslate(f.x, y, f.z));
             DrawMesh(w.floeMesh, g.worldMat, m);
         }
         rlEnableBackfaceCulling();
+        DrawLighthouseBeams(w, cam, g);
 
         auto drawPlankton = [&]() {   // particles and bubbles in the water
             rlDrawRenderBatchActive(); rlDisableDepthMask();
@@ -4704,6 +5192,11 @@ static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh)
     DrawTexturePro(g.scene.texture, { 0, 0, (float)W, (float)-H }, { 0, 0, (float)sw, (float)sh }, { 0, 0 }, 0.0f, WHITE);
     rlDrawRenderBatchActive(); rlEnableColorBlend();
 
+    // ---- The lighthouse beam sweeping across you: a blinding flash ----
+    if (w.hasLighthouse && !w.under) {
+        float f = BeaconFlash(w, cam.position);
+        if (f > 0.01f) DrawRectangle(0, 0, sw, sh, Fade({ 255, 248, 225, 255 }, 0.7f * f));
+    }
     // ---- Jumpscare: dark edges closing in, and a red flash when it reaches you ----
     if (w.scareT >= 0.0f) {
         float t = w.scareT;
@@ -4734,11 +5227,12 @@ static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh)
     DrawText(depthTxt, 24, top + big + 8, small, Fade(WHITE, 0.9f));
     // Conditions panel (all locations)
     float depthNow = w.under ? fmaxf(-w.pos.y, 0.0f) : 0.0f;
-    const char* info[2] = {
+    const char* info[3] = {
         TextFormat("Temperature: water %.1f°C   air %.0f°C", WaterTemperature(w.loc, depthNow, w.year), AIR_TEMP[w.loc]),
         TextFormat("Active fish: %d", (int)(w.fish.size() * (1.0f - 0.8f * powf(Pollution(w.year), 1.3f)))),
+        w.loc == 2 ? TextFormat("Sea ice (November): %d%% of the 1981-2010 average", (int)roundf(SeaIceFraction(w.year) * 100.0f)) : "",
     };
-    for (int i = 0; i < 2; i++) DrawText(info[i], 24, top + big + 8 + (small + 6) * (i + 1), small, Fade(WHITE, 0.9f));
+    for (int i = 0; i < 3; i++) DrawText(info[i], 24, top + big + 8 + (small + 6) * (i + 1), small, Fade(WHITE, 0.9f));
     const char* help = "Mouse: look    Wheel: zoom    WASD: swim    Shift: faster    Ctrl: dive    Space: rise    N / B: time travel    H / J: time of day    F: flashlight    Esc: back";
     DrawText(help, (sw - MeasureText(help, small)) / 2, sh - small - 20, small, Fade(WHITE, 0.8f));
     float cr = sh / 22.0f, cy = cr + small * 1.7f + 10.0f;                 // leave room above for the "N"
