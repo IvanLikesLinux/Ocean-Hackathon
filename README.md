@@ -1,4 +1,4 @@
-# Title: The Deep Sea
+# The Deep Sea
 ## Problem Explained: 
 Over the past couple of decades humanities actions have caused great damage to our climate. 
 They have greatly harmed the ecosystem's of many different marine life species, and in turn
