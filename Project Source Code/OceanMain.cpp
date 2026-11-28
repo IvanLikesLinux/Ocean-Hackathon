@@ -13,9 +13,8 @@
 //  Put the names in here. Add or remove lines freely: { "Role", "Name" },
 // =====================================================================
 static const char* CREDITS[][2] = {
-    { "Coder",           "[insert name]" },
-    { "Visual Designer", "[insert name]" },
-    // { "Built with help from", "Claude (Anthropic)" },   // uncomment if you want to credit AI help
+    { "Coder",           "Maxim Costev" },
+    { "Visual Designer", "Yaashini Sreenivasen" },
 };
 
 static const int CREDIT_COUNT = sizeof(CREDITS) / sizeof(CREDITS[0]);
