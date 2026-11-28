@@ -18,7 +18,7 @@ depth, tide, moonphases, and the temperature.
 This is not a website, it is an application for a desktop computer. To run it, you need
 either a computer running MacOS or a computer running Windows. 
 ### Windows
-1. Go to the [Releases](../../releases) page of this repository.
+1. Go to the [Releases](../../ReleasesNew) page of this repository.
 2. Download **OceanHackathon-Windows.zip**.
 3. Right-click the file and choose **Extract All**.
 4. Open the extracted folder and double-click **Trajectory.exe**.
@@ -27,7 +27,7 @@ Windows Defender may warn you that the file could be unsafe. That's only because
 signed with a paid developer certificate. Click **More info**, then **Run anyway**.
 
 ### MacOS
-1. Go to the [Releases](../../releases) page of this repository.
+1. Go to the [Releases](../../ReleasesNew) page of this repository.
 2. Download **OceanHackathon-macOS.dmg** and open it.
 3. Drag **Trajectory** into your **Applications** folder.
 4. The first time, **right-click** the app, choose **Open**, then click **Open** again.
