@@ -459,6 +459,10 @@ uniform vec3  moonDir;     // where the moon is
 uniform float moonOn;      // 1 = above the horizon
 uniform float moonIllum;   // how much of it is lit (0 new .. 1 full)
 uniform float moonSouth;   // 1 = southern hemisphere, where the moon looks upside down
+uniform vec3  starX;       // the celestial sphere's axes in world space (they turn with the Earth: stars rise and set)
+uniform vec3  starY;
+uniform vec3  starZ;       // = the celestial pole
+uniform float skyDetail;   // 0 low .. 3 ultra (quality setting)
 #ifdef MOON_PHOTO
 uniform sampler2D moonTex; // photo of the full moon
 #endif
@@ -487,6 +491,88 @@ float fbm(vec2 p) {
     for (int i = 0; i < 5; i++) { s += a*vnoise(p); p = p*2.03 + vec2(17.1, 9.2); a *= 0.5; }
     return s / 0.96875;
 }
+
+#ifdef NIGHT_SKY
+// ---------------- The night sky (sky shader only): stars of every brightness and colour, and the Milky Way ----------------
+vec2 hash22s(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.xx + p3.yz) * p3.zy);
+}
+vec3 cubeFaceDir(float face, vec2 uv) {
+    if (face < 0.5) return normalize(vec3( 1.0, uv.x, uv.y));
+    if (face < 1.5) return normalize(vec3(-1.0, uv.x, uv.y));
+    if (face < 2.5) return normalize(vec3(uv.x,  1.0, uv.y));
+    if (face < 3.5) return normalize(vec3(uv.x, -1.0, uv.y));
+    if (face < 4.5) return normalize(vec3(uv.x, uv.y,  1.0));
+    return normalize(vec3(uv.x, uv.y, -1.0));
+}
+// One layer of stars: the sky is cut into N x N cells on each face of a cube, and some cells hold a star
+// somewhere inside. Each star is about a pixel wide whatever the resolution (px = how big a pixel is).
+vec3 starLayer(vec3 s, float N, float density, float gain, float px, float seed, float twinkle) {
+    vec3 a = abs(s); vec2 uv; float face;
+    if (a.x >= a.y && a.x >= a.z) { uv = s.yz / a.x; face = s.x > 0.0 ? 0.0 : 1.0; }
+    else if (a.y >= a.z)          { uv = s.xz / a.y; face = s.y > 0.0 ? 2.0 : 3.0; }
+    else                          { uv = s.xy / a.z; face = s.z > 0.0 ? 4.0 : 5.0; }
+    vec2 g = (uv * 0.5 + 0.5) * N;
+    vec2 cell = floor(g);
+    vec2 key = cell + vec2(face * 1013.0 + seed, seed * 0.37);
+    float h = hash12(key);
+    if (h > density) return vec3(0.0);
+    vec2 jit = 0.2 + 0.6 * hash22s(key + 3.7);
+    vec3 sd = cubeFaceDir(face, (cell + jit) / N * 2.0 - 1.0);
+    float d = length(s - sd);
+    float m = hash12(key + 11.3);
+    float b = gain * (0.12 + 2.6 * pow(m, 7.0));                        // lots of faint stars, a few bright ones
+    if (skyDetail > 2.5) b *= 2.5;      // ultra draws each star into 4x as many (smaller) pixels before averaging them down
+    float r = px * (0.55 + 0.45 * sqrt(b / gain));
+    float t = hash12(key + 5.1);                                        // colour: blue-white, white, yellow, orange
+    vec3 c = t < 0.5 ? mix(vec3(0.68, 0.78, 1.0), vec3(1.0), t * 2.0) : mix(vec3(1.0), vec3(1.0, 0.72, 0.45), (t - 0.5) * 2.0);
+    float tw = 1.0 - twinkle * (0.5 + 0.5 * sin(time * (3.0 + 6.0 * h / density) + m * 60.0));
+    float core = exp(-d * d / (r * r));
+    float halo = skyDetail > 2.5 ? 0.06 * b * exp(-d / (px * 5.0)) : 0.0;  // ultra: soft glow round the bright ones
+    return c * (b * core + halo) * tw;
+}
+float mwNoise(vec2 p, int oct) {
+    float s = 0.0, a = 0.5, n = 0.0;
+    for (int i = 0; i < 8; i++) { if (i >= oct) break; s += a * vnoise(p); n += a; p = p * 2.07 + vec2(13.7, 5.3); a *= 0.5; }
+    return s / max(n, 1e-3);
+}
+vec3 nightSky(vec3 dir, float px) {
+    vec3 s = vec3(dot(dir, starX), dot(dir, starY), dot(dir, starZ));   // where on the celestial sphere we're looking
+    // ---- the Milky Way: the plane of our galaxy, brightest and thickest toward its centre (in Sagittarius) ----
+    const vec3 GNP = vec3(-0.86766, -0.19807, 0.45598);   // galactic north pole (RA 192.9, Dec +27.1)
+    const vec3 GC  = vec3(-0.05495, -0.87339, -0.48393);  // galactic centre  (RA 266.4, Dec -28.9)
+    vec3 GY = cross(GNP, GC);
+    float b = asin(clamp(dot(s, GNP), -1.0, 1.0));       // galactic latitude
+    float l = atan(dot(s, GY), dot(s, GC));               // galactic longitude (0 = centre)
+    float centre = exp(-l * l / 0.45);
+    float width = mix(0.11, 0.24, centre);
+    int oct = skyDetail < 0.5 ? 2 : skyDetail < 1.5 ? 4 : skyDetail < 2.5 ? 6 : 8;
+    float seam = smoothstep(3.14, 2.7, abs(l));           // fade the noise out where longitude wraps around
+    vec2 gp = vec2(l * 3.0, b * 9.0);
+    float clumps = mix(0.55, mwNoise(gp + 4.0, oct), seam);
+    float band = exp(-pow(b / width, 2.0)) * (0.55 + 0.9 * centre) * (0.25 + 1.3 * clumps * clumps);
+    band += 0.35 * exp(-pow(b / (width * 2.2), 2.0)) * (0.3 + 0.7 * centre);        // faint wider glow
+    if (skyDetail > 1.5) {                                // dark dust lanes running along the middle (the Great Rift)
+        float dn = mix(0.5, mwNoise(vec2(l * 5.0, b * 22.0) + 9.0, oct), seam);
+        float lane = exp(-pow((b - 0.025 + 0.03 * (dn - 0.5)) / (0.035 + 0.03 * centre), 2.0));
+        band *= 1.0 - 0.75 * lane * smoothstep(0.35, 0.7, dn) * (0.4 + 0.6 * smoothstep(1.6, 0.2, abs(l)));
+    }
+    vec3 warm = vec3(1.0, 0.80, 0.58), cool = vec3(0.55, 0.62, 0.95), violet = vec3(0.72, 0.52, 0.90);
+    float tint = mix(0.5, mwNoise(gp * 0.5 + 21.0, 3), seam);
+    vec3 mwCol = mix(mix(cool, violet, smoothstep(0.45, 0.8, tint)), warm, smoothstep(0.15, 0.85, centre));
+    vec3 col = mwCol * band * 0.24;
+    // ---- stars: big bright sparse ones down to dense faint dust, thicker inside the Milky Way ----
+    float inMW = clamp(band, 0.0, 1.5);
+    float tw = mix(0.08, 0.45, smoothstep(0.5, 0.0, dir.y));   // stars low in the sky twinkle more
+    col += starLayer(s, 55.0, 0.30, 1.00, px, 1.0, tw);
+    if (skyDetail > 0.5) col += starLayer(s, 150.0, 0.22 + 0.20 * inMW, 0.55, px, 2.0, tw);
+    if (skyDetail > 1.5) col += starLayer(s, 380.0, 0.12 + 0.45 * inMW, 0.32, px, 3.0, tw * 0.5);
+    if (skyDetail > 2.5) col += starLayer(s, 850.0, 0.05 + 0.55 * inMW, 0.20, px, 4.0, 0.0);
+    return col;
+}
+#endif
 // Sky gradient + glow around the sun (no clouds, no sun disk). Also used as the haze colour.
 vec3 skyBase(vec3 dir) {
     float h = max(dir.y, 0.0);
@@ -527,6 +613,19 @@ vec3 skyColor(vec3 dir, bool sunDisk) {
             }
         }
     }
+#ifdef NIGHT_SKY
+    {
+        float px = max(length(fwidth(dir)), 1e-5);   // how much sky one pixel covers
+        float night = clamp(1.0 - daylight / 0.6, 0.0, 1.0);
+        night *= night;
+        if (night > 0.0 && dir.y > -0.02) {
+            float wash = 1.0 - 0.35 * moonOn * moonIllum;               // a bright moon drowns out the faint stuff
+            vec3 ns = nightSky(dir, px) * wash * smoothstep(-0.02, 0.18, dir.y);
+            col += ns * night * (1.0 - moonDiscMask);
+            col += vec3(0.010, 0.030, 0.022) * exp(-max(dir.y, 0.0) * 7.0) * night;   // faint green airglow low down
+        }
+    }
+#endif
     if (aurora > 0.0 && dir.y > 0.0) {         // northern lights: slow green curtains with fine vertical rays (behind the clouds)
         vec2 p = dir.xz / (dir.y + 0.25);
         for (int k = 0; k < 2; k++) {
@@ -646,15 +745,7 @@ void main() {
     // Under water you never see the sky directly - only water. Without this, a thin bright line of sky
     // showed at the far horizon, in the gap between the edge of the water surface and the fogged seabed.
     if (camUnder > 0.5) { finalColor = vec4(waterScatter(d), 1.0); return; }
-    vec3 col = skyColor(d, true);
-    if (daylight < 0.6 && d.y > 0.0) {         // stars come out as it gets dark
-        vec2 q = d.xz / (d.y + 1.0) * 420.0;
-        vec2 cell = floor(q);
-        float h = hash12(cell);
-        float star = step(0.9965, h) * smoothstep(0.5, 0.0, length(fract(q) - 0.5)) * (0.5 + 0.5 * hash12(cell + 7.1));
-        star *= 0.75 + 0.25 * sin(time * (1.0 + 3.0 * h) + h * 50.0);        // twinkle
-        col += vec3(0.9, 0.93, 1.0) * star * (1.0 - daylight / 0.6) * smoothstep(0.0, 0.15, d.y) * (1.0 - cloudCover * 0.6);
-    }
+    vec3 col = skyColor(d, true);              // (stars and the Milky Way are drawn in there, behind the clouds)
     finalColor = vec4(col, 1.0);
 }
 )";
@@ -2866,6 +2957,17 @@ static void FillSeabedChunk(MeshBuilder& mb, int loc, const GroundSampler& gs, i
                 float maxH;
                 if (-h <= 35.0f) { if (roll >= 0.75f * m) continue; maxH = 1e9f; }   // shelf: up toward the surface
                 else             { if (roll >= 0.12f * m) continue; maxH = tall; }   // deep: 100-500 m giants
+                // How tall it actually gets: whole stands grow taller or shorter together (slow noise across the
+                // forest), and each plant varies on top of that (young ones, old ones), so only a few reach the
+                // 25 m-below-the-surface ceiling and the tops make a ragged, uneven canopy instead of a flat line.
+                {
+                    Rng hr(seed ^ 0x6B1Du);
+                    float room = fminf(maxH, SEAWEED_TOP - h);            // as tall as it could possibly get
+                    float stand = Fbm2(x * 0.012f + 31.0f, z * 0.012f - 17.0f, 3);
+                    float f = 0.10f + 1.05f * stand + hr.r(-0.22f, 0.22f);
+                    f = Clamp(f, 0.22f, 1.0f) * (hr.f() < 0.15f ? hr.r(0.35f, 0.7f) : 1.0f);   // and some youngsters
+                    maxH = room * f;
+                }
                 Rng ir(seed);
                 AddKelp(mb, ir, { x, h - 0.05f, z }, maxH, !far ? 0 : minSize > 0.0f ? 2 : 1);   // (capped at 25 m down inside)
             }
@@ -4731,6 +4833,19 @@ static void SetEnvUniforms(Shader s, const World& w, Vector3 camPos) {
     SetU1(s, "moonOn", moonUp);
     SetU1(s, "moonIllum", moon.illum);
     SetU1(s, "moonSouth", SITE_LAT[w.loc] < 0.0f ? 1.0f : 0.0f);
+    {   // the celestial sphere: tilted by the latitude, turned by the sidereal time (stars wheel round the pole)
+        double dd = SiteJD(w.loc, LocalHours(w)) - 2451545.0;
+        float lst = (float)(fmod(280.16 + 360.9856235 * dd + SITE_LON[w.loc], 360.0) * DEG2RAD);
+        float lat = SITE_LAT[w.loc] * DEG2RAD;
+        Vector3 N = CompassToWorld(w.loc, 0.0f), E = CompassToWorld(w.loc, 90.0f), U = { 0, 1, 0 };
+        Vector3 ez  = Vector3Add(Vector3Scale(U, sinf(lat)), Vector3Scale(N, cosf(lat)));
+        Vector3 ex0 = Vector3Subtract(Vector3Scale(U, cosf(lat)), Vector3Scale(N, sinf(lat)));
+        Vector3 ey0 = Vector3Negate(E);
+        SetU3(s, "starX", Vector3Add(Vector3Scale(ex0, cosf(lst)), Vector3Scale(ey0, sinf(lst))));
+        SetU3(s, "starY", Vector3Subtract(Vector3Scale(ey0, cosf(lst)), Vector3Scale(ex0, sinf(lst))));
+        SetU3(s, "starZ", ez);
+        SetU1(s, "skyDetail", (float)g_quality);
+    }
     SetU3(s, "skyZenith", Vector3Lerp(zen, Vector3Scale({ 0.50f, 0.52f, 0.54f }, day), 0.6f * pol));
     SetU3(s, "skyHorizon", Vector3Lerp(hor, Vector3Scale({ 0.74f, 0.70f, 0.62f }, day), 0.65f * pol));
     SetU1(s, "daylight", day);

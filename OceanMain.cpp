@@ -68,7 +68,7 @@ int main() {
 
     // ---- 3D ocean resources (shared by all locations) ----
     OceanGfx gfx{};
-    gfx.sky   = LoadShaderParts({ SKY_VS },                                             { "#define MOON_PHOTO\n", GLSL_COMMON, SKY_FS },   "Sky");
+    gfx.sky   = LoadShaderParts({ SKY_VS },                                             { "#define MOON_PHOTO\n#define NIGHT_SKY\n", GLSL_COMMON, SKY_FS },   "Sky");
     gfx.world = LoadShaderParts({ WORLD_VS },                                           { GLSL_COMMON, WORLD_FS },                            "World");
     gfx.water = LoadShaderParts({ WATER_VS, GLSL_GERSTNER, GLSL_SHORE, GLSL_RIPPLE, WATER_VS_MAIN },
                                 { GLSL_COMMON, GLSL_GERSTNER, GLSL_SHORE, GLSL_RIPPLE, WATER_FS }, "Water");
