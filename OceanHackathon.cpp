@@ -142,57 +142,6 @@ static const OceanEnv ENVS[3] = {
     },
 };
 
-// ---------------- How the water looks as you go down (the depth-zone flowchart) ----------------
-// For each location: at these depths the water has this colour, you can see this far, and this much
-// sunlight is left. In between, everything blends smoothly.
-struct DepthKey { float depth; Vector3 water; float visibility; float sun; };
-static const DepthKey DEPTH_KEYS[3][4] = {
-    {   // Great Barrier Reef: shallow sunlit turquoise -> royal blue, medium visibility -> dark navy fog (lamp)
-        {   0.0f, { 0.10f, 0.74f, 0.78f }, 42.0f, 1.00f },
-        {  15.0f, { 0.05f, 0.30f, 0.78f }, 30.0f, 0.60f },
-        {  40.0f, { 0.012f, 0.045f, 0.15f }, 17.0f, 0.20f },
-        { 100.0f, { 0.004f, 0.012f, 0.045f }, 13.0f, 0.03f },
-    },
-    {   // Monterey Canyon: greenish-blue sunlit water -> blue -> dark navy fog, almost total darkness
-        {    0.0f, { 0.10f, 0.50f, 0.44f }, 24.0f, 1.00f },
-        {   30.0f, { 0.04f, 0.24f, 0.52f }, 36.0f, 0.45f },
-        {  200.0f, { 0.008f, 0.03f, 0.10f }, 24.0f, 0.05f },
-        { 1000.0f, { 0.002f, 0.005f, 0.018f }, 18.0f, 0.00f },
-    },
-    {   // Arctic: pale icy blue under the ice ceiling -> blue with swirling particles -> pitch black
-        {   0.0f, { 0.32f, 0.58f, 0.72f }, 30.0f, 0.75f },
-        {  20.0f, { 0.03f, 0.17f, 0.40f }, 26.0f, 0.35f },
-        {  40.0f, { 0.006f, 0.018f, 0.045f }, 16.0f, 0.05f },
-        { 100.0f, { 0.0f, 0.0f, 0.0f }, 12.0f, 0.00f },
-    },
-};
-struct DepthLook { Vector3 water; float visibility, sun; };
-static DepthLook LookAtDepth(int loc, float d) {
-    const DepthKey* k = DEPTH_KEYS[loc];
-    if (d <= k[0].depth) return { k[0].water, k[0].visibility, k[0].sun };
-    for (int i = 0; i < 3; i++)
-        if (d <= k[i + 1].depth) {
-            float t = (d - k[i].depth) / (k[i + 1].depth - k[i].depth);
-            t = t * t * (3.0f - 2.0f * t);
-            return { Vector3Lerp(k[i].water, k[i + 1].water, t), Lerp(k[i].visibility, k[i + 1].visibility, t), Lerp(k[i].sun, k[i + 1].sun, t) };
-        }
-    return { k[3].water, k[3].visibility, k[3].sun };
-}
-// Names of the zones for the HUD: the flowchart's zone, and the scientific layer of the ocean
-static const char* DepthZoneName(int loc, float d) {
-    static const char* names[3][3] = {
-        { "Surface level (0-15 m)", "Middle (15-40 m)", "Deeper (40-100 m+)" },
-        { "Surface level (0-30 m)", "Middle (30-200 m)", "Deeper (200-1000 m+)" },
-        { "Surface level (0-20 m)", "Middle (20-40 m)", "Deeper (40-100 m+)" },
-    };
-    static const float edge[3][2] = { { 15.0f, 40.0f }, { 30.0f, 200.0f }, { 20.0f, 40.0f } };
-    return names[loc][d < edge[loc][0] ? 0 : d < edge[loc][1] ? 1 : 2];
-}
-static const char* ScientificZone(float d) {
-    return d < 200.0f ? "Epipelagic (sunlight zone)" : d < 1000.0f ? "Mesopelagic (twilight zone)"
-         : d < 4000.0f ? "Bathypelagic (midnight zone)" : "Abyssopelagic (abyss)";
-}
-
 static Vector3 SunDirection(const OceanEnv& e) {
     float az = e.sunAzimuth * DEG2RAD, el = e.sunElevation * DEG2RAD;
     return { cosf(el) * sinf(az), sinf(el), cosf(el) * cosf(az) };
@@ -289,7 +238,6 @@ static float ReefSeagrassMask(float x, float z) {
     return SmoothStepF(0.50f, 0.62f, Fbm2(x * 0.02f + 40.0f, z * 0.02f - 20.0f, 3));
 }
 
-static const float BLUE_HOLE_X = -60.0f, BLUE_HOLE_Z = -300.0f, BLUE_HOLE_R = 150.0f;
 static float ReefHeight(float x, float z) {
     float h = -18.0f + (Fbm2(x * 0.004f, z * 0.004f, 4) - 0.5f) * 10.0f;       // lagoon floor, ~13-23 m deep
     float top = -2.0f - Fbm2(x * 0.06f, z * 0.06f, 3) * 4.0f;                    // bommie tops 2-6 m deep
@@ -302,20 +250,6 @@ static float ReefHeight(float x, float z) {
         h = fmaxf(h, ReefIslandHeight(I, x, z, &d));
         float flat = -1.6f - 1.2f * Fbm2(x * 0.02f, z * 0.02f, 2);              // shallow fringing reef flat
         h = fmaxf(h, Lerp(flat, -40.0f, SmoothStepF(1.1f, 1.45f, d)));
-    }
-    // The blue hole: a round sinkhole in the reef ~300 m south of where you start, 300 m across and 125 m deep
-    // (like Belize's Great Blue Hole). Its near-vertical walls take you down through every depth zone.
-    float bx = x - BLUE_HOLE_X, bz = z - BLUE_HOLE_Z, bd = sqrtf(bx * bx + bz * bz);
-    if (bd < BLUE_HOLE_R * 1.35f) {
-        float a = atan2f(bz, bx);
-        float r = BLUE_HOLE_R * (1.0f + 0.18f * (Fbm2(cosf(a) * 1.3f + 3.0f, sinf(a) * 1.3f + 7.0f, 3) - 0.5f));   // not a perfect circle
-        float t = bd / r;
-        float bottom = -125.0f + 10.0f * t * t + 6.0f * (Fbm2(x * 0.02f, z * 0.02f, 3) - 0.5f);        // sandy floor, rising a bit at the edges
-        float ledges = 3.0f * sinf(t * 60.0f) * SmoothStepF(0.75f, 0.9f, t) * (1.0f - SmoothStepF(0.95f, 1.0f, t));
-        float rim = -4.0f - 3.0f * Fbm2(x * 0.05f, z * 0.05f, 3);                                       // a ring of shallow reef round the edge
-        float ring = SmoothStepF(1.35f, 1.08f, t) * SmoothStepF(0.96f, 1.02f, t);
-        h = Lerp(h, fmaxf(h, rim), ring);
-        h = Lerp(bottom + ledges, h, SmoothStepF(0.8f, 1.0f, t));
     }
     return h;
 }
@@ -511,13 +445,8 @@ uniform float time;
 uniform vec3  camPos;
 uniform float fogDensity;
 uniform vec3  waterDeep;
-uniform vec3  absorb;      // per-channel light loss per metre of water (how far you can see, at your depth)
+uniform vec3  absorb;      // per-channel light loss per metre of water
 uniform float camUnder;    // 1 when the camera is below the water surface
-uniform vec4  sunKeyD;     // sunlight left at depth: four depths (m)...
-uniform vec4  sunKeyV;     // ...and how much light reaches each (1 = full sun, 0 = pitch black)
-uniform float lampOn;      // your diving lamp (0 = off, 1 = on), switched on automatically where it's dark
-uniform vec3  lampDir;     // which way it points (where you look)
-uniform float iceCeiling;  // 1 in the Arctic: the surface seen from below is solid sea ice
 
 float hash12(vec2 p) {
     vec3 p3 = fract(vec3(p.xyx) * 0.1031);
@@ -569,20 +498,11 @@ vec3 applyFog(vec3 col, vec3 worldPos, out float fogAmt) {
     vec3 fogCol = skyBase(normalize(vec3(dir.x, max(dir.y, 0.0) + 0.001, dir.z)));
     return mix(col, fogCol, fogAmt);
 }
-// How much sunlight is left at a depth (metres), following the depth zones of each location
-float sunAtDepth(float d) {
-    if (d <= sunKeyD.x) return sunKeyV.x;
-    if (d <= sunKeyD.y) return mix(sunKeyV.x, sunKeyV.y, smoothstep(sunKeyD.x, sunKeyD.y, d));
-    if (d <= sunKeyD.z) return mix(sunKeyV.y, sunKeyV.z, smoothstep(sunKeyD.y, sunKeyD.z, d));
-    if (d <= sunKeyD.w) return mix(sunKeyV.z, sunKeyV.w, smoothstep(sunKeyD.z, sunKeyD.w, d));
-    return sunKeyV.w;
-}
-// Colour of the water itself along a line of sight (lighter looking up, darker looking down).
-// waterDeep is set every frame from how deep you are (turquoise near the top, navy or black far down).
+// Colour of the water itself along a line of sight (lighter looking up, darker looking down when diving)
 vec3 waterScatter(vec3 viewDir) {
     if (camUnder < 0.5) return waterDeep;
     float up = clamp(viewDir.y*0.5 + 0.5, 0.0, 1.0);
-    return waterDeep * (0.45 + 1.1*up*up);
+    return waterDeep * (0.45 + 1.1*up*up) * exp(-absorb * max(-camPos.y, 0.0) * 0.6);
 }
 // Fraction of the line from the camera to a point (at height yf) that is under water
 float underFrac(float yf) {
@@ -757,21 +677,13 @@ void main() {
         float ripple = 0.5 + 0.5*sin(dot(vPos.xz, vec2(1.7, 0.8)) + vnoise(vPos.xz*0.35)*6.0);
         base *= mix(1.0, 0.9 + 0.2*ripple, closeUp * smoothstep(0.85, 0.98, N.y));
 
-        float sunL = sunAtDepth(depth);                          // sunlight left at this depth...
-        vec3  down = sunL * exp(-vec3(0.05, 0.012, 0.006) * min(depth, 60.0));   // ...with the reds filtered out first
+        vec3  down = exp(-absorb * depth);                       // sunlight left at this depth
         float c = caustics(vPos.xz * 0.35) * exp(-depth * 0.05) * (1.0 - smoothstep(60.0, 300.0, dist))
-                * (0.35 + 0.65*max(N.y, 0.0)) * (1.0 - iceCeiling * 0.8);   // (ice spreads the light out: weak caustics)
+                * (0.35 + 0.65*max(N.y, 0.0));
         vec3 light = (sunColor * ndl * (0.75 + 0.5*c) + ambient) * down
-                   + vec3(0.5, 1.0, 1.0) * c * 1.4 * exp(-depth * 0.04) * sunL
+                   + vec3(0.5, 1.0, 1.0) * c * 1.4 * exp(-depth * 0.04)
                    + waterDeep * 0.3;
         col = base * light;
-        if (lampOn > 0.0 && camUnder > 0.5) {                    // your diving lamp: a beam where you look + a little glow around you
-            vec3 Ld = toFrag / max(dist, 0.001);
-            float beam = smoothstep(0.80, 0.97, dot(Ld, lampDir));
-            float att = exp(-dist * 0.06) / (1.0 + dist * dist * 0.003);
-            float facing = 0.3 + 0.7 * max(dot(N, -Ld), 0.0);
-            col += base * vec3(1.0, 0.95, 0.85) * lampOn * (beam * 1.8 + 0.15) * att * facing;
-        }
     } else {
         col = base * (sunColor * ndl + ambient);
     }
@@ -897,23 +809,6 @@ void main() {
     if (camUnder > 0.5) {
         vec3 I = -V;
         vec3 inSc = waterScatter(I);
-        if (iceCeiling > 0.5) {               // Arctic: solid sea ice overhead, glowing pale blue where it's thin
-            vec2 q = vXZ;
-            float thick = fbm(q * 0.025) * 0.7 + fbm(q * 0.11 + 3.0) * 0.3;          // thicker floes and ridges look darker
-            float plates = foamLace(q * 0.06);                                       // cracks between the plates let more light through
-            float brine = vnoise(q * 1.7) * 0.5 + vnoise(q * 4.3) * 0.5;             // rough, bubbly underside
-            vec3 ice = mix(vec3(0.62, 0.84, 0.92), vec3(0.20, 0.36, 0.48), smoothstep(0.35, 0.8, thick));
-            ice *= 0.85 + 0.25 * brine;
-            ice = mix(ice, vec3(0.85, 0.97, 1.0), plates * 0.7);
-            ice *= 0.35 + 0.65 * sunAtDepth(0.0);
-            if (lampOn > 0.0) {                                                      // your lamp on the ice
-                float beam = smoothstep(0.80, 0.97, dot(-V, lampDir));
-                ice += vec3(0.9, 0.95, 1.0) * lampOn * beam * exp(-dist * 0.06) * 0.8;
-            }
-            vec3 T = exp(-absorb * dist);
-            finalColor = vec4(ice * T + inSc * (1.0 - T), 1.0);
-            return;
-        }
         vec3 col = inSc * 0.8;
         vec3 t = refract(I, -N, 1.333);
         if (dot(t, t) > 0.0001) col = mix(col, skyColor(normalize(t), true) * 1.1, smoothstep(0.0, 0.3, t.y));
@@ -2146,7 +2041,6 @@ struct World {
     float yaw = 0, pitch = -0.08f;
     float dive = 0;              // metres below the floating eye height (0 = at the surface, never negative)
     bool under = false;
-    bool lampOff = false;                         // F switches your diving lamp off (it comes on by itself in the dark)
     Vector3 up = { 0, 1, 0 };
     int lookSkip = 0;
 };
@@ -3144,7 +3038,6 @@ static void UpdateOcean(World& w, Camera3D& cam, float dt) {
     w.clock += dt;
     // timeline: tap N / B for one year, hold to travel faster (it doesn't change the world yet)
     float tdir = (IsKeyDown(KEY_N) ? 1.0f : 0.0f) - (IsKeyDown(KEY_B) ? 1.0f : 0.0f);
-    if (IsKeyPressed(KEY_F)) w.lampOff = !w.lampOff;
     if (IsKeyPressed(KEY_N)) w.year += 1.0f;
     if (IsKeyPressed(KEY_B)) w.year -= 1.0f;
     if (tdir != 0.0f) { w.yearHold += dt; if (w.yearHold > 0.4f) w.year += tdir * 15.0f * dt; }
@@ -3246,21 +3139,14 @@ static void UpdateOcean(World& w, Camera3D& cam, float dt) {
     // ---- Particles ----
     float top = -(w.waveAmp + 0.6f);
     for (Particle& p : w.plankton) {
-        Vector3 v = { p.v.x + 0.12f * sinf(w.time * 0.5f + p.seed), p.v.y, p.v.z + 0.12f * cosf(w.time * 0.4f + p.seed) };
-        if (w.loc == 2) {               // Arctic, 20-40 m: the particles swirl round in slow eddies
-            float band = SmoothStepF(12.0f, 20.0f, -p.p.y) * (1.0f - SmoothStepF(40.0f, 50.0f, -p.p.y));
-            if (band > 0.0f) {
-                float ex = p.p.x * 0.09f, ez = p.p.z * 0.09f, ey = p.p.y * 0.12f;
-                Vector3 swirl = { sinf(ez + w.time * 0.35f) * cosf(ey), 0.45f * sinf(ex + ez + w.time * 0.25f), -sinf(ex - w.time * 0.3f) * cosf(ey) };
-                v = Vector3Add(v, Vector3Scale(swirl, 1.1f * band));
-            }
-        }
-        p.p = Vector3Add(p.p, Vector3Scale(v, dt));
+        p.p.x += (p.v.x + 0.12f * sinf(w.time * 0.5f + p.seed)) * dt;
+        p.p.y += p.v.y * dt;
+        p.p.z += (p.v.z + 0.12f * cosf(w.time * 0.4f + p.seed)) * dt;
         p.p.x = WrapAxis(p.p.x, w.pos.x, 40.0f);
         p.p.z = WrapAxis(p.p.z, w.pos.z, 40.0f);
-        float lo = fminf(-38.0f, w.pos.y - 30.0f), hi = fminf(top, fmaxf(w.pos.y + 30.0f, -38.0f));   // keep them around you as you go down
-        if (p.p.y < lo)  p.p.y = hi;
-        if (p.p.y > hi) p.p.y = lo;
+        float lo = fminf(-38.0f, w.pos.y - 30.0f);
+        if (p.p.y < lo)  p.p.y = top;
+        if (p.p.y > top) p.p.y = lo;
     }
     for (Particle& p : w.rays) {
         p.p.x = WrapAxis(p.p.x, w.pos.x, 30.0f);
@@ -3356,11 +3242,6 @@ struct OceanGfx {
     RenderTexture2D scene, sceneCopy;   // the frame is drawn here first so the water can show what's under it
 };
 
-// Your diving lamp: comes on by itself as the sunlight fades (F turns it off / back on)
-static float LampStrength(const World& w) {
-    if (!w.under || w.lampOff) return 0.0f;
-    return 1.0f - SmoothStepF(0.15f, 0.4f, LookAtDepth(w.loc, fmaxf(-w.pos.y, 0.0f)).sun);
-}
 static void SetEnvUniforms(Shader s, const World& w, Vector3 camPos) {
     const OceanEnv& e = ENVS[w.loc];
     SetU3(s, "sunDir", SunDirection(e));
@@ -3371,19 +3252,10 @@ static void SetEnvUniforms(Shader s, const World& w, Vector3 camPos) {
     SetU1(s, "time", w.time);
     SetU3(s, "camPos", camPos);
     SetU1(s, "fogDensity", e.fogDensity);
-    float camDepth = w.under ? fmaxf(-camPos.y, 0.0f) : 0.0f;          // the water looks the way it does at your depth
-    DepthLook look = LookAtDepth(w.loc, camDepth);
-    SetU3(s, "waterDeep", look.water);
+    SetU3(s, "waterDeep", e.waterDeep);
     SetU3(s, "waterSurface", e.waterSurface);
-    SetU3(s, "absorb", Vector3Scale(e.absorbRatio, 1.0f / look.visibility));
+    SetU3(s, "absorb", Vector3Scale(e.absorbRatio, 1.0f / e.clarity));
     SetU1(s, "camUnder", w.under ? 1.0f : 0.0f);
-    const DepthKey* k = DEPTH_KEYS[w.loc];
-    Vector4 kd = { k[0].depth, k[1].depth, k[2].depth, k[3].depth }, kv = { k[0].sun, k[1].sun, k[2].sun, k[3].sun };
-    SetShaderValue(s, GetShaderLocation(s, "sunKeyD"), &kd, SHADER_UNIFORM_VEC4);
-    SetShaderValue(s, GetShaderLocation(s, "sunKeyV"), &kv, SHADER_UNIFORM_VEC4);
-    SetU1(s, "lampOn", LampStrength(w));
-    SetU3(s, "lampDir", { sinf(w.yaw) * cosf(w.pitch), sinf(w.pitch), cosf(w.yaw) * cosf(w.pitch) });
-    SetU1(s, "iceCeiling", w.loc == 2 ? 1.0f : 0.0f);
     SetU3(s, "fishWag", { 0, 0, 0 });
     SetU1(s, "waveAmp", w.waveAmp);
     SetU1(s, "foamAmount", e.foam);
@@ -3641,15 +3513,9 @@ static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh)
         auto drawPlankton = [&]() {   // particles and bubbles in the water
             rlDrawRenderBatchActive(); rlDisableDepthMask();
             BeginBlendMode(BLEND_ADDITIVE);
-            float sunHere = w.under ? LookAtDepth(w.loc, fmaxf(-cam.position.y, 0.0f)).sun : 1.0f, lamp = LampStrength(w);
-            Vector3 fwdCam = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
             for (const Particle& p : w.plankton) {
                 float dist = Vector3Distance(p.p, cam.position);
                 float a = (w.under ? 0.6f : expf(p.p.y / 12.0f) * 0.8f) * (1.0f - Clamp(dist / 42.0f, 0.0f, 1.0f));
-                if (w.under) {                           // in the dark you only see the specks your lamp catches
-                    float inBeam = SmoothStepF(0.8f, 0.97f, Vector3DotProduct(Vector3Scale(Vector3Subtract(p.p, cam.position), 1.0f / fmaxf(dist, 0.01f)), fwdCam));
-                    a *= Clamp(sunHere * 1.3f + lamp * (0.15f + 1.2f * inBeam) * expf(-dist * 0.05f), 0.0f, 1.0f);
-                }
                 if (a > 0.01f) DrawBillboard(cam, g.dot, p.p, p.size, Fade(e.planktonTint, a));
             }
             for (const Particle& p : w.bubbles)
@@ -3679,8 +3545,7 @@ static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh)
         if (w.under) {                // shafts of sunlight
             Vector3 down = RefractV(Vector3Negate(SunDirection(e)), UP, 1.0f / 1.333f);
             Vector3 rayUp = Vector3Normalize(Vector3Negate(down));
-            float strength = expf(-fmaxf(-cam.position.y, 0.0f) / 25.0f) * LookAtDepth(w.loc, fmaxf(-cam.position.y, 0.0f)).sun
-                           * (w.loc == 2 ? 0.3f : 1.0f);
+            float strength = expf(-fmaxf(-cam.position.y, 0.0f) / 25.0f);
             rlDrawRenderBatchActive(); rlDisableDepthMask();
             BeginBlendMode(BLEND_ADDITIVE);
             for (const Particle& p : w.rays) {
@@ -3714,6 +3579,11 @@ static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh)
 
     // ---- HUD ----
     if (w.under) DrawRectangle(0, 0, sw, sh, Fade(ToColor(Vector3Scale(e.waterDeep, 0.6f)), 0.12f));
+    if (w.under) {                     // the deeper you go, the darker the whole screen gets (darkest at the bottom)
+        static const float floorDepth[3] = { 22.0f, 983.0f, 1250.0f };   // reef lagoon, Monterey canyon floor, Arctic basin floor
+        float dimmed = 0.85f * Clamp(-w.pos.y / floorDepth[w.loc], 0.0f, 1.0f);
+        DrawRectangle(0, 0, sw, sh, Fade(BLACK, dimmed));
+    }
     int big = sh / 26, small = sh / 48;
     float seabed = LocationHeight(w.loc, w.pos.x, w.pos.z);
     int fps = GetFPS();                                                     // frame-rate counter, top left
@@ -3732,15 +3602,13 @@ static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh)
     float depthNow = w.under ? fmaxf(-w.pos.y, 0.0f) : 0.0f;
     float hours = fmodf(START_HOUR[w.loc] + w.clock / 3600.0f, 24.0f);
     int hh = (int)hours, mm = (int)((hours - hh) * 60.0f);
-    const char* info[5] = {
+    const char* info[3] = {
         TextFormat("Temperature: water %.1f°C   air %.0f°C", WaterTemperature(w.loc, depthNow), AIR_TEMP[w.loc]),
         TextFormat("Time of day: %02d:%02d", hh, mm),
         TextFormat("Active fish: %d", (int)w.fish.size()),
-        w.under ? TextFormat("Zone: %s  -  %s", DepthZoneName(w.loc, depthNow), ScientificZone(depthNow)) : "Zone: at the surface",
-        w.under ? (w.lampOff ? "Lamp: off (F to switch on)" : LampStrength(w) > 0.01f ? "Lamp: on (F to switch off)" : "Lamp: comes on when it gets dark (F)") : "",
     };
-    for (int i = 0; i < 5; i++) DrawText(info[i], 24, top + big + 8 + (small + 6) * (i + 1), small, Fade(WHITE, 0.9f));
-    const char* help = "Mouse: look    Wheel: zoom    WASD: swim    Shift: faster    Ctrl: dive    Space: rise    F: lamp    N / B: time travel    Esc: back";
+    for (int i = 0; i < 3; i++) DrawText(info[i], 24, top + big + 8 + (small + 6) * (i + 1), small, Fade(WHITE, 0.9f));
+    const char* help = "Mouse: look    Wheel: zoom    WASD: swim    Shift: faster    Ctrl: dive    Space: rise    N / B: time travel    Esc: back";
     DrawText(help, (sw - MeasureText(help, small)) / 2, sh - small - 20, small, Fade(WHITE, 0.8f));
     float cr = sh / 22.0f, cy = cr + small * 1.7f + 10.0f;                 // leave room above for the "N"
     DrawCompass(sw / 2.0f, cy, cr, FACING[w.loc] - w.yaw * RAD2DEG, small);
