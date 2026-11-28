@@ -447,6 +447,9 @@ uniform float fogDensity;
 uniform vec3  waterDeep;
 uniform vec3  absorb;      // per-channel light loss per metre of water
 uniform float camUnder;    // 1 when the camera is below the water surface
+uniform float darkness;    // 0..0.85: how much darker everything gets the deeper you are (your lamp isn't dimmed)
+uniform float lampOn;      // your flashlight's strength (0 = off)
+uniform vec3  lampDir;     // which way it points (where you look)
 
 float hash12(vec2 p) {
     vec3 p3 = fract(vec3(p.xyx) * 0.1031);
@@ -502,7 +505,12 @@ vec3 applyFog(vec3 col, vec3 worldPos, out float fogAmt) {
 vec3 waterScatter(vec3 viewDir) {
     if (camUnder < 0.5) return waterDeep;
     float up = clamp(viewDir.y*0.5 + 0.5, 0.0, 1.0);
-    return waterDeep * (0.45 + 1.1*up*up) * exp(-absorb * max(-camPos.y, 0.0) * 0.6);
+    vec3 c = waterDeep * (0.45 + 1.1*up*up) * exp(-absorb * max(-camPos.y, 0.0) * 0.6) * (1.0 - darkness);
+    if (lampOn > 0.0) {                    // your flashlight lights up the water itself: a glowing cone where you look
+        float k = dot(viewDir, lampDir);
+        c += vec3(0.55, 0.68, 0.80) * lampOn * (smoothstep(0.55, 0.99, k) * 0.08 + smoothstep(0.90, 1.0, k) * 0.06);
+    }
+    return c;
 }
 // Fraction of the line from the camera to a point (at height yf) that is under water
 float underFrac(float yf) {
@@ -687,10 +695,22 @@ void main() {
     } else {
         col = base * (sunColor * ndl + ambient);
     }
+    col *= 1.0 - darkness;                     // the deeper you are, the darker the world...
+
+    float inBeam = 0.0;
+    if (lampOn > 0.0 && camUnder > 0.5) {      // ...except what your flashlight hits: a wide beam with a bright hot spot
+        vec3 Ld = toFrag / max(dist, 0.001);
+        float k = dot(Ld, lampDir);
+        float beam = smoothstep(0.70, 0.96, k) + 0.3 * smoothstep(0.95, 1.0, k);
+        float att = exp(-dist * 0.008) / (1.0 + dist * dist * 0.00015);            // reaches a long way
+        float facing = 0.35 + 0.65 * max(dot(N, -Ld), 0.0);
+        col += base * vec3(1.0, 0.96, 0.88) * lampOn * (beam + 0.2) * att * facing;
+        inBeam = lampOn * smoothstep(0.70, 0.96, k);
+    }
 
     float frac = underFrac(vPos.y);
-    if (frac > 0.0) {
-        vec3 T = exp(-absorb * dist * frac);
+    if (frac > 0.0) {                          // things in the beam keep their true colours and show from further away
+        vec3 T = exp(-mix(absorb, vec3(absorb.g), 0.7 * inBeam) * dist * frac * (1.0 - 0.65 * inBeam));
         col = col * T + waterScatter(toFrag / max(dist, 0.001)) * (1.0 - T);
     }
     if (camUnder < 0.5) { float f; col = applyFog(col, vPos, f); }
@@ -811,8 +831,8 @@ void main() {
         vec3 inSc = waterScatter(I);
         vec3 col = inSc * 0.8;
         vec3 t = refract(I, -N, 1.333);
-        if (dot(t, t) > 0.0001) col = mix(col, skyColor(normalize(t), true) * 1.1, smoothstep(0.0, 0.3, t.y));
-        col = mix(col, vec3(0.85, 0.95, 1.0), foam * 0.6);
+        if (dot(t, t) > 0.0001) col = mix(col, skyColor(normalize(t), true) * 1.1 * (1.0 - darkness), smoothstep(0.0, 0.3, t.y));
+        col = mix(col, vec3(0.85, 0.95, 1.0) * (1.0 - darkness), foam * 0.6);
         vec3 T = exp(-absorb * dist);
         finalColor = vec4(col * T + inSc * (1.0 - T), 1.0);
         return;
@@ -2003,6 +2023,10 @@ struct RippleSim {
     }
 };
 
+// A sea monster's pose: where it is, which way it faces, how wide its jaws are open
+struct MonsterPose { Vector3 pos, fwd, up; float jaw, tail, scale; };
+struct Lurker { Vector3 home, pos, fwd; float angle, radius, speed, height, seed; };
+
 struct World {
     int loc = -1;
     std::vector<Mesh> terrain, islandPatches, vegetation;
@@ -2041,8 +2065,20 @@ struct World {
     float yaw = 0, pitch = -0.08f;
     float dive = 0;              // metres below the floating eye height (0 = at the surface, never negative)
     bool under = false;
+    bool lampOff = false;        // F switches your flashlight off / on
     Vector3 up = { 0, 1, 0 };
     int lookSkip = 0;
+    // ---- sea monsters at the bottom of the canyon and the Arctic (see MONSTERS) ----
+    Mesh monBody = {}, monUpper = {}, monLower = {}, monTail = {};
+    std::vector<Lurker> lurkers;
+    float scareT = -1.0f;        // seconds into the jumpscare (-1 = none happening)
+    float scareCooldown = 0.0f;  // seconds until one can happen again
+    float bottomTime = 0.0f;     // how long you've been down at the bottom
+    float scareDelay = 2.0f;     // ...how long before one comes for you
+    float scareSide = 0.0f, scaleScare = 1.0f;
+    Vector3 scareHold = {}, scareAway = {};
+    MonsterPose scarePose = {};
+    float shake = 0.0f;          // camera shake (metres)
 };
 
 static float Rand01() { return GetRandomValue(0, 100000) / 100000.0f; }
@@ -2054,7 +2090,7 @@ static void UnloadWorld(World& w) {
     UnloadMeshes(w.terrain); UnloadMeshes(w.islandPatches); UnloadMeshes(w.vegetation); UnloadMeshes(w.bergs); UnloadMeshes(w.fishMesh);
     for (CoralChunk& c : w.chunks) if (c.mesh.vertexCount > 0) UnloadMesh(c.mesh);
     for (FarTile& t : w.tiles) UnloadFarTile(t);
-    Mesh* ms[] = { &w.floeMesh, &w.turtleMesh, &w.crabMesh, &w.birdBody, &w.birdWing };
+    Mesh* ms[] = { &w.floeMesh, &w.turtleMesh, &w.crabMesh, &w.birdBody, &w.birdWing, &w.monBody, &w.monUpper, &w.monLower, &w.monTail };
     for (Mesh* m : ms) if (m->vertexCount > 0) UnloadMesh(*m);
     if (w.shoreTex.id > 0) UnloadTexture(w.shoreTex);
     w = World();
@@ -2874,6 +2910,137 @@ static void UpdateLife(World& w, float dt) {
     }
 }
 
+// =====================================================================
+//  MONSTERS: the beasts at the bottom of Monterey Canyon and the Arctic basin
+//  Built from blocks, each face split into little squares of slightly different shades (a pixel-art look).
+//  Long boxy jaws lined with teeth, a glowing lure on a stalk over the mouth, ragged fins at the tail.
+// =====================================================================
+struct BlockPalette { Color c[4]; };
+static const BlockPalette PAL_HIDE  = { { { 14, 18, 28, 255 }, { 24, 31, 44, 255 }, { 36, 45, 60, 255 }, { 54, 66, 84, 255 } } };
+static const BlockPalette PAL_BELLY = { { { 22, 26, 36, 255 }, { 34, 40, 54, 255 }, { 46, 54, 70, 255 }, { 62, 72, 90, 255 } } };
+static const BlockPalette PAL_GUMS  = { { { 70, 10, 16, 255 }, { 96, 16, 24, 255 }, { 120, 26, 34, 255 }, { 50, 6, 12, 255 } } };
+static const BlockPalette PAL_THROAT= { { { 8, 2, 4, 255 }, { 16, 4, 6, 255 }, { 24, 6, 10, 255 }, { 4, 1, 2, 255 } } };
+static const BlockPalette PAL_TEETH = { { { 236, 236, 242, 255 }, { 214, 216, 226, 255 }, { 245, 245, 250, 255 }, { 196, 198, 210, 255 } } };
+static const BlockPalette PAL_EYE   = { { { 255, 60, 40, 255 }, { 230, 40, 30, 255 }, { 255, 110, 80, 255 }, { 200, 30, 25, 255 } } };
+static const BlockPalette PAL_STALK = { { { 110, 20, 28, 255 }, { 135, 30, 38, 255 }, { 90, 14, 22, 255 }, { 150, 40, 48, 255 } } };
+static const BlockPalette PAL_BULB  = { { { 255, 150, 140, 255 }, { 255, 120, 110, 255 }, { 255, 190, 180, 255 }, { 255, 100, 90, 255 } } };
+static const BlockPalette PAL_FIN   = { { { 8, 10, 16, 255 }, { 16, 20, 30, 255 }, { 26, 32, 44, 255 }, { 12, 14, 22, 255 } } };
+
+// A box from mn to mx (in the part's own space, then moved by m). faces: -X +X -Y +Y -Z +Z, each with its own palette.
+static void AddBlock(MeshBuilder& mb, Matrix m, Vector3 mn, Vector3 mx, const BlockPalette* faces[6], uint32_t seed, float cell = 0.34f) {
+    Rng rng(seed);
+    for (int f = 0; f < 6; f++) {
+        int ax = f / 2; bool pos = f % 2;
+        int ua = (ax + 1) % 3, va = (ax + 2) % 3;                      // the face's two in-plane axes
+        float lo[3] = { mn.x, mn.y, mn.z }, hi[3] = { mx.x, mx.y, mx.z };
+        int nu = std::max(1, (int)roundf((hi[ua] - lo[ua]) / cell)), nv = std::max(1, (int)roundf((hi[va] - lo[va]) / cell));
+        float nrm[3] = { 0, 0, 0 }; nrm[ax] = pos ? 1.0f : -1.0f;
+        Vector3 outW = Vector3Subtract(Vector3Transform({ nrm[0], nrm[1], nrm[2] }, m), Vector3Transform({ 0, 0, 0 }, m));
+        for (int i = 0; i < nu; i++)
+            for (int j = 0; j < nv; j++) {
+                float q[4][3];
+                for (int k = 0; k < 4; k++) {
+                    q[k][ax] = pos ? hi[ax] : lo[ax];
+                    q[k][ua] = lo[ua] + (hi[ua] - lo[ua]) * (i + (k == 1 || k == 2)) / nu;
+                    q[k][va] = lo[va] + (hi[va] - lo[va]) * (j + (k >= 2)) / nv;
+                }
+                Vector3 v[4];
+                for (int k = 0; k < 4; k++) v[k] = Vector3Transform({ q[k][0], q[k][1], q[k][2] }, m);
+                float r = rng.f();
+                Color c = faces[f]->c[r < 0.42f ? 0 : r < 0.78f ? 1 : r < 0.94f ? 2 : 3];
+                mb.tri(v[0], v[1], v[2], c, outW); mb.tri(v[0], v[2], v[3], c, outW);
+            }
+    }
+}
+static void AddBlock(MeshBuilder& mb, Matrix m, Vector3 mn, Vector3 mx, const BlockPalette& pal, uint32_t seed, float cell = 0.34f) {
+    const BlockPalette* f[6] = { &pal, &pal, &pal, &pal, &pal, &pal };
+    AddBlock(mb, m, mn, mx, f, seed, cell);
+}
+// A square beam from a to b (for the lure's stalk and the ragged fins)
+static void AddBeam(MeshBuilder& mb, Vector3 a, Vector3 b, float thick, const BlockPalette& pal, uint32_t seed) {
+    Vector3 d = Vector3Subtract(b, a); float len = Vector3Length(d);
+    Vector3 F = Vector3Scale(d, 1.0f / len);
+    Vector3 helper = fabsf(F.y) > 0.9f ? Vector3{ 1, 0, 0 } : Vector3{ 0, 1, 0 };
+    Vector3 R = Vector3Normalize(Vector3CrossProduct(helper, F)), U = Vector3CrossProduct(F, R);
+    Matrix m = { R.x, U.x, F.x, a.x,  R.y, U.y, F.y, a.y,  R.z, U.z, F.z, a.z,  0, 0, 0, 1 };
+    AddBlock(mb, m, { -thick * 0.5f, -thick * 0.5f, 0 }, { thick * 0.5f, thick * 0.5f, len }, pal, seed, 0.3f);
+}
+// Local space: +Z = forward (the snout), +Y = up, origin = the jaw hinge. About 15 m long.
+static void BuildMonster(Mesh& body, Mesh& upper, Mesh& lower, Mesh& tail) {
+    Matrix I = MatrixIdentity();
+    {   // ---- body: torso, throat, pectoral fins, spines along the back ----
+        MeshBuilder mb;
+        const BlockPalette* torso[6] = { &PAL_HIDE, &PAL_HIDE, &PAL_BELLY, &PAL_HIDE, &PAL_HIDE, &PAL_THROAT };
+        AddBlock(mb, I, { -1.3f, -1.4f, -6.5f }, { 1.3f, 1.3f, 0.2f }, torso, 11);
+        AddBlock(mb, I, { -1.0f, -1.1f, -11.0f }, { 1.0f, 1.0f, -6.5f }, PAL_HIDE, 12);
+        for (int sgn = -1; sgn <= 1; sgn += 2) {     // pectoral fins, angled down and back
+            Matrix fm = MatrixMultiply(MatrixMultiply(MatrixRotateZ(sgn * -0.45f), MatrixRotateY(sgn * 0.35f)), MatrixTranslate(sgn * 1.3f, -0.8f, -3.0f));
+            AddBlock(mb, fm, { sgn > 0 ? 0.0f : -2.6f, -0.08f, -1.4f }, { sgn > 0 ? 2.6f : 0.0f, 0.08f, 0.6f }, PAL_FIN, 20 + sgn);
+        }
+        for (int i = 0; i < 7; i++) {                // spines along the back
+            float z = -1.5f - i * 1.3f, h = 0.5f + 0.35f * (i % 2) + (i < 3 ? 0.3f : 0.0f);
+            float top = z > -6.5f ? 1.3f : 1.0f;
+            AddBlock(mb, MatrixMultiply(MatrixRotateX(-0.5f), MatrixTranslate(0, top, z)), { -0.12f, 0, -0.15f }, { 0.12f, h, 0.15f }, PAL_FIN, 30 + i, 0.2f);
+        }
+        body = mb.build();
+    }
+    {   // ---- upper jaw: the skull and snout, teeth hanging down, eyes, the lure on its stalk ----
+        MeshBuilder mb;
+        const BlockPalette* skull[6] = { &PAL_HIDE, &PAL_HIDE, &PAL_GUMS, &PAL_HIDE, &PAL_HIDE, &PAL_HIDE };
+        AddBlock(mb, I, { -1.35f, 0.0f, -0.4f }, { 1.35f, 1.45f, 3.2f }, skull, 41);
+        AddBlock(mb, I, { -1.2f, 0.0f, 3.2f }, { 1.2f, 1.05f, 6.0f }, skull, 42);           // snout
+        AddBlock(mb, I, { -0.9f, 1.45f, -0.2f }, { 0.9f, 1.8f, 2.4f }, PAL_HIDE, 43);       // brow ridge
+        Rng rng(77);
+        for (int sgn = -1; sgn <= 1; sgn += 2)                                              // fangs down both sides
+            for (float z = 0.5f; z < 5.8f; z += 0.62f) {
+                float x = sgn * (z > 3.2f ? 1.0f : 1.12f), len = rng.r(0.45f, 1.0f) * (z > 4.5f ? 1.25f : 1.0f), wdt = rng.r(0.13f, 0.2f);
+                AddBlock(mb, I, { x - wdt, -len, z - wdt }, { x + wdt, 0.0f, z + wdt }, PAL_TEETH, 50 + (int)(z * 10) + sgn, 0.25f);
+            }
+        for (float x = -0.8f; x <= 0.81f; x += 0.4f) {                                       // front teeth
+            float len = rng.r(0.6f, 1.15f);
+            AddBlock(mb, I, { x - 0.14f, -len, 5.55f }, { x + 0.14f, 0.0f, 5.85f }, PAL_TEETH, 90 + (int)(x * 10), 0.25f);
+        }
+        for (int sgn = -1; sgn <= 1; sgn += 2)                                              // eyes
+            AddBlock(mb, I, { sgn > 0 ? 1.3f : -1.42f, 0.55f, 0.5f }, { sgn > 0 ? 1.42f : -1.3f, 0.95f, 1.15f }, PAL_EYE, 100 + sgn, 0.2f);
+        Vector3 stalk[5] = { { 0, 1.75f, 1.2f }, { 0, 3.4f, 1.9f }, { 0, 4.3f, 3.6f }, { 0, 4.2f, 5.4f }, { 0, 3.3f, 6.4f } };
+        for (int i = 0; i < 4; i++) AddBeam(mb, stalk[i], stalk[i + 1], 0.2f, PAL_STALK, 110 + i);
+        AddBlock(mb, I, { -0.32f, 2.75f, 6.1f }, { 0.32f, 3.35f, 6.7f }, PAL_BULB, 120, 0.2f);   // the lure (it glows)
+        upper = mb.build();
+    }
+    {   // ---- lower jaw: teeth pointing up ----
+        MeshBuilder mb;
+        const BlockPalette* jaw[6] = { &PAL_HIDE, &PAL_HIDE, &PAL_BELLY, &PAL_GUMS, &PAL_HIDE, &PAL_HIDE };
+        AddBlock(mb, I, { -1.25f, -1.2f, -0.4f }, { 1.25f, 0.0f, 6.3f }, jaw, 61);
+        Rng rng(78);
+        for (int sgn = -1; sgn <= 1; sgn += 2)
+            for (float z = 0.8f; z < 6.0f; z += 0.7f) {
+                float x = sgn * 1.0f, len = rng.r(0.4f, 0.95f), wdt = rng.r(0.13f, 0.19f);
+                AddBlock(mb, I, { x - wdt, 0.0f, z - wdt }, { x + wdt, len, z + wdt }, PAL_TEETH, 130 + (int)(z * 10) + sgn, 0.25f);
+            }
+        for (float x = -0.75f; x <= 0.76f; x += 0.5f)
+            AddBlock(mb, I, { x - 0.14f, 0.0f, 5.9f }, { x + 0.14f, rng.r(0.5f, 0.9f), 6.2f }, PAL_TEETH, 170 + (int)(x * 10), 0.25f);
+        lower = mb.build();
+    }
+    {   // ---- tail (its own part so it can sway; pivot where it meets the body at z = -11) ----
+        MeshBuilder mb;
+        AddBlock(mb, I, { -0.65f, -0.75f, -3.5f }, { 0.65f, 0.65f, 0.0f }, PAL_HIDE, 180);
+        Rng rng(79);
+        for (int k = 0; k < 7; k++) {                // ragged, kinked fin strands fanning out from the end
+            float ang = -1.1f + k * (2.2f / 6.0f);
+            Vector3 a = { 0.5f * sinf(ang), 0.5f * cosf(ang) * 0.8f - 0.05f, -3.3f };
+            Vector3 dir = Vector3Normalize({ sinf(ang) * 0.8f, cosf(ang) * 0.6f, -1.0f });
+            for (int sgm = 0; sgm < 3; sgm++) {
+                float L = rng.r(0.8f, 1.4f);
+                Vector3 b = Vector3Add(a, Vector3Scale(dir, L));
+                AddBeam(mb, a, b, 0.2f - sgm * 0.04f, PAL_FIN, 190 + k * 5 + sgm);
+                a = b;
+                dir = Vector3Normalize(Vector3Add(dir, { rng.r(-0.5f, 0.5f), rng.r(-0.5f, 0.5f), rng.r(-0.2f, 0.2f) }));
+            }
+        }
+        tail = mb.build();
+    }
+}
+
 static void BuildWorld(World& w, int loc) {
     float keepYear = w.year;
     UnloadWorld(w);
@@ -2972,6 +3139,12 @@ static void BuildWorld(World& w, int loc) {
     UpdateCoralChunks(w, 1000);
     UpdateFarTiles(w, 100000);
     SpawnLife(w);
+    if (loc == 1 || loc == 2) {                 // sea monsters lurk at the bottom of the canyon and the Arctic basin
+        BuildMonster(w.monBody, w.monUpper, w.monLower, w.monTail);
+        w.lurkers.resize(6);
+        for (size_t i = 0; i < w.lurkers.size(); i++) w.lurkers[i].home = { 1e9f, 0, 1e9f };   // placed near you once you're down there
+        w.scareDelay = RandRange(1.0f, 3.5f);
+    }
 }
 
 static float WrapAxis(float p, float c, float half) {
@@ -3023,6 +3196,115 @@ static void SpawnBubbles(World& w, Vector3 at, int count, float spread) {
     }
 }
 
+// ---------------- Monsters: lurking, and the jumpscare when you reach the bottom ----------------
+static Sound g_scareSound = {};          // made in main() (see MakeScareSound); silent if there's no audio device
+static bool  g_haveAudio = false;
+
+static Matrix MonsterMatrix(const MonsterPose& p) {
+    Vector3 F = Vector3Normalize(p.fwd);
+    Vector3 R = Vector3CrossProduct(p.up, F);
+    if (Vector3Length(R) < 1e-3f) R = Vector3CrossProduct({ 1, 0, 0 }, F);
+    R = Vector3Normalize(R);
+    Vector3 U = Vector3CrossProduct(F, R);
+    R = Vector3Scale(R, p.scale); U = Vector3Scale(U, p.scale); F = Vector3Scale(F, p.scale);
+    return { R.x, U.x, F.x, p.pos.x,  R.y, U.y, F.y, p.pos.y,  R.z, U.z, F.z, p.pos.z,  0, 0, 0, 1 };
+}
+static void MonsterParts(const MonsterPose& p, Matrix& body, Matrix& upper, Matrix& lower, Matrix& tail) {
+    body  = MonsterMatrix(p);
+    upper = MatrixMultiply(MatrixRotateX(-p.jaw), body);
+    lower = MatrixMultiply(MatrixRotateX(p.jaw * 0.6f), body);
+    tail  = MatrixMultiply(MatrixMultiply(MatrixRotateY(p.tail), MatrixTranslate(0, 0, -11.0f)), body);
+}
+static float EaseInOut(float x) { x = Clamp(x, 0.0f, 1.0f); return x * x * (3.0f - 2.0f * x); }
+
+static void UpdateMonsters(World& w, Camera3D& cam, Vector3 look, Vector3 right, float dt) {
+    w.shake = 0.0f;
+    if (w.loc != 1 && w.loc != 2) return;
+    // ---- lurkers: slow circles a few metres above the floor, always somewhere out in the dark near you ----
+    for (Lurker& L : w.lurkers) {
+        float dx = L.home.x - w.pos.x, dz = L.home.z - w.pos.z;
+        if (dx * dx + dz * dz > 450.0f * 450.0f) {
+            for (int tries = 0; tries < 12; tries++) {
+                float a = RandRange(0, 2 * PI), r = RandRange(140.0f, 320.0f);
+                Vector3 h = { w.pos.x + cosf(a) * r, 0, w.pos.z + sinf(a) * r };
+                if (LocationHeight(w.loc, h.x, h.z) < -300.0f) { L.home = h; break; }   // only in the deep parts
+                L.home = { w.pos.x + 5000.0f, 0, w.pos.z };                               // nowhere deep: park it far away
+            }
+            L.radius = RandRange(15.0f, 40.0f); L.speed = RandRange(2.5f, 5.0f); L.height = RandRange(6.0f, 22.0f);
+            L.angle = RandRange(0, 2 * PI); L.seed = RandRange(0, 100);
+            L.pos = { L.home.x + cosf(L.angle) * L.radius, 0, L.home.z + sinf(L.angle) * L.radius };
+            L.pos.y = LocationHeight(w.loc, L.pos.x, L.pos.z) + L.height;
+            L.fwd = { -sinf(L.angle), 0, cosf(L.angle) };
+        }
+        L.angle += L.speed / L.radius * dt;
+        Vector3 np = { L.home.x + cosf(L.angle) * L.radius, 0, L.home.z + sinf(L.angle) * L.radius };
+        np.y = LocationHeight(w.loc, np.x, np.z) + L.height + 1.5f * sinf(w.time * 0.4f + L.seed);
+        Vector3 d = Vector3Subtract(np, L.pos);
+        if (Vector3Length(d) > 1e-4f) L.fwd = Vector3Normalize(Vector3Lerp(L.fwd, Vector3Normalize(d), 1.0f - expf(-dt * 3.0f)));
+        L.pos = np;
+    }
+
+    // ---- the jumpscare: a little while after you reach the bottom, one comes out of the dark at you ----
+    float above = w.pos.y - LocationHeight(w.loc, w.pos.x, w.pos.z);
+    bool atBottom = w.under && above < 22.0f && -w.pos.y > 300.0f;
+    Vector3 camUp = Vector3CrossProduct(right, look);
+    if (w.scareT < 0.0f) {
+        w.scareCooldown -= dt;
+        w.bottomTime = atBottom ? w.bottomTime + dt : 0.0f;
+        if (atBottom && w.scareCooldown <= 0.0f && w.bottomTime > w.scareDelay) {
+            w.scareT = 0.0f;
+            w.scareCooldown = 45.0f;                       // then it can happen again if you stay down there
+            w.scareDelay = RandRange(1.0f, 3.5f);
+            w.scareSide = GetRandomValue(0, 1) ? 1.0f : -1.0f;   // which way its head is turned
+            w.scaleScare = RandRange(1.1f, 1.25f);
+            if (g_haveAudio) PlaySound(g_scareSound);
+        }
+    }
+    if (w.scareT >= 0.0f) {
+        w.scareT += dt;
+        float t = w.scareT;
+        const float RUSH = 0.55f, HOLD = 1.75f, END = 2.9f;
+        MonsterPose& P = w.scarePose;
+        P.scale = w.scaleScare;
+        P.tail = 0.5f * sinf(t * 14.0f);
+        if (t < HOLD) {                                   // rushes straight at your face from 60 m out, jaws opening
+            float D, jaw;
+            if (t < RUSH) { float u = t / RUSH; D = 62.0f - 51.5f * powf(u, 2.2f); jaw = Lerp(0.15f, 1.05f, u * u * u); }
+            else {
+                float h = t - RUSH;
+                D = 10.5f - 1.2f * sinf(fminf(h / 0.22f, 1.0f) * PI * 0.5f);                   // a last lunge
+                jaw = 1.0f + 0.14f * sinf(h * 26.0f) * expf(-h * 1.2f);                        // snapping
+            }
+            float wob = (t > RUSH ? 0.07f * expf(-(t - RUSH) * 1.8f) : 0.0f) * sinf(t * 38.0f);   // shaking its head
+            // head turned 35 degrees so you see down its jaws and teeth, mouth in the middle of the screen
+            float turn = 0.61f * w.scareSide + wob;
+            Vector3 F = Vector3Normalize(Vector3Subtract(Vector3Scale(Vector3Negate(look), cosf(turn)), Vector3Scale(right, sinf(turn))));
+            P.pos = Vector3Add(Vector3Add(w.pos, Vector3Scale(look, D)), Vector3Add(Vector3Scale(camUp, -0.4f * P.scale), Vector3Scale(right, 1.6f * P.scale * w.scareSide)));
+            P.fwd = F; P.up = camUp; P.jaw = jaw;
+            w.scareHold = P.pos;
+            w.scareAway = Vector3Normalize(Vector3Add(Vector3Add(Vector3Scale(look, 0.5f), Vector3Scale(right, 0.8f * w.scareSide)), Vector3Scale(camUp, -0.4f)));
+        } else if (t < END) {                             // then turns and vanishes back into the dark
+            float u = (t - HOLD) / (END - HOLD);
+            Vector3 faceYou = Vector3Normalize(Vector3Subtract(Vector3Scale(Vector3Negate(look), cosf(0.61f * w.scareSide)), Vector3Scale(right, sinf(0.61f * w.scareSide))));
+            P.fwd = Vector3Normalize(Vector3Lerp(faceYou, w.scareAway, EaseInOut(u * 2.5f)));
+            P.pos = Vector3Add(w.scareHold, Vector3Scale(w.scareAway, 55.0f * u * u));
+            P.up = camUp;
+            P.jaw = Lerp(1.0f, 0.2f, EaseInOut(u * 2.0f));
+        } else {
+            w.scareT = -1.0f;
+        }
+        if (w.scareT >= 0.0f && t > RUSH - 0.05f && t < HOLD + 0.3f)
+            w.shake = 0.32f * expf(-(t - RUSH) * 2.2f);
+    }
+    if (w.shake > 0.0f) {                                 // shake the camera (not you)
+        float st = w.time;
+        Vector3 off = Vector3Add(Vector3Scale(right, w.shake * (sinf(st * 61.0f) * 0.6f + sinf(st * 37.0f) * 0.4f)),
+                                 Vector3Scale(camUp, w.shake * (sinf(st * 53.0f + 1.3f) * 0.6f + sinf(st * 29.0f) * 0.4f)));
+        cam.position = Vector3Add(cam.position, off);
+        cam.target = Vector3Add(cam.target, Vector3Add(off, Vector3Scale(right, w.shake * 0.25f * sinf(st * 47.0f))));
+    }
+}
+
 static void UpdateOcean(World& w, Camera3D& cam, float dt) {
     const OceanEnv& e = ENVS[w.loc];
     dt = fminf(dt, 0.05f);          // the first frame after loading can be long
@@ -3040,6 +3322,7 @@ static void UpdateOcean(World& w, Camera3D& cam, float dt) {
     float tdir = (IsKeyDown(KEY_N) ? 1.0f : 0.0f) - (IsKeyDown(KEY_B) ? 1.0f : 0.0f);
     if (IsKeyPressed(KEY_N)) w.year += 1.0f;
     if (IsKeyPressed(KEY_B)) w.year -= 1.0f;
+    if (IsKeyPressed(KEY_F)) w.lampOff = !w.lampOff;
     if (tdir != 0.0f) { w.yearHold += dt; if (w.yearHold > 0.4f) w.year += tdir * 15.0f * dt; }
     else { w.yearHold = 0.0f; w.year = roundf(w.year); }
     w.year = Clamp(w.year, 1950.0f, 2100.0f);
@@ -3131,6 +3414,7 @@ static void UpdateOcean(World& w, Camera3D& cam, float dt) {
     cam.position = w.pos;
     cam.target   = Vector3Add(w.pos, look);
     cam.up       = w.up;
+    UpdateMonsters(w, cam, look, right, dt);
 
     UpdateCoralChunks(w, 1);
     UpdateFarTiles(w, 1);
@@ -3242,6 +3526,16 @@ struct OceanGfx {
     RenderTexture2D scene, sceneCopy;   // the frame is drawn here first so the water can show what's under it
 };
 
+// The deeper you go, the darker everything gets (darkest at the bottom of each location)
+static float DepthDarkness(const World& w) {
+    static const float floorDepth[3] = { 22.0f, 983.0f, 1250.0f };   // reef lagoon, Monterey canyon floor, Arctic basin floor
+    return w.under ? 0.85f * Clamp(-w.pos.y / floorDepth[w.loc], 0.0f, 1.0f) : 0.0f;
+}
+// Your flashlight: on underwater (F turns it off), and stronger the darker it is around you
+static float LampStrength(const World& w) {
+    if (!w.under || w.lampOff) return 0.0f;
+    return 0.4f + 0.6f * DepthDarkness(w) / 0.85f;
+}
 static void SetEnvUniforms(Shader s, const World& w, Vector3 camPos) {
     const OceanEnv& e = ENVS[w.loc];
     SetU3(s, "sunDir", SunDirection(e));
@@ -3256,6 +3550,9 @@ static void SetEnvUniforms(Shader s, const World& w, Vector3 camPos) {
     SetU3(s, "waterSurface", e.waterSurface);
     SetU3(s, "absorb", Vector3Scale(e.absorbRatio, 1.0f / e.clarity));
     SetU1(s, "camUnder", w.under ? 1.0f : 0.0f);
+    SetU1(s, "darkness", DepthDarkness(w));
+    SetU1(s, "lampOn", LampStrength(w));
+    SetU3(s, "lampDir", { sinf(w.yaw) * cosf(w.pitch), sinf(w.pitch), cosf(w.yaw) * cosf(w.pitch) });
     SetU3(s, "fishWag", { 0, 0, 0 });
     SetU1(s, "waveAmp", w.waveAmp);
     SetU1(s, "foamAmount", e.foam);
@@ -3463,6 +3760,40 @@ static void DrawAnimals(const World& w, Camera3D cam, OceanGfx& g) {
     }
 }
 
+// Draws the lurking monsters and the one in the middle of a jumpscare, plus the glow of their eyes and lures
+static void DrawMonsters(const World& w, Camera3D cam, OceanGfx& g) {
+    if (w.monBody.vertexCount == 0 || !w.under) return;
+    std::vector<MonsterPose> poses;
+    for (const Lurker& L : w.lurkers)
+        if (Vector3Distance(L.pos, cam.position) < 600.0f)
+            poses.push_back({ L.pos, L.fwd, { 0, 1, 0 }, 0.25f + 0.1f * sinf(w.time * 0.7f + L.seed), 0.3f * sinf(w.time * 2.0f + L.seed), 1.0f });
+    if (w.scareT >= 0.0f) poses.push_back(w.scarePose);
+    struct Glow { Vector3 p; float size; Color c; };
+    std::vector<Glow> glows;
+    for (const MonsterPose& P : poses) {
+        Matrix body, upper, lower, tail;
+        MonsterParts(P, body, upper, lower, tail);
+        DrawMesh(w.monBody, g.worldMat, body);
+        DrawMesh(w.monUpper, g.worldMat, upper);
+        DrawMesh(w.monLower, g.worldMat, lower);
+        DrawMesh(w.monTail, g.worldMat, tail);
+        float pulse = 0.75f + 0.25f * sinf(w.time * 3.0f + P.pos.x);
+        glows.push_back({ Vector3Transform({ 0, 3.05f, 6.4f }, upper), 3.2f * P.scale * pulse, { 255, 90, 80, 255 } });   // the lure
+        glows.push_back({ Vector3Transform({ 0, 3.05f, 6.4f }, upper), 1.0f * P.scale, { 255, 220, 210, 255 } });
+        for (int sgn = -1; sgn <= 1; sgn += 2)                                                                              // eyes
+            glows.push_back({ Vector3Transform({ sgn * 1.45f, 0.75f, 0.85f }, upper), 0.9f * P.scale, { 255, 40, 30, 255 } });
+    }
+    rlDrawRenderBatchActive(); rlDisableDepthMask();
+    BeginBlendMode(BLEND_ADDITIVE);
+    for (const Glow& gl : glows) {
+        float d = Vector3Distance(gl.p, cam.position);
+        float a = Clamp(expf(-d / 140.0f) * 1.1f, 0.0f, 1.0f);    // visible from a long way off in the dark, fading with distance
+        if (a > 0.01f) DrawBillboard(cam, g.dot, gl.p, gl.size, Fade(gl.c, a));
+    }
+    EndBlendMode();
+    rlDrawRenderBatchActive(); rlEnableDepthMask();
+}
+
 static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh) {
     const OceanEnv& e = ENVS[w.loc];
     ClearBackground(ToColor(e.waterDeep));
@@ -3500,6 +3831,7 @@ static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh)
         for (const Mesh& m : w.vegetation) DrawMesh(m, g.worldMat, MatrixIdentity());
         DrawSeabed(w, cam, aspect, g);
         DrawAnimals(w, cam, g);
+        DrawMonsters(w, cam, g);
         for (size_t i = 0; i < w.bergs.size(); i++)
             DrawMesh(w.bergs[i], g.worldMat, MatrixTranslate(w.bergPos[i].x, 0, w.bergPos[i].z));
         for (const Floe& f : w.floes) {
@@ -3513,13 +3845,19 @@ static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh)
         auto drawPlankton = [&]() {   // particles and bubbles in the water
             rlDrawRenderBatchActive(); rlDisableDepthMask();
             BeginBlendMode(BLEND_ADDITIVE);
+            float lit = 1.0f - DepthDarkness(w), lamp = LampStrength(w);
+            Vector3 fwdCam = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
             for (const Particle& p : w.plankton) {
                 float dist = Vector3Distance(p.p, cam.position);
                 float a = (w.under ? 0.6f : expf(p.p.y / 12.0f) * 0.8f) * (1.0f - Clamp(dist / 42.0f, 0.0f, 1.0f));
+                if (w.under) {                           // specks your flashlight catches stay bright
+                    float inBeam = SmoothStepF(0.7f, 0.96f, Vector3DotProduct(Vector3Scale(Vector3Subtract(p.p, cam.position), 1.0f / fmaxf(dist, 0.01f)), fwdCam));
+                    a *= Clamp(lit + lamp * 1.5f * inBeam * expf(-dist * 0.02f), 0.0f, 1.0f);
+                }
                 if (a > 0.01f) DrawBillboard(cam, g.dot, p.p, p.size, Fade(e.planktonTint, a));
             }
             for (const Particle& p : w.bubbles)
-                DrawBillboard(cam, g.dot, p.p, p.size * 2.5f, Fade({ 220, 245, 255, 255 }, 0.55f));
+                DrawBillboard(cam, g.dot, p.p, p.size * 2.5f, Fade({ 220, 245, 255, 255 }, 0.55f * (w.under ? fmaxf(lit, 0.35f) : 1.0f)));
             EndBlendMode();
             rlDrawRenderBatchActive(); rlEnableDepthMask();
         };
@@ -3545,7 +3883,7 @@ static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh)
         if (w.under) {                // shafts of sunlight
             Vector3 down = RefractV(Vector3Negate(SunDirection(e)), UP, 1.0f / 1.333f);
             Vector3 rayUp = Vector3Normalize(Vector3Negate(down));
-            float strength = expf(-fmaxf(-cam.position.y, 0.0f) / 25.0f);
+            float strength = expf(-fmaxf(-cam.position.y, 0.0f) / 25.0f) * (1.0f - DepthDarkness(w));
             rlDrawRenderBatchActive(); rlDisableDepthMask();
             BeginBlendMode(BLEND_ADDITIVE);
             for (const Particle& p : w.rays) {
@@ -3577,13 +3915,20 @@ static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh)
     DrawTexturePro(g.scene.texture, { 0, 0, (float)W, (float)-H }, { 0, 0, (float)sw, (float)sh }, { 0, 0 }, 0.0f, WHITE);
     rlDrawRenderBatchActive(); rlEnableColorBlend();
 
+    // ---- Jumpscare: dark edges closing in, and a red flash when it reaches you ----
+    if (w.scareT >= 0.0f) {
+        float t = w.scareT;
+        float edge = 0.75f * EaseInOut(t / 0.5f) * (1.0f - EaseInOut((t - 2.0f) / 0.9f));
+        int bw = sw / 5, bh = sh / 4;
+        DrawRectangleGradientH(0, 0, bw, sh, Fade(BLACK, edge), Fade(BLACK, 0.0f));
+        DrawRectangleGradientH(sw - bw, 0, bw, sh, Fade(BLACK, 0.0f), Fade(BLACK, edge));
+        DrawRectangleGradientV(0, 0, sw, bh, Fade(BLACK, edge), Fade(BLACK, 0.0f));
+        DrawRectangleGradientV(0, sh - bh, sw, bh, Fade(BLACK, 0.0f), Fade(BLACK, edge));
+        if (t > 0.5f) DrawRectangle(0, 0, sw, sh, Fade({ 180, 0, 0, 255 }, 0.45f * expf(-(t - 0.5f) * 4.0f)));
+    }
+
     // ---- HUD ----
     if (w.under) DrawRectangle(0, 0, sw, sh, Fade(ToColor(Vector3Scale(e.waterDeep, 0.6f)), 0.12f));
-    if (w.under) {                     // the deeper you go, the darker the whole screen gets (darkest at the bottom)
-        static const float floorDepth[3] = { 22.0f, 983.0f, 1250.0f };   // reef lagoon, Monterey canyon floor, Arctic basin floor
-        float dimmed = 0.85f * Clamp(-w.pos.y / floorDepth[w.loc], 0.0f, 1.0f);
-        DrawRectangle(0, 0, sw, sh, Fade(BLACK, dimmed));
-    }
     int big = sh / 26, small = sh / 48;
     float seabed = LocationHeight(w.loc, w.pos.x, w.pos.z);
     int fps = GetFPS();                                                     // frame-rate counter, top left
@@ -3608,7 +3953,7 @@ static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh)
         TextFormat("Active fish: %d", (int)w.fish.size()),
     };
     for (int i = 0; i < 3; i++) DrawText(info[i], 24, top + big + 8 + (small + 6) * (i + 1), small, Fade(WHITE, 0.9f));
-    const char* help = "Mouse: look    Wheel: zoom    WASD: swim    Shift: faster    Ctrl: dive    Space: rise    N / B: time travel    Esc: back";
+    const char* help = "Mouse: look    Wheel: zoom    WASD: swim    Shift: faster    Ctrl: dive    Space: rise    N / B: time travel    F: flashlight    Esc: back";
     DrawText(help, (sw - MeasureText(help, small)) / 2, sh - small - 20, small, Fade(WHITE, 0.8f));
     float cr = sh / 22.0f, cy = cr + small * 1.7f + 10.0f;                 // leave room above for the "N"
     DrawCompass(sw / 2.0f, cy, cr, FACING[w.loc] - w.yaw * RAD2DEG, small);
@@ -3635,9 +3980,58 @@ static Texture2D MakeRayTexture() {
 // =====================================================================
 //  MAIN
 // =====================================================================
+// The jumpscare's sound, made from scratch (no sound files needed): a rushing swell as it comes at you,
+// a heavy hit when it arrives, then a growling, shrieking roar.
+static Sound MakeScareSound() {
+    const int SR = 44100;
+    const float LEN = 2.8f, HIT = 0.52f;
+    int n = (int)(SR * LEN);
+    std::vector<short> buf(n);
+    uint32_t seed = 12345u;
+    auto noise = [&]() { seed = seed * 1664525u + 1013904223u; return ((seed >> 8) & 0xFFFF) / 32768.0f - 1.0f; };
+    float lp1 = 0, lp2 = 0, lp3 = 0, lp4 = 0, phThump = 0, phSaw = 0, phSaw2 = 0, phFl = 0, phScr = 0, phScr2 = 0;
+    for (int i = 0; i < n; i++) {
+        float t = (float)i / SR, nz = noise();
+        // rushing swell, rising until it hits
+        float swell = t < HIT ? powf(t / HIT, 2.5f) : expf(-(t - HIT) * 9.0f);
+        lp1 += (0.015f + 0.3f * swell) * (nz - lp1);
+        float out = lp1 * swell * 2.2f;
+        float h = t - HIT;
+        if (h >= 0.0f) {
+            // the hit: a deep thump dropping in pitch, with a crack of noise
+            phThump += 2.0f * PI * (32.0f + 70.0f * expf(-h * 7.0f)) / SR;
+            out += sinf(phThump) * expf(-h * 4.5f) * 1.4f + nz * expf(-h * 40.0f) * 0.9f;
+            // the roar: two detuned growling saws, fluttering, plus a band of rough noise...
+            float env = (1.0f - expf(-h * 30.0f)) * expf(-h * 0.7f) * (h < 1.9f ? 1.0f : expf(-(h - 1.9f) * 5.0f));
+            float f0 = 78.0f - 22.0f * h + 5.0f * sinf(h * 9.0f);
+            phSaw += f0 / SR; phSaw2 += f0 * 1.51f / SR;
+            float saw = 2.0f * (phSaw - floorf(phSaw)) - 1.0f, saw2 = 2.0f * (phSaw2 - floorf(phSaw2)) - 1.0f;
+            phFl += 2.0f * PI * (24.0f + 7.0f * sinf(h * 2.3f)) / SR;
+            float flutter = 0.55f + 0.45f * sinf(phFl);
+            lp2 += 0.10f * (nz - lp2); lp3 += 0.02f * (lp2 - lp3);
+            float band = (lp2 - lp3) * 4.0f;
+            // ...and a shriek on top that slides down
+            phScr += 2.0f * PI * (1300.0f * expf(-h * 1.3f) + 380.0f) / SR;
+            phScr2 += 2.0f * PI * (1300.0f * expf(-h * 1.3f) + 380.0f) * 1.07f / SR;
+            float shriek = (sinf(phScr) + sinf(phScr2)) * 0.5f * expf(-h * 2.2f);
+            float roar = env * ((0.5f * saw + 0.3f * saw2) * flutter + 0.9f * band * (0.5f + 0.5f * flutter) + 0.35f * shriek);
+            lp4 += 0.35f * (roar - lp4);                 // take the fizz off the top
+            out += lp4 * 1.3f;
+        }
+        out = tanhf(out * 1.5f) * 0.9f;                  // grit
+        buf[i] = (short)(Clamp(out, -1.0f, 1.0f) * 32000.0f);
+    }
+    Wave wv = {};
+    wv.frameCount = (unsigned int)n; wv.sampleRate = SR; wv.sampleSize = 16; wv.channels = 1; wv.data = buf.data();
+    return LoadSoundFromWave(wv);
+}
+
 int main() {
     InitWindow(800, 600, "Ocean Hackathon");   // temporary size, must come first
     SetExitKey(KEY_NULL);                      // Esc is handled per screen below
+    InitAudioDevice();                         // for the monsters' roar (the game runs fine without sound)
+    g_haveAudio = IsAudioDeviceReady();
+    if (g_haveAudio) { g_scareSound = MakeScareSound(); SetSoundVolume(g_scareSound, 1.0f); }
     // Find the PNGs: next to the program, or inside a Mac .app bundle (Contents/Resources)
     ChangeDirectory(GetApplicationDirectory());
     if (DirectoryExists("../Resources")) ChangeDirectory("../Resources");
@@ -3963,6 +4357,7 @@ int main() {
     UnloadTexture(bgStart);
     UnloadTexture(bg);
     for (int i = 0; i < 3; i++) UnloadTexture(icons[i]);
+    if (g_haveAudio) { UnloadSound(g_scareSound); CloseAudioDevice(); }
     CloseWindow();
     return 0;
 }
