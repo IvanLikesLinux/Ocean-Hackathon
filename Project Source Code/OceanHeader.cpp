@@ -1725,6 +1725,8 @@ static const float SEAWEED_TOP = -25.0f;
 static void ClampToSeaweedTop(MeshBuilder& mb, size_t from) {   // nothing (blade tips etc.) may poke above it
     for (size_t i = from; i < mb.P.size(); i++) mb.P[i].y = fminf(mb.P[i].y, SEAWEED_TOP);
 }
+static const float KELP_TOP = -3.0f;   // kelp may grow to within 3 m of the surface (each plant has its own height below that)
+static void ClampToKelpTop(MeshBuilder& mb, size_t from) { for (size_t i = from; i < mb.P.size(); i++) mb.P[i].y = fminf(mb.P[i].y, KELP_TOP); }
 static Color KelpBladeColor(Rng& rng) { return ToColor(Mix3({ 0.64f, 0.52f, 0.17f }, { 0.48f, 0.42f, 0.12f }, rng.f())); }
 
 // One blade: a tapering, ruffled strip that starts out from the stalk and bends to stream with the current
@@ -1783,7 +1785,7 @@ static void AddKelpBlade(MeshBuilder& mb, Rng& rng, Vector3 root, Vector3 out, V
 static void AddKelp(MeshBuilder& mb, Rng& rng, Vector3 base, float maxHeight = 1e9f, int lod = 0) {
     float water = -0.4f - base.y;                 // distance up to just under the surface
     float height = fminf(water, maxHeight);       // its own height...
-    height = fminf(height, SEAWEED_TOP - base.y); // ...but never above 25 m below the surface
+    height = fminf(height, KELP_TOP - base.y);    // ...but never quite up to the surface
     if (height < 3.0f) return;
     size_t first = mb.P.size();
     const bool canopy = false;                    // it can't reach the surface, so no floating canopy
@@ -1898,7 +1900,7 @@ static void AddKelp(MeshBuilder& mb, Rng& rng, Vector3 base, float maxHeight = 1
             AddKelpBlade(mb, sr, prev, out, Vector3Normalize(Vector3Add(drift, Vector3Scale(UP, -0.3f))), bladeL * 0.8f, bladeW * 0.8f, 1.0f, KelpBladeColor(sr), false, 3, true, false);
         }
     }
-    ClampToSeaweedTop(mb, first);
+    ClampToKelpTop(mb, first);
 }
 // Tall bushy seaweed (Sargassum) that grows in patches on Great Barrier Reef lagoon floors
 static void AddSargassum(MeshBuilder& mb, Rng& rng, Vector3 base, float h) {
@@ -3494,18 +3496,20 @@ static void FillSeabedChunk(MeshBuilder& mb, int loc, const GroundSampler& gs, i
                 float m = SmoothStepF(0.40f, 0.55f, Fbm2(x * 0.008f + 7.0f, z * 0.008f - 3.0f, 3));
                 if (-h < 4.0f) continue;
                 float maxH;
-                if (-h <= 35.0f) { if (roll >= 0.75f * m) continue; maxH = 1e9f; }   // shelf: up toward the surface
+                if (-h <= 35.0f) { if (roll >= 0.75f * m) continue; maxH = 1e9f; }   // shelf: up toward the surface (see below)
                 else             { if (roll >= 0.12f * m) continue; maxH = tall; }   // deep: 100-500 m giants
                 // How tall it actually gets: whole stands grow taller or shorter together (slow noise across the
                 // forest), and each plant varies on top of that (young ones, old ones), so only a few reach the
                 // 25 m-below-the-surface ceiling and the tops make a ragged, uneven canopy instead of a flat line.
                 {
+                    // Height scales with the water depth, so toward the shore (shallower) the forest gets
+                    // shorter and its tops follow the slope of the seabed instead of a flat line.
                     Rng hr(seed ^ 0x6B1Du);
-                    float room = fminf(maxH, SEAWEED_TOP - h);            // as tall as it could possibly get
+                    float depth = -h;
                     float stand = Fbm2(x * 0.012f + 31.0f, z * 0.012f - 17.0f, 3);
-                    float f = 0.10f + 1.05f * stand + hr.r(-0.22f, 0.22f);
-                    f = Clamp(f, 0.22f, 1.0f) * (hr.f() < 0.15f ? hr.r(0.35f, 0.7f) : 1.0f);   // and some youngsters
-                    maxH = room * f;
+                    float f = 0.25f + 0.75f * stand + hr.r(-0.2f, 0.2f);          // fraction of the water column
+                    f = Clamp(f, 0.25f, 0.88f) * (hr.f() < 0.2f ? hr.r(0.35f, 0.7f) : 1.0f);   // and some youngsters
+                    maxH = fminf(maxH, depth * f);
                 }
                 Rng ir(seed);
                 AddKelp(mb, ir, { x, h - 0.05f, z }, maxH, !far ? 0 : minSize > 0.0f ? 2 : 1);   // (capped at 25 m down inside)
@@ -3591,9 +3595,14 @@ static void FillSeabedChunk(MeshBuilder& mb, int loc, const GroundSampler& gs, i
         else     AddSargassum(mb, ir, base, height);
     }
 }
+// Detail level each reef chunk was built at (0 = full, 1 = lighter), kept here so OceanHeader.h didn't need to change
+static long long CellKey(int x, int z);
+static std::unordered_map<long long, int> g_chunkLevel;
+static int ChunkLevel(const CoralChunk& c) { auto it = g_chunkLevel.find(CellKey(c.cx, c.cz)); return it == g_chunkLevel.end() ? 0 : it->second; }
 static CoralChunk BuildSeabedChunk(int loc, const GroundSampler& gs, int cx, int cz, int level = 0) {
     CoralChunk ch = {};
-    ch.cx = cx; ch.cz = cz; ch.level = level;
+    ch.cx = cx; ch.cz = cz;
+    g_chunkLevel[CellKey(cx, cz)] = level;
     MeshBuilder mb;
     g_coralDetScale = level == 0 ? 1.0f : 0.45f;     // (the same corals in the same places either way, just fewer tips and tentacles)
     FillSeabedChunk(mb, loc, gs, cx, cz, false, 0.0f, &ch.obs);
@@ -3621,8 +3630,8 @@ static void UpdateCoralChunks(World& w, int maxBuild) {
         int rebuilt = 0;
         for (CoralChunk& c : w.chunks) {
             int cheb = std::max(abs(c.cx - ccx), abs(c.cz - ccz));
-            int want = cheb <= 1 ? 0 : cheb >= 3 ? 1 : c.level;
-            if (want != c.level && rebuilt < maxBuild) {
+            int have = ChunkLevel(c), want = cheb <= 1 ? 0 : cheb >= 3 ? 1 : have;
+            if (want != have && rebuilt < maxBuild) {
                 if (c.mesh.vertexCount > 0) UnloadMesh(c.mesh);
                 c = BuildSeabedChunk(w.loc, w.ground, c.cx, c.cz, want);
                 rebuilt++;
