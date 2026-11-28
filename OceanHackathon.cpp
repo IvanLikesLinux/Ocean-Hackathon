@@ -18,7 +18,18 @@
 //   g++ -std=c++17 -O2 OceanHackathon.cpp -o Trajectory $(pkg-config --cflags --libs raylib)
 // macOS: built as a double-clickable app on GitHub by .github/workflows/build-macos.yml
 
-enum Screen { SCREEN_START, SCREEN_LOCATIONS, SCREEN_LOADING, SCREEN_OCEAN };
+enum Screen { SCREEN_START, SCREEN_LOCATIONS, SCREEN_CREDITS, SCREEN_LOADING, SCREEN_OCEAN };
+
+// =====================================================================
+//  CREDITS  (opened from the "Credits" circle on the location screen)
+//  Put the names in here. Add or remove lines freely: { "Role", "Name" },
+// =====================================================================
+static const char* CREDITS[][2] = {
+    { "Coder",           "[insert name]" },
+    { "Visual Designer", "[insert name]" },
+    // { "Built with help from", "Claude (Anthropic)" },   // uncomment if you want to credit AI help
+};
+static const int CREDIT_COUNT = sizeof(CREDITS) / sizeof(CREDITS[0]);
 
 // =====================================================================
 //  2D UI HELPERS (unchanged)
@@ -85,8 +96,9 @@ Rectangle CoverSource(Texture2D tex, int sw, int sh, float focusY) {
 //  measured from there (+ = to your left), so the sun is in its true compass direction.
 //    Great Barrier Reef  Davies Reef, off Townsville (18.8 S)  UTC+10  sun 88.3 deg up, compass 220 deg (SW)  facing N
 //    Monterey Canyon     middle of Monterey Bay (36.8 N)       UTC-8   sun 33.0 deg up, compass 182 deg (S)   facing W, out to sea
-//    Arctic              Disko Bay, Greenland (69.2 N)         UTC-2   sun  0.2 deg up, compass 164 deg (SSE) facing S
-//                        (the sun only just clears the horizon at noon this late in the year)
+//    Fram Strait         HAUSGARTEN station HG-IV (79.07 N, 4.10 E), the deep gateway between Greenland and Svalbard
+//                        UTC+1 (Svalbard time)   sun 9.1 deg BELOW the horizon at noon, compass 173 deg (S)   facing W
+//                        (polar night: in late November the sun never rises this far north, noon is only a blue twilight)
 // =====================================================================
 struct OceanEnv {
     const char* name;
@@ -130,18 +142,42 @@ static const OceanEnv ENVS[3] = {
         0.70f, 1.40f, -15.0f, 0.50f, 22.0f,
         0, 70, { 170, 235, 165, 255 }
     },
-    {   // ---- Arctic: ~1,250 m deep basin, low polar sun, sea ice and icebergs ----
-        "Arctic Bottom",
-        16.5f, 0.2f,                        // 12:00: sitting on the horizon, south-south-east
-        { 1.00f, 0.78f, 0.55f }, { 0.30f, 0.45f, 0.68f }, { 0.86f, 0.80f, 0.78f },
-        0.25f, 0.00011f,
-        { 0.01f, 0.11f, 0.17f }, { 0.03f, 0.16f, 0.23f },
-        2200.0f, { 3.2f, 1.0f, 0.75f },
-        0.25f, 0.75f, 40.0f, 0.05f, 0.0f,
-        1, 1400, { 220, 240, 255, 255 }
+    {   // ---- Fram Strait: the deep Arctic gateway, at the HAUSGARTEN observatory (seafloor ~2,460 m) ----
+        // Measured here: the HG-IV lander sits at 2,452 m and the HG-IV moorings at ~2,480 m (AWI). Open water over
+        // the warm West Spitsbergen Current, with the sea-ice edge of the East Greenland Current off to the west.
+        "Fram Strait",
+        97.1f, -9.1f,                       // 12:00: below the horizon, due south (polar night)
+        { 1.00f, 0.80f, 0.60f }, { 0.20f, 0.30f, 0.52f }, { 0.55f, 0.62f, 0.75f },
+        0.55f, 0.00016f,                    // a cloudy winter sky, a bit of sea smoke
+        { 0.02f, 0.12f, 0.18f }, { 0.04f, 0.18f, 0.26f },
+        2600.0f, { 3.2f, 1.0f, 0.75f },     // clear Atlantic Water (exaggerated so the deep floor stays visible)
+        0.75f, 1.30f, 200.0f, 0.35f, 14.0f, // a rough winter sea: swell from the south-west, whitecaps
+        1, 1400, { 220, 240, 255, 255 }     // falling snow; marine snow in the water
     },
 };
 
+static const float AIR_TEMP[3]   = { 29.0f, 16.0f, -6.7f };    // °C, typical late-November air (Fram Strait: Ny-Ålesund's November normal)
+static const float FACING[3]     = { 0.0f, 270.0f, 270.0f };   // compass direction you face on arrival (0 = north). Fram Strait: west, toward the ice edge
+static const float START_HOUR[3] = { 12.0f, 12.0f, 12.0f };    // clock time when you arrive: noon everywhere
+// Where each place really is, for working out the sun's position at any time of day (on 22 November 2026)
+static const float SITE_LAT[3] = { -18.8f, 36.8f, 79.07f };       // degrees (+ = north). Fram Strait: HAUSGARTEN HG-IV
+static const float SITE_LON[3] = { 147.65f, -121.95f, 4.10f };    // degrees (+ = east)
+static const float SITE_TZ[3]  = { 10.0f, -8.0f, 1.0f };          // hours from UTC
+static const int   DAY_OF_YEAR = 326;                             // 22 November
+// The sun's height above the horizon and compass direction (0 = north, 90 = east) at a local clock time.
+// NOAA's solar-position approximation, plus the bending of light near the horizon.
+static void SolarPosition(int loc, float localHours, float& elevationDeg, float& compassDeg) {
+    float g = 2.0f * PI / 365.0f * (DAY_OF_YEAR - 1 + (localHours - 12.0f) / 24.0f);
+    float eqTime = 229.18f * (0.000075f + 0.001868f * cosf(g) - 0.032077f * sinf(g) - 0.014615f * cosf(2 * g) - 0.040849f * sinf(2 * g));
+    float decl = 0.006918f - 0.399912f * cosf(g) + 0.070257f * sinf(g) - 0.006758f * cosf(2 * g) + 0.000907f * sinf(2 * g)
+               - 0.002697f * cosf(3 * g) + 0.00148f * sinf(3 * g);
+    float solarMinutes = localHours * 60.0f + eqTime + 4.0f * SITE_LON[loc] - 60.0f * SITE_TZ[loc];
+    float H = (solarMinutes / 4.0f - 180.0f) * DEG2RAD, lat = SITE_LAT[loc] * DEG2RAD;
+    float el = asinf(sinf(lat) * sinf(decl) + cosf(lat) * cosf(decl) * cosf(H)) * RAD2DEG;
+    if (el > -2.0f) el += (1.02f / tanf((el + 10.3f / (el + 5.11f)) * DEG2RAD)) / 60.0f;   // refraction lifts it slightly
+    elevationDeg = el;
+    compassDeg = fmodf(atan2f(sinf(H), cosf(H) * sinf(lat) - tanf(decl) * cosf(lat)) * RAD2DEG + 180.0f + 360.0f, 360.0f);
+}
 static Vector3 SunDirection(const OceanEnv& e) {
     float az = e.sunAzimuth * DEG2RAD, el = e.sunElevation * DEG2RAD;
     return { cosf(el) * sinf(az), sinf(el), cosf(el) * cosf(az) };
@@ -286,33 +322,22 @@ static float MontereyHeight(float x, float z) {
     return shelf - canyon + bumps;
 }
 
-static float ArcticHeight(float x, float z) {
-    float seabed = -1150.0f + (Fbm2(x * 0.0007f, z * 0.0007f, 5) - 0.5f) * 300.0f;
-    float wig    = (Fbm2(z * 0.0009f + 3.0f, x * 0.0009f, 4) - 0.5f) * 900.0f;
-    float inland = x - 2900.0f + wig;   // a mountainous, glaciated coast on your left
-    float h;
-
-    if (inland > 0.0f) {
-        float rise   = powf(SmoothStepF(0.0f, 2600.0f, inland), 0.7f);
-        float ridges = 0.45f + 0.8f * Ridged2(x * 0.0014f, z * 0.0014f, 5);
-        h = 25.0f * SmoothStepF(0.0f, 80.0f, inland) + 1050.0f * rise * ridges;
-        // fjords cut into the mountains
-        float v = fabsf(sinf(z * 0.0018f + Fbm2(x * 0.0012f, 7.0f, 3) * 4.0f));
-        h -= (1.0f - SmoothStepF(0.0f, 0.25f, v)) * 700.0f * SmoothStepF(0.0f, 400.0f, inland);
-    } else {
-        float off = -inland;
-        h = Lerp(0.0f, seabed, powf(SmoothStepF(0.0f, 2400.0f, off), 0.8f));
-    }
-
-    // A distant snowy island on your right
-    float dx = x + 4200.0f, dz = z - 2600.0f;
-    float d  = sqrtf(dx * dx + dz * dz) / 1300.0f * (1.0f + (Fbm2(x * 0.002f, z * 0.002f, 3) - 0.5f) * 0.5f);
-    float isl = 650.0f * (1.0f - d * d) * (d < 1.0f ? 0.5f + 0.8f * Ridged2(x * 0.002f + 40.0f, z * 0.002f, 5) : 1.0f);
-    return fmaxf(h, isl);
+// Fram Strait around HAUSGARTEN station HG-IV: no land for ~100 km. The seafloor is the lower continental slope of
+// Svalbard, ~2,460 m deep where you arrive, getting deeper toward the west (+Z, the way you face), toward the
+// Molloy Hole (5,550 m, the deepest point of the Arctic Ocean, about 25 km further west). Gentle mud slopes, low
+// sediment waves and shallow gullies; the stones lying around were dropped by melting icebergs (dropstones).
+static float FramHeight(float x, float z) {
+    float slope = -2460.0f - z * 0.035f;                                                // ~35 m deeper per km westward
+    float swell = (Fbm2(x * 0.00045f + 3.0f, z * 0.00045f - 1.0f, 4) - 0.5f) * 140.0f;   // broad rises and hollows
+    float waves = 3.0f * sinf((x * 0.8f + z * 0.6f) * 0.0045f + Fbm2(x * 0.001f, z * 0.001f, 2) * 4.0f);   // sediment waves
+    float g = fabsf(sinf(x * 0.0011f + Fbm2(x * 0.0006f, z * 0.0006f + 9.0f, 3) * 5.0f));
+    float gully = -55.0f * (1.0f - SmoothStepF(0.0f, 0.22f, g)) * SmoothStepF(-3000.0f, 3000.0f, z + 1500.0f);   // gullies running downslope
+    float fine = (Fbm2(x * 0.03f, z * 0.03f, 3) - 0.5f) * 1.2f;                          // small lumps and mounds in the mud
+    return slope + swell + waves + gully + fine;
 }
 
 static float LocationHeight(int loc, float x, float z) {
-    float h = (loc == 0) ? ReefHeight(x, z) : (loc == 1) ? MontereyHeight(x, z) : ArcticHeight(x, z);
+    float h = (loc == 0) ? ReefHeight(x, z) : (loc == 1) ? MontereyHeight(x, z) : FramHeight(x, z);
     // sink everything into the sea near the edge of the terrain so there is no hard cut-off
     float edge = SmoothStepF(0.78f * TERRAIN_R, 0.97f * TERRAIN_R, fmaxf(fabsf(x), fabsf(z)));
     return Lerp(h, fminf(h, -150.0f), edge);
@@ -382,14 +407,10 @@ static Color TerrainColor(int loc, float x, float z, float h, float ny) {
             Vector3 land   = Mix3(grass, forest, SmoothStepF(0.5f, 0.65f, n2 + h * 0.0002f));
             c = Mix3({ 0.47f, 0.42f, 0.36f }, land, SmoothStepF(0.55f, 0.8f, ny));
         }
-    } else {   // Arctic
-        if (h < -0.4f) {
-            c = Mix3({ 0.33f, 0.34f, 0.36f }, { 0.24f, 0.25f, 0.27f }, n);
-        } else {
-            Vector3 rock = Mix3({ 0.28f, 0.27f, 0.28f }, { 0.38f, 0.36f, 0.35f }, n);
-            float snow = SmoothStepF(0.6f, 0.78f, ny) * SmoothStepF(10.0f, 60.0f, h);
-            c = Mix3(rock, { 0.93f, 0.95f, 0.99f }, snow);
-        }
+    } else {   // Fram Strait: fine olive-grey mud, darker in the gullies, with paler patches of fresh phytodetritus
+        c = Mix3({ 0.46f, 0.43f, 0.36f }, { 0.38f, 0.36f, 0.31f }, n);
+        c = Mix3(c, { 0.30f, 0.29f, 0.27f }, SmoothStepF(0.97f, 0.90f, ny));
+        c = Mix3(c, { 0.55f, 0.53f, 0.44f }, SmoothStepF(0.62f, 0.75f, n2) * 0.5f);
     }
     return ToColor(c);
 }
@@ -447,6 +468,8 @@ uniform float fogDensity;
 uniform vec3  waterDeep;
 uniform vec3  absorb;      // per-channel light loss per metre of water
 uniform float camUnder;    // 1 when the camera is below the water surface
+uniform float daylight;    // 1 = day, 0 = night (from the time of day)
+uniform float aurora;      // northern lights (Fram Strait in the polar night)
 uniform float pollution;   // 0 in 1950 .. 1 in 2100: colour drains out, the water turns murky
 uniform float bleachable;  // 1 = this can bleach and grey (corals, seabed, land); 0 = keeps its colours (fish, plastic)
 uniform float darkness;    // 0..0.85: how much darker everything gets the deeper you are (your lamp isn't dimmed)
@@ -483,13 +506,25 @@ vec3 skyBase(vec3 dir) {
 }
 vec3 skyColor(vec3 dir, bool sunDisk) {
     vec3 col = skyBase(dir);
+    if (aurora > 0.0 && dir.y > 0.0) {         // northern lights: slow green curtains with fine vertical rays (behind the clouds)
+        vec2 p = dir.xz / (dir.y + 0.25);
+        for (int k = 0; k < 2; k++) {
+            float fk = float(k);
+            float band = p.x * 0.45 + 0.7 * sin(p.y * (0.55 + 0.2 * fk) + time * 0.04 + fk * 2.0) + 0.25 * vnoise(p * 0.8 + time * 0.02);
+            float curtain = exp(-pow((band - 0.35 + fk * 1.1) * 5.0, 2.0));
+            float r = vnoise(vec2(p.y * 9.0 + band * 3.0 + time * 0.25, fk * 5.0 + time * 0.05));
+            float rays = 0.25 + 0.75 * r * r;
+            float g = curtain * rays * smoothstep(0.03, 0.3, dir.y) * (1.0 - smoothstep(0.55, 0.95, dir.y)) * (1.0 - 0.4 * fk);
+            col += (vec3(0.10, 0.85, 0.40) * g + vec3(0.45, 0.12, 0.45) * g * g * 0.3) * 0.38 * aurora;
+        }
+    }
     if (dir.y > 0.0 && cloudCover > 0.0) {
         vec2 uv = dir.xz / (dir.y + 0.1) * 1.4 + vec2(time*0.006, time*0.003);
         float n = fbm(uv);
         float th = 0.72 - cloudCover*0.35;
         float c = smoothstep(th, th + 0.18, n) * smoothstep(0.0, 0.12, dir.y);
         float sd = max(dot(dir, sunDir), 0.0);
-        vec3 cloudCol = mix(vec3(1.0), sunColor, 0.3) * (0.82 + 0.25*pow(sd, 4.0)) - 0.12*vec3(n);
+        vec3 cloudCol = (mix(vec3(1.0), sunColor, 0.3) * (0.82 + 0.25*pow(sd, 4.0)) - 0.12*vec3(n)) * mix(0.05, 1.0, daylight);   // dark at night
         col = mix(col, cloudCol, c*0.9);
     }
     if (sunDisk) col += sunColor * smoothstep(0.99955, 0.99975, dot(dir, sunDir)) * 6.0;
@@ -510,7 +545,7 @@ vec3 waterScatter(vec3 viewDir) {
     vec3 c = waterDeep * (0.45 + 1.1*up*up) * exp(-absorb * max(-camPos.y, 0.0) * 0.6) * (1.0 - darkness);
     if (lampOn > 0.0) {                    // your flashlight lights up the water itself: a glowing cone where you look
         float k = dot(viewDir, lampDir);
-        c += vec3(0.55, 0.68, 0.80) * lampOn * (smoothstep(0.55, 0.99, k) * 0.08 + smoothstep(0.90, 1.0, k) * 0.06);
+        c += vec3(0.55, 0.68, 0.80) * lampOn * (smoothstep(0.5, 0.99, k) * 0.14 + smoothstep(0.90, 1.0, k) * 0.12);
     }
     return c;
 }
@@ -588,7 +623,16 @@ void main() {
     // Under water you never see the sky directly - only water. Without this, a thin bright line of sky
     // showed at the far horizon, in the gap between the edge of the water surface and the fogged seabed.
     if (camUnder > 0.5) { finalColor = vec4(waterScatter(d), 1.0); return; }
-    finalColor = vec4(skyColor(d, true), 1.0);
+    vec3 col = skyColor(d, true);
+    if (daylight < 0.6 && d.y > 0.0) {         // stars come out as it gets dark
+        vec2 q = d.xz / (d.y + 1.0) * 420.0;
+        vec2 cell = floor(q);
+        float h = hash12(cell);
+        float star = step(0.9965, h) * smoothstep(0.5, 0.0, length(fract(q) - 0.5)) * (0.5 + 0.5 * hash12(cell + 7.1));
+        star *= 0.75 + 0.25 * sin(time * (1.0 + 3.0 * h) + h * 50.0);        // twinkle
+        col += vec3(0.9, 0.93, 1.0) * star * (1.0 - daylight / 0.6) * smoothstep(0.0, 0.15, d.y) * (1.0 - cloudCover * 0.6);
+    }
+    finalColor = vec4(col, 1.0);
 }
 )";
 
@@ -700,7 +744,7 @@ void main() {
         float c = caustics(vPos.xz * 0.35) * exp(-depth * 0.05) * (1.0 - smoothstep(60.0, 300.0, dist))
                 * (0.35 + 0.65*max(N.y, 0.0));
         vec3 light = (sunColor * ndl * (0.75 + 0.5*c) + ambient) * down
-                   + vec3(0.5, 1.0, 1.0) * c * 1.4 * exp(-depth * 0.04)
+                   + vec3(0.5, 1.0, 1.0) * c * 1.4 * exp(-depth * 0.04) * daylight
                    + waterDeep * 0.3;
         col = base * light;
     } else {
@@ -712,16 +756,16 @@ void main() {
     if (lampOn > 0.0 && camUnder > 0.5) {      // ...except what your flashlight hits: a wide beam with a bright hot spot
         vec3 Ld = toFrag / max(dist, 0.001);
         float k = dot(Ld, lampDir);
-        float beam = smoothstep(0.70, 0.96, k) + 0.3 * smoothstep(0.95, 1.0, k);
-        float att = exp(-dist * 0.008) / (1.0 + dist * dist * 0.00015);            // reaches a long way
-        float facing = 0.35 + 0.65 * max(dot(N, -Ld), 0.0);
-        col += base * vec3(1.0, 0.96, 0.88) * lampOn * (beam + 0.2) * att * facing;
-        inBeam = lampOn * smoothstep(0.70, 0.96, k);
+        float beam = smoothstep(0.62, 0.95, k) + 0.5 * smoothstep(0.94, 1.0, k);
+        float att = exp(-dist * 0.004) / (1.0 + dist * dist * 0.00004);            // reaches well over 100 m
+        float facing = 0.4 + 0.6 * max(dot(N, -Ld), 0.0);
+        col += base * vec3(1.0, 0.96, 0.88) * lampOn * (beam * 2.4 + 0.35) * att * facing;
+        inBeam = lampOn * smoothstep(0.62, 0.95, k);
     }
 
     float frac = underFrac(vPos.y);
     if (frac > 0.0) {                          // things in the beam keep their true colours and show from further away
-        vec3 T = exp(-mix(absorb, vec3(absorb.g), 0.7 * inBeam) * dist * frac * (1.0 - 0.65 * inBeam));
+        vec3 T = exp(-mix(absorb, vec3(absorb.g), 0.8 * inBeam) * dist * frac * (1.0 - 0.85 * inBeam));
         col = col * T + waterScatter(toFrag / max(dist, 0.001)) * (1.0 - T);
     }
     if (camUnder < 0.5) { float f; col = applyFog(col, vPos, f); }
@@ -876,7 +920,7 @@ void main() {
         float slick = smoothstep(0.56, 0.74, fbm(vXZ * 0.010 + vec2(time * 0.004, 0.0))) * smoothstep(0.25, 0.9, pollution)
                     * (1.0 - smoothstep(300.0, 2500.0, dist));
         vec3 rainbow = 0.5 + 0.5 * cos(6.2831 * (vec3(0.0, 0.33, 0.67) + fbm(vXZ * 0.07) * 2.5 + dot(N, V) * 1.5));
-        col = mix(col, col * 0.45 + rainbow * 0.22, slick * 0.75);
+        col = mix(col, col * 0.8 + rainbow * 0.06, slick * 0.45);   // a faint sheen, not a rainbow
     }
     vec3 foamCol = mix(vec3(0.94, 0.97, 0.98), vec3(0.66, 0.60, 0.50), pollution * 0.8);   // foam turns into brown scum
     col = mix(col, foamCol * (0.75 + 0.25*max(dot(N, sunDir), 0.0)), foam);
@@ -1585,32 +1629,153 @@ static void AddFern(MeshBuilder& mb, Rng& rng, Vector3 base, float L) {
     }
 }
 
-// ---------------- ICE (Arctic) ----------------
-static Mesh BuildIceberg(float radius, float above, float seed) {
-    const int RINGS = 9, SLICES = 14;
-    std::vector<Vector3> g((RINGS + 1) * SLICES);
-    for (int r = 0; r <= RINGS; r++)
-        for (int s = 0; s < SLICES; s++) {
-            float th = PI * r / RINGS, ph = 2.0f * PI * s / SLICES;
-            Vector3 d = { sinf(th) * cosf(ph), cosf(th), sinf(th) * sinf(ph) };
-            float bump = 0.75f + 0.5f * Fbm2(d.x * 1.7f + seed, d.z * 1.7f + d.y * 1.3f + seed * 0.37f, 3);
-            Vector3 p = Vector3Scale(d, bump);
-            if (p.y > 0.0f) { if (p.y > 0.55f) p.y = 0.55f + (p.y - 0.55f) * 0.2f; p.y *= above / 0.6f; }
-            else            { p.y *= above * 2.5f; }
-            p.x *= radius; p.z *= radius;
-            g[r * SLICES + s] = p;
+// ---------------- ICE (Fram Strait) ----------------
+// An iceberg's shape, kept for collisions: radius around it (A directions) at each height level
+struct BergShape {
+    Vector3 pos;
+    static const int A = 48;
+    std::vector<float> levelY;          // heights of the levels, top (cliff rim) to bottom
+    std::vector<float> R;               // levelY.size() * A radii
+    float top = 0;                      // highest point
+    float radiusAt(float y, float ang) const {   // 0 when y is above / below the berg
+        if (levelY.empty() || y > levelY.front() + 0.5f || y < levelY.back()) return 0.0f;
+        int l = 0;
+        while (l + 1 < (int)levelY.size() - 1 && y < levelY[l + 1]) l++;
+        float t = Clamp((levelY[l] - y) / fmaxf(levelY[l] - levelY[l + 1], 0.001f), 0.0f, 1.0f);
+        float fa = ang / (2.0f * PI) * A; fa -= floorf(fa / A) * A;
+        int a0 = (int)fa % A, a1 = (a0 + 1) % A; float u = fa - floorf(fa);
+        float r0 = Lerp(R[l * A + a0], R[l * A + a1], u), r1 = Lerp(R[(l + 1) * A + a0], R[(l + 1) * A + a1], u);
+        return Lerp(r0, r1, t);
+    }
+};
+enum BergType { BERG_TABULAR, BERG_DOME, BERG_PINNACLE, BERG_BLOCKY };
+// Builds a realistic iceberg: a snowy top (flat table, dome, or jagged spires), sheer striped cliffs with a
+// wave-cut notch at the waterline, and a much bigger body under the water glowing turquoise.
+static Mesh BuildIceberg(BergShape& sh, int type, float R0, float seed) {
+    Rng rng((uint32_t)(seed * 1000.0f) + 17u);
+    const int A = BergShape::A;
+    float elong = type == BERG_TABULAR ? rng.r(1.3f, 1.7f) : rng.r(1.0f, 1.3f), rot = rng.r(0, 2 * PI);
+    auto foot = [&](float a) {                       // waterline outline: lumpy, a bit elongated
+        float ca = cosf(a - rot), sa = sinf(a - rot);
+        float e = 1.0f / sqrtf(ca * ca / (elong * elong) + sa * sa);           // ellipse radius (major axis = elong)
+        float n = Fbm2(cosf(a) * 1.8f + seed, sinf(a) * 1.8f - seed * 0.7f, 4);
+        float bays = type == BERG_TABULAR ? 0.18f : 0.35f;
+        return R0 * e / sqrtf(elong) * (1.0f - bays * 0.5f + bays * n);
+    };
+    float Hs = type == BERG_TABULAR ? R0 * rng.r(0.28f, 0.4f) : type == BERG_DOME ? R0 * rng.r(0.45f, 0.6f)
+             : type == BERG_PINNACLE ? R0 * rng.r(0.9f, 1.2f) : R0 * rng.r(0.45f, 0.6f);
+    float rim = type == BERG_TABULAR ? Hs : type == BERG_BLOCKY ? Hs * 0.8f : Hs * rng.r(0.25f, 0.4f);   // cliff height
+    float D = Hs * (type == BERG_PINNACLE ? 2.2f : 3.6f);                                              // draft below the water
+    // levels: cliff rim down to the water (with a notch the waves cut), then the underwater body
+    // cliff levels every ~3.5 m (so the layers in the ice read as horizontal bands), then the waterline and below
+    std::vector<float> ly, widen;
+    int nCliff = std::max(3, (int)(rim / 3.5f));
+    for (int k = 0; k < nCliff; k++) { ly.push_back(Lerp(rim, 2.5f, (float)k / nCliff)); widen.push_back(1.0f); }
+    const float lowY[] = { 2.5f, 0.8f, -1.2f, -3.5f, -D * 0.08f, -D * 0.2f, -D * 0.38f, -D * 0.58f, -D * 0.76f, -D * 0.9f, -D };
+    const float lowW[] = { 1.0f, 0.96f, 0.92f, 1.0f, 1.1f, 1.2f, 1.22f, 1.1f, 0.85f, 0.5f, 0.12f };
+    for (int k = 0; k < 11; k++) { ly.push_back(lowY[k]); widen.push_back(lowW[k]); }
+    const int L = (int)ly.size(), CL = nCliff;      // levels [0, CL) are the cliffs above the water
+    sh.levelY = ly; sh.R.assign(L * A, 0.0f);
+    std::vector<Vector3> ring(L * A);
+    for (int l = 0; l < L; l++)
+        for (int i = 0; i < A; i++) {
+            float a = 2.0f * PI * i / A;
+            float groove = 1.0f + 0.035f * (Hash2i(i, (int)seed + 5) - 0.5f) * 2.0f;          // vertical grooves down the cliffs
+            float ledge = l < CL ? 1.0f + 0.03f * (Noise2(l * 0.45f + seed, i * 0.3f) - 0.5f) * 2.0f : 1.0f;
+            float jag = l < CL + 4 ? groove * ledge
+                       : 1.0f + 0.22f * (Fbm2(cosf(a) * 2.5f + l * 0.7f, sinf(a) * 2.5f + seed, 3) - 0.5f) * 2.0f;
+            float r = foot(a) * widen[l] * jag;
+            float y = ly[l] + (l > CL + 4 ? (rng.f() - 0.5f) * D * 0.05f : 0.0f);
+            if (l == 0 && type != BERG_TABULAR) y = rim * (0.8f + 0.4f * Fbm2(cosf(a) * 3.0f + seed, sinf(a) * 3.0f, 2));   // uneven rim
+            ring[l * A + i] = { cosf(a) * r, y, sinf(a) * r };
+            sh.R[l * A + i] = r;
         }
+    // ---- the top: a height field inside the rim ----
+    std::vector<Vector3> peaks;
+    int np = type == BERG_PINNACLE ? rng.i(2, 4) : type == BERG_DOME ? 1 : type == BERG_BLOCKY ? 1 : 0;
+    for (int k = 0; k < np; k++) {
+        float a = rng.r(0, 2 * PI), d = rng.r(0.0f, 0.45f) * (k == 0 ? 0.5f : 1.0f);
+        peaks.push_back({ cosf(a) * d, k == 0 ? Hs : Hs * rng.r(0.5f, 0.85f), sinf(a) * d });
+    }
+    auto topH = [&](float rho, float a, float rimY) {
+        Vector2 q = { cosf(a) * rho, sinf(a) * rho };
+        float h = rimY;
+        if (type == BERG_TABULAR) h = rimY + 1.2f * Fbm2(q.x * 4.0f + seed, q.y * 4.0f, 3) * (1.0f - rho);       // flat, with snowdrifts
+        else if (type == BERG_DOME) h = Lerp(rimY, Hs, powf(Clamp(1.0f - rho * rho, 0.0f, 1.0f), 0.6f)) + 2.0f * Fbm2(q.x * 3.0f + seed, q.y * 3.0f, 3);
+        else if (type == BERG_BLOCKY) h = rimY + (Hs - rimY) * Clamp(0.5f + q.x * 0.6f + q.y * 0.3f, 0.0f, 1.0f) * (1.0f - rho * 0.3f);   // tilted slab
+        else {                                                                     // pinnacles: sharp spires and ridges
+            for (const Vector3& pk : peaks) {
+                float d = sqrtf((q.x - pk.x) * (q.x - pk.x) + (q.y - pk.z) * (q.y - pk.z));
+                h = fmaxf(h, rimY + (pk.y - rimY) * powf(Clamp(1.0f - d / 0.55f, 0.0f, 1.0f), 1.4f));
+            }
+            h += R0 * 0.08f * Ridged2(q.x * 3.0f + seed, q.y * 3.0f, 3) * (1.0f - rho);
+        }
+        return h;
+    };
+    const int RT = 10;
+    std::vector<Vector3> topv((RT + 1) * A);
+    for (int k = 0; k <= RT; k++)
+        for (int i = 0; i < A; i++) {
+            float a = 2.0f * PI * i / A, rho = (float)k / RT;
+            Vector3 rimP = ring[i];
+            topv[k * A + i] = { rimP.x * rho, k == RT ? rimP.y : topH(rho, a, rimP.y), rimP.z * rho };
+        }
+    float top = 0; for (auto& v : topv) top = fmaxf(top, v.y);
+    sh.top = top;
+    // ---- colours ----
     MeshBuilder mb;
-    Vector3 inside = { 0, 0, 0 };
-    for (int r = 0; r < RINGS; r++)
-        for (int s = 0; s < SLICES; s++) {
-            int s1 = (s + 1) % SLICES;
-            Vector3 a = g[r * SLICES + s], b = g[r * SLICES + s1], c = g[(r + 1) * SLICES + s], d = g[(r + 1) * SLICES + s1];
-            float shade = 0.92f + 0.08f * Noise2(r * 3.1f + seed, s * 1.7f);
-            Color ice = ToColor({ 0.93f * shade, 0.97f * shade, 1.0f });
-            mb.triIn(a, c, b, ice, inside);
-            mb.triIn(b, c, d, ice, inside);
+    Vector3 quadCtr = {}; bool useQuad = false;
+    auto shade = [&](Vector3 a, Vector3 b, Vector3 c, int col) {
+        Vector3 n = Vector3Normalize(Vector3CrossProduct(Vector3Subtract(b, a), Vector3Subtract(c, a)));
+        Vector3 ctr = useQuad ? quadCtr : Vector3Scale(Vector3Add(Vector3Add(a, b), c), 1.0f / 3.0f);
+        float h = Hash2i(col * 7 + (int)(ctr.y * 3.0f), (int)(seed * 10.0f)), y = ctr.y;
+        Vector3 cc;
+        if (y < -2.0f) {                              // under water: glowing turquoise, deeper blue further down
+            float t = Clamp(-y / (D * 0.6f), 0.0f, 1.0f);
+            cc = Vector3Lerp({ 0.50f, 0.88f, 0.94f }, { 0.14f, 0.45f, 0.68f }, t);
+            cc = Vector3Scale(cc, 0.9f + 0.15f * h);
+        } else if (y < 3.0f && fabsf(n.y) < 0.6f) {   // wave-washed waterline: smooth and blue-green
+            cc = Vector3Scale({ 0.60f, 0.88f, 0.93f }, 0.92f + 0.1f * h);
+        } else if (n.y > 0.55f) {                     // snow on top
+            cc = Vector3Scale({ 0.96f, 0.98f, 1.0f }, 0.95f + 0.05f * h);
+        } else {                                      // cliffs: white-blue with layers and the odd deep-blue streak of clear ice
+            float layer = Noise2(y * 0.35f + seed, 0.5f);                                // layers of old snow, in bands
+            cc = Vector3Lerp({ 0.86f, 0.93f, 0.98f }, { 0.68f, 0.84f, 0.95f }, layer * 0.7f);
+            if (Hash2i(col, 913 + (int)seed) < 0.08f) cc = { 0.45f, 0.72f, 0.90f };   // a vertical streak of clear blue ice
+            cc = Vector3Scale(cc, 0.93f + 0.08f * h);
         }
+        mb.tri(a, b, c, ToColor(cc), n);
+    };
+    Vector3 centre = { 0, (top - D) * 0.5f, 0 };
+    auto quad = [&](Vector3 a, Vector3 b, Vector3 c, Vector3 d, int col) {     // a-b on one row, c-d on the next
+        Vector3 out = Vector3Subtract(Vector3Scale(Vector3Add(Vector3Add(a, b), Vector3Add(c, d)), 0.25f), centre);
+        out.y *= 0.2f;
+        Vector3 n1 = Vector3CrossProduct(Vector3Subtract(b, a), Vector3Subtract(d, a));
+        quadCtr = Vector3Scale(Vector3Add(Vector3Add(a, b), Vector3Add(c, d)), 0.25f); useQuad = true;
+        if (Vector3DotProduct(n1, out) < 0) { shade(a, d, b, col); shade(a, c, d, col); }
+        else { shade(a, b, d, col); shade(a, d, c, col); }
+        useQuad = false;
+    };
+    for (int k = 0; k < RT; k++)                     // top
+        for (int i = 0; i < A; i++) {
+            int j = (i + 1) % A;
+            Vector3 p0 = topv[k * A + i], p1 = topv[k * A + j], p2 = topv[(k + 1) * A + i], p3 = topv[(k + 1) * A + j];
+            Vector3 n1 = Vector3CrossProduct(Vector3Subtract(p1, p0), Vector3Subtract(p3, p0));
+            if (n1.y < 0) { shade(p0, p3, p1, i); if (k > 0) shade(p0, p2, p3, i); else shade(p0, p2, p3, i); }
+            else { shade(p0, p1, p3, i); shade(p0, p3, p2, i); }
+        }
+    for (int l = 0; l + 1 < L; l++)                  // sides
+        for (int i = 0; i < A; i++) {
+            int j = (i + 1) % A;
+            quad(ring[l * A + i], ring[l * A + j], ring[(l + 1) * A + i], ring[(l + 1) * A + j], i);
+        }
+    Vector3 bottom = { 0, -D * 1.02f, 0 };            // close the bottom
+    for (int i = 0; i < A; i++) {
+        int j = (i + 1) % A;
+        Vector3 a = ring[(L - 1) * A + i], b = ring[(L - 1) * A + j];
+        Vector3 n = Vector3CrossProduct(Vector3Subtract(b, a), Vector3Subtract(bottom, a));
+        if (n.y > 0) shade(a, bottom, b, i); else shade(a, b, bottom, i);
+    }
     return mb.build();
 }
 static Mesh BuildFloe() {
@@ -1702,7 +1867,7 @@ struct FishSpecies {
     float speed;               // cruising speed, m/s
     float hMin, hMax;          // how high above the bottom it likes to swim, metres (or depth, see below)
     Vector3 c1, c2, c3;        // pattern colours (c3 = fins and tail)
-    int loc = 0;               // 0 = Great Barrier Reef, 1 = Monterey Canyon, 2 = Arctic
+    int loc = 0;               // 0 = Great Barrier Reef, 1 = Monterey Canyon, 2 = Fram Strait
     bool fromSurface = false;  // true: hMin/hMax are depths below the surface instead of heights above the bottom
 };
 static const FishSpecies FISH[] = {
@@ -1724,9 +1889,6 @@ static const FishSpecies FISH[] = {
     // ---- Sea monsters (real ones) ----
     // Monterey Canyon: giant squid, 9-12 m, hunting deep in the canyon (dive down to find them)
     { "Giant squid",             BODY_SQUID,   PAT_SHARK,     9.0f, 12.0f, 3,  1, 0.5f, 150.0f, 600.0f, { 0.72f, 0.20f, 0.14f }, { 0.95f, 0.55f, 0.40f }, { 0.55f, 0.12f, 0.10f }, 1, false },
-    // Arctic: Greenland sharks, 4.5-6.5 m, slow and can live for centuries; lion's mane jellyfish trailing metres of tentacles
-    { "Greenland shark",         BODY_SHARK,   PAT_SHARK,     4.5f,  6.5f, 3,  1, 0.35f, 40.0f, 350.0f, { 0.30f, 0.30f, 0.29f }, { 0.40f, 0.40f, 0.38f }, { 0.32f, 0.32f, 0.30f }, 2, true },
-    { "Lion's mane jellyfish",   BODY_JELLY,   PAT_SHARK,     6.0f,  9.0f, 4,  1, 0.15f, 4.0f,  30.0f, { 0.92f, 0.45f, 0.15f }, { 1.00f, 0.75f, 0.35f }, { 0.95f, 0.70f, 0.45f }, 2, true },
     // ---- Monterey Bay fish (depths are below the surface; the canyon floor is ~1,000 m down) ----
     { "Pacific sardine",         BODY_TORPEDO, PAT_GRADIENT,  0.18f, 0.24f, 4, 40, 1.0f,   3.0f,  30.0f, { 0.20f, 0.38f, 0.55f }, { 0.85f, 0.88f, 0.92f }, { 0.55f, 0.62f, 0.70f }, 1, true },
     { "Northern anchovy",        BODY_LONG,    PAT_GRADIENT,  0.12f, 0.16f, 3, 40, 0.9f,   5.0f,  40.0f, { 0.30f, 0.45f, 0.50f }, { 0.88f, 0.90f, 0.92f }, { 0.60f, 0.66f, 0.70f }, 1, true },
@@ -1738,21 +1900,24 @@ static const FishSpecies FISH[] = {
     { "Blue shark",              BODY_SHARK,   PAT_SHARK,     2.20f, 3.00f, 2,  1, 0.8f,   5.0f, 150.0f, { 0.15f, 0.32f, 0.72f }, { 0.92f, 0.92f, 0.95f }, { 0.20f, 0.35f, 0.70f }, 1, true },
     { "Humboldt squid",          BODY_SQUID,   PAT_SHARK,     1.20f, 1.50f, 2, 12, 1.0f, 150.0f, 400.0f, { 0.85f, 0.25f, 0.20f }, { 1.00f, 0.60f, 0.50f }, { 0.65f, 0.15f, 0.12f }, 1, true },
     { "Bluntnose sixgill shark", BODY_SHARK,   PAT_SHARK,     4.00f, 5.00f, 2,  1, 0.3f,   3.0f,  40.0f, { 0.32f, 0.28f, 0.24f }, { 0.50f, 0.46f, 0.40f }, { 0.30f, 0.26f, 0.22f }, 1, false },
-    // ---- Arctic (Disko Bay) fish ----
-    { "Polar cod",               BODY_TORPEDO, PAT_GRADIENT,  0.18f, 0.25f, 4, 35, 0.7f,   5.0f,  60.0f, { 0.45f, 0.42f, 0.35f }, { 0.85f, 0.85f, 0.82f }, { 0.55f, 0.52f, 0.45f }, 2, true },
-    { "Capelin",                 BODY_LONG,    PAT_GRADIENT,  0.14f, 0.20f, 3, 40, 0.8f,  10.0f,  80.0f, { 0.30f, 0.45f, 0.35f }, { 0.88f, 0.90f, 0.90f }, { 0.55f, 0.62f, 0.58f }, 2, true },
-    { "Atlantic cod",            BODY_TORPEDO, PAT_TROUT,     0.60f, 0.90f, 2,  8, 0.6f,  30.0f, 200.0f, { 0.55f, 0.50f, 0.35f }, { 0.35f, 0.30f, 0.20f }, { 0.50f, 0.46f, 0.32f }, 2, true },
-    { "Arctic char",             BODY_TORPEDO, PAT_TROUT,     0.45f, 0.60f, 2,  6, 0.8f,   3.0f,  30.0f, { 0.25f, 0.38f, 0.40f }, { 0.95f, 0.55f, 0.55f }, { 0.90f, 0.45f, 0.30f }, 2, true },
-    { "Lumpsucker",              BODY_SMALL,   PAT_GRADIENT,  0.30f, 0.40f, 3,  2, 0.3f,  10.0f,  40.0f, { 0.35f, 0.50f, 0.30f }, { 0.65f, 0.75f, 0.50f }, { 0.40f, 0.55f, 0.35f }, 2, true },
-    { "Snailfish",               BODY_LONG,    PAT_GRADIENT,  0.20f, 0.30f, 3,  5, 0.3f,   2.0f,  20.0f, { 0.95f, 0.70f, 0.75f }, { 1.00f, 0.85f, 0.88f }, { 0.95f, 0.75f, 0.80f }, 2, false },
+    // ---- Fram Strait (HAUSGARTEN, 79 N). Depths below the surface, except the bottom dwellers further down ----
+    // Greenland sharks patrol the deep slopes off Svalbard; polar cod live near the ice; glacier lanternfish, armhook
+    // squid and beaked redfish are the common mid-water animals in the Atlantic Water of the West Spitsbergen Current.
+    { "Greenland shark",         BODY_SHARK,   PAT_SHARK,     4.5f,  6.5f, 3,  1, 0.35f, 200.0f, 1500.0f, { 0.30f, 0.30f, 0.29f }, { 0.40f, 0.40f, 0.38f }, { 0.32f, 0.32f, 0.30f }, 2, true },
+    { "Polar cod",               BODY_TORPEDO, PAT_GRADIENT,  0.15f, 0.25f, 4, 35, 0.7f,   5.0f, 150.0f, { 0.45f, 0.42f, 0.35f }, { 0.85f, 0.85f, 0.82f }, { 0.55f, 0.52f, 0.45f }, 2, true },
+    { "Glacier lanternfish",     BODY_SMALL,   PAT_GRADIENT,  0.05f, 0.08f, 4, 40, 0.6f, 200.0f, 600.0f, { 0.12f, 0.14f, 0.18f }, { 0.75f, 0.78f, 0.82f }, { 0.20f, 0.22f, 0.26f }, 2, true },
+    { "Armhook squid",           BODY_SQUID,   PAT_SHARK,     0.20f, 0.35f, 3, 10, 0.9f, 100.0f, 500.0f, { 0.62f, 0.30f, 0.22f }, { 0.85f, 0.55f, 0.45f }, { 0.50f, 0.22f, 0.16f }, 2, true },
+    { "Beaked redfish",          BODY_SMALL,   PAT_GRADIENT,  0.30f, 0.45f, 2, 12, 0.5f, 300.0f, 700.0f, { 0.88f, 0.22f, 0.16f }, { 0.95f, 0.55f, 0.45f }, { 0.80f, 0.20f, 0.15f }, 2, true },
     // ---- Bottom dwellers (heights are above the seafloor) ----
     { "Pacific grenadier",       BODY_LONG,    PAT_GRADIENT,  0.60f, 0.90f, 3,  4, 0.3f,   0.5f,   4.0f, { 0.45f, 0.42f, 0.40f }, { 0.62f, 0.60f, 0.56f }, { 0.40f, 0.38f, 0.36f }, 1, false },
     { "Sablefish",               BODY_TORPEDO, PAT_GRADIENT,  0.60f, 0.90f, 2,  6, 0.6f,   1.0f,   8.0f, { 0.16f, 0.16f, 0.18f }, { 0.36f, 0.36f, 0.40f }, { 0.15f, 0.15f, 0.17f }, 1, false },
     { "Pacific hagfish",         BODY_LONG,    PAT_GRADIENT,  0.40f, 0.50f, 3,  3, 0.25f,  0.2f,   1.0f, { 0.72f, 0.52f, 0.52f }, { 0.85f, 0.68f, 0.66f }, { 0.70f, 0.50f, 0.50f }, 1, false },
     { "Vampire squid",           BODY_SQUID,   PAT_SHARK,     0.25f, 0.30f, 3,  1, 0.3f,  20.0f, 150.0f, { 0.35f, 0.08f, 0.10f }, { 0.55f, 0.15f, 0.18f }, { 0.20f, 0.04f, 0.06f }, 1, false },
-    { "Roughhead grenadier",     BODY_LONG,    PAT_GRADIENT,  0.60f, 0.80f, 3,  4, 0.3f,   0.5f,   5.0f, { 0.50f, 0.50f, 0.52f }, { 0.66f, 0.66f, 0.68f }, { 0.45f, 0.45f, 0.48f }, 2, false },
-    { "Greenland halibut",       BODY_TORPEDO, PAT_GRADIENT,  0.70f, 1.00f, 2,  3, 0.4f,   0.3f,   3.0f, { 0.28f, 0.24f, 0.20f }, { 0.40f, 0.36f, 0.32f }, { 0.26f, 0.22f, 0.18f }, 2, false },
-    { "Eelpout",                 BODY_LONG,    PAT_GRADIENT,  0.30f, 0.50f, 3,  4, 0.25f,  0.2f,   1.5f, { 0.58f, 0.44f, 0.34f }, { 0.75f, 0.62f, 0.52f }, { 0.55f, 0.42f, 0.32f }, 2, false },
+    // Fram Strait deep floor (~2,500 m): the fish caught and filmed at HAUSGARTEN
+    { "Glacial eelpout",         BODY_LONG,    PAT_GRADIENT,  0.40f, 0.70f, 3,  2, 0.25f,  0.2f,   2.0f, { 0.55f, 0.45f, 0.42f }, { 0.72f, 0.62f, 0.58f }, { 0.45f, 0.38f, 0.36f }, 2, false },
+    { "Scalebelly eelpout",      BODY_LONG,    PAT_GRADIENT,  0.20f, 0.30f, 3,  3, 0.25f,  0.2f,   1.5f, { 0.62f, 0.52f, 0.45f }, { 0.80f, 0.72f, 0.64f }, { 0.55f, 0.45f, 0.40f }, 2, false },
+    { "Black seasnail",          BODY_LONG,    PAT_GRADIENT,  0.15f, 0.25f, 3,  2, 0.2f,   0.5f,   6.0f, { 0.10f, 0.09f, 0.11f }, { 0.22f, 0.20f, 0.24f }, { 0.08f, 0.08f, 0.10f }, 2, false },
+    { "Silvery rockling",        BODY_LONG,    PAT_GRADIENT,  0.25f, 0.40f, 2,  2, 0.3f,   0.3f,   3.0f, { 0.60f, 0.38f, 0.32f }, { 0.82f, 0.70f, 0.62f }, { 0.52f, 0.32f, 0.28f }, 2, false },
 };
 static const int FISH_SPECIES = sizeof(FISH) / sizeof(FISH[0]);
 static const float FISH_SIZE_SCALE  = 2.5f;   // fish under 1.2 m are drawn this many times bigger (big animals stay life-size)
@@ -2055,7 +2220,7 @@ struct World {
     std::unordered_set<long long> tileKeys;
     Texture2D shoreTex = {};
     std::vector<Mesh> bergs;
-    std::vector<Vector3> bergPos;
+    std::vector<BergShape> bergShape;   // where each iceberg is and its outline (for bumping into it)
     Mesh floeMesh = {};
     std::vector<Floe> floes;
     Mesh turtleMesh = {}, crabMesh = {}, birdBody = {}, birdWing = {};
@@ -2076,6 +2241,8 @@ struct World {
     std::vector<Walker> walkers;
     float fov = 70.0f, fovTarget = 70.0f;   // mouse-wheel zoom
     float clock = 0;             // seconds since you arrived (for the time of day)
+    float timeShift = 0;         // hours added with J / taken away with H
+    float timeHold = 0;          // how long J or H has been held
     float year = 1950.0f;        // timeline year (N / B): pollution builds up as it goes on. Kept when you switch location.
     float yearHold = 0;          // how long N or B has been held
     float breath = 2.0f;         // seconds until you breathe out bubbles
@@ -2092,7 +2259,7 @@ struct World {
     std::vector<Mesh> trashMesh;          // one per TrashKind
     std::vector<Litter> floating, sunk, deadFish, deadMonsters;
     std::vector<Particle> micro;          // microplastics: life = when it shows up (0..1), maxLife = colour
-    // ---- sea monsters at the bottom of the canyon and the Arctic (see MONSTERS) ----
+    // ---- sea monsters at the bottom of the canyon and the Fram Strait (see MONSTERS) ----
     Mesh monBody = {}, monUpper = {}, monLower = {}, monTail = {};
     std::vector<Lurker> lurkers;
     float scareT = -1.0f;        // seconds into the jumpscare (-1 = none happening)
@@ -2124,7 +2291,7 @@ static void UnloadWorld(World& w) {
 // ---------------- Coral chunks ----------------
 
 // =====================================================================
-//  DEEP-SEA GARDENS (Monterey canyon floor ~1,000 m, Arctic bottom ~1,250 m)
+//  DEEP-SEA GARDENS (Monterey canyon floor ~1,000 m)
 //  No sunlight reaches these depths, so nothing here is a plant: the "forests" are animals -
 //  cold-water corals, glass sponges, sea pens and anemones - with sea stars, brittle stars,
 //  urchins and sea cucumbers on the mud. All of these really live in these places.
@@ -2307,13 +2474,7 @@ static void AddDeepGarden(MeshBuilder& mb, int loc, const GroundSampler& gs, int
                 else if (t < 0.65f) { kind = DK_SPONGE;    size = Lerp(0.6f, 1.6f, u); }
                 else if (t < 0.85f) { kind = DK_ANEMONE;   size = Lerp(0.3f, 0.8f, u); }
                 else                { kind = DK_SOFT;      size = Lerp(0.4f, 0.9f, u); }
-            } else {             // Arctic
-                if (t < 0.30f)      { kind = DK_SOFT;      size = Lerp(0.4f, 0.9f, u); }
-                else if (t < 0.55f) { kind = DK_SPONGE;    size = Lerp(0.6f, 1.6f, u); }
-                else if (t < 0.75f) { kind = DK_ANEMONE;   size = Lerp(0.3f, 0.8f, u); }
-                else if (t < 0.92f) { kind = DK_BUBBLEGUM; size = Lerp(1.5f, 3.0f, u); }
-                else                { kind = DK_BAMBOO;    size = Lerp(1.2f, 2.5f, u); }
-            }
+            } else continue;
             if (far && size * (kind == DK_ANEMONE ? 1.3f : 1.0f) < minSize) continue;
             Vector3 b = { x, h, z };
             Rng ir(seed);
@@ -2365,7 +2526,7 @@ static void AddDeepGarden(MeshBuilder& mb, int loc, const GroundSampler& gs, int
             float r = ir.r(0.15f, 0.35f);
             Color col = ToColor(starCol[ir.i(0, 3)]);
             AddSeaStar(mb, ir, c, r, col);
-        } else if (t < (loc == 2 ? 0.60f : 0.40f)) {      // brittle stars (they carpet the Arctic bottom)
+        } else if (t < 0.40f) {                           // brittle stars
             if (far) continue;
             float r = ir.r(0.15f, 0.3f);
             Color col = ToColor(Mix3({ 0.62f, 0.58f, 0.52f }, { 0.75f, 0.60f, 0.55f }, ir.f()));
@@ -2377,11 +2538,163 @@ static void AddDeepGarden(MeshBuilder& mb, int loc, const GroundSampler& gs, int
             if (far) continue;
             float len = ir.r(0.3f, 0.55f);
             AddSeaCucumber(mb, ir, c, len, loc == 1 ? ToColor({ 0.95f, 0.70f, 0.75f }) : ToColor({ 0.80f, 0.50f, 0.30f }));
-        } else {                                          // rocks (in the Arctic: stones dropped by melting icebergs)
+        } else {                                          // rocks
             Vector3 rad = { ir.r(0.3f, 0.9f), ir.r(0.2f, 0.5f), ir.r(0.3f, 0.9f) };
             Color col = ToColor(Mix3({ 0.42f, 0.40f, 0.38f }, { 0.30f, 0.30f, 0.32f }, ir.f()));
             if (!far) AddBlob(mb, ir, c, rad, 3, 6, col, 0.3f, 0.15f);
             else if (rad.x + rad.z >= minSize) FarLump(mb, c, 0.5f * (rad.x + rad.z), rad.y, col, -5.0f);
+        }
+    }
+}
+
+// =====================================================================
+//  HAUSGARTEN (Fram Strait, ~2,500 m): the animals seen on the seafloor by the AWI observatory's towed cameras
+//  (Soltwedel et al. 2009; Taylor et al. 2016, 2017; Bergmann et al.). Small animals are drawn ~3x life size so
+//  you can see them, like the small fish. Everything is pale: there is no light down here to show off colours in.
+//   - brittle star Ophiocten gracilis: the most common animal on the slope, in carpets on the mud
+//   - sea cucumbers Kolga hyalina (translucent pink, in swarms) and Elpidia heckeri (small, pale, thousands)
+//   - stalked glass sponge Caulophacus arcticus and the carnivorous sponge Cladorhiza gelida
+//   - sea lily Bathycrinus carpenterii: a stalked crinoid, a feathery crown on a thread-thin stem
+//   - anemones (Bathyphellia margaritacea, a purple actinian) and the soft coral Gersemia fruticosa
+//   - cushion star Hymenaster pellucidus, the urchin Pourtalesia jeffreysi, the sea spider Ascorhynchus abyssi
+//   - dropstones: rocks rafted out by icebergs and dropped as they melted - the only hard ground, so sponges and
+//     anemones settle on them; and the tubes of worms (Byglides groenlandica) sticking out of the mud
+// =====================================================================
+static void AddStalkedSponge(MeshBuilder& mb, Rng& rng, Vector3 base, float h) {          // Caulophacus arcticus
+    Color c = ToColor(Mix3({ 0.92f, 0.90f, 0.82f }, { 0.85f, 0.83f, 0.74f }, rng.f()));
+    Vector3 top = { base.x + rng.r(-0.08f, 0.08f) * h, base.y + h, base.z + rng.r(-0.08f, 0.08f) * h };
+    AddTube(mb, Vector3Subtract(base, Vector3Scale(UP, 0.05f)), top, 0.035f * h, 0.03f * h, 5, Shade(c, 0.8f), c, c, CAP_NONE);
+    AddBlob(mb, rng, top, { 0.38f * h, 0.06f * h, 0.38f * h }, 2, 9, c, 0.15f, 0.1f);       // the flat disc on top
+}
+static void AddCarnivorousSponge(MeshBuilder& mb, Rng& rng, Vector3 base, float h) {      // Cladorhiza gelida
+    Color c = ToColor({ 0.90f, 0.88f, 0.80f });
+    Vector3 top = { base.x, base.y + h, base.z };
+    AddTube(mb, Vector3Subtract(base, Vector3Scale(UP, 0.03f)), top, 0.03f * h, 0.012f * h, 4, Shade(c, 0.85f), c, c, CAP_NONE);
+    int n = rng.i(5, 8);
+    for (int i = 0; i < n; i++) {                                    // the hooked side filaments it catches food with
+        float t = 0.3f + 0.65f * i / n, a = rng.r(0, 2 * PI);
+        Vector3 p = { base.x, base.y + h * t, base.z };
+        Vector3 q = Vector3Add(p, { cosf(a) * 0.18f * h, 0.05f * h, sinf(a) * 0.18f * h });
+        AddTube(mb, p, q, 0.008f * h, 0.004f * h, 3, c, Shade(c, 1.05f), c, CAP_NONE);
+    }
+}
+static void AddSeaLily(MeshBuilder& mb, Rng& rng, Vector3 base, float h) {                // Bathycrinus carpenterii
+    Color stem = ToColor({ 0.82f, 0.78f, 0.66f }), crown = ToColor({ 0.94f, 0.90f, 0.78f });
+    float lean = rng.r(0, 2 * PI);
+    Vector3 top = { base.x + cosf(lean) * 0.12f * h, base.y + h, base.z + sinf(lean) * 0.12f * h };   // bent by the current
+    AddTube(mb, Vector3Subtract(base, Vector3Scale(UP, 0.03f)), top, 0.012f * h, 0.01f * h, 4, stem, stem, stem, CAP_NONE);
+    for (int i = 0; i < 10; i++) {                                   // ten feathery arms, held up like a closed hand
+        float a = 2 * PI * i / 10 + rng.r(-0.1f, 0.1f);
+        Vector3 tip = Vector3Add(top, { cosf(a) * 0.09f * h, 0.16f * h, sinf(a) * 0.09f * h });
+        AddTube(mb, top, tip, 0.012f * h, 0.004f * h, 3, crown, Shade(crown, 1.05f), crown, CAP_NONE);
+    }
+}
+static void AddDeepAnemone(MeshBuilder& mb, Rng& rng, Vector3 base, float h, Color c) {    // low column, short tentacles
+    AddTube(mb, Vector3Subtract(base, Vector3Scale(UP, 0.03f)), Vector3Add(base, Vector3Scale(UP, h)), 0.32f * h, 0.36f * h, 7, Shade(c, 0.85f), c, c, CAP_NONE);
+    for (int i = 0; i < 12; i++) {
+        float a = 2 * PI * i / 12;
+        Vector3 p = Vector3Add(base, { cosf(a) * 0.3f * h, h, sinf(a) * 0.3f * h });
+        AddTube(mb, p, Vector3Add(p, { cosf(a) * 0.35f * h, 0.25f * h, sinf(a) * 0.35f * h }), 0.04f * h, 0.01f * h, 3, c, Shade(c, 1.1f), c, CAP_NONE);
+    }
+    (void)rng;
+}
+static void AddSmallCucumber(MeshBuilder& mb, Rng& rng, Vector3 c, float len, Color col) {  // a plain little sausage
+    float a = rng.r(0, 2 * PI);
+    Vector3 dir = { cosf(a), 0, sinf(a) };
+    AddBlob(mb, rng, Vector3Add(c, Vector3Scale(UP, len * 0.2f)),
+            { len * 0.5f * fabsf(dir.x) + len * 0.2f, len * 0.2f, len * 0.5f * fabsf(dir.z) + len * 0.2f }, 2, 6, col, 0.15f, 0.1f);
+}
+static void AddSeaSpider(MeshBuilder& mb, Rng& rng, Vector3 c, float r) {                 // Ascorhynchus abyssi
+    Color col = ToColor({ 0.88f, 0.62f, 0.40f });
+    Vector3 body = Vector3Add(c, Vector3Scale(UP, r * 0.35f));
+    AddBlob(mb, rng, body, { r * 0.12f, r * 0.08f, r * 0.3f }, 2, 5, col, 0.0f, 0.1f);
+    for (int i = 0; i < 8; i++) {
+        float a = (i < 4 ? -1.0f : 1.0f) * (0.5f + 0.35f * (i % 4)) + (i < 4 ? 0.0f : PI);
+        Vector3 knee = Vector3Add(body, { cosf(a) * r * 0.55f, r * 0.25f, sinf(a) * r * 0.55f });
+        Vector3 foot = Vector3Add(c, { cosf(a) * r, 0.0f, sinf(a) * r });
+        AddTube(mb, body, knee, r * 0.02f, r * 0.015f, 3, col, col, col, CAP_NONE);
+        AddTube(mb, knee, foot, r * 0.015f, r * 0.01f, 3, col, col, col, CAP_NONE);
+    }
+}
+static void AddHausgarten(MeshBuilder& mb, const GroundSampler& gs, int cx, int cz, bool far, float minSize, std::vector<Obstacle>* obs) {
+    float x0 = cx * CHUNK, z0 = cz * CHUNK;
+    const float S = 3.0f;                                            // small animals drawn this many times bigger
+    Rng dr(HashCell(cx, cz) ^ 0x7A55u);
+    for (int k = 0; k < 4; k++) {                                    // dropstones, with sponges and anemones on them
+        float x = x0 + dr.f() * CHUNK, z = z0 + dr.f() * CHUNK, roll = dr.f();
+        Vector3 rad = { dr.r(0.25f, 0.9f), dr.r(0.2f, 0.55f), dr.r(0.25f, 0.9f) };
+        uint32_t seed = dr.next();
+        if (roll > 0.55f) continue;
+        float h = gs.at(x, z);
+        Vector3 c = { x, h, z };
+        Color col = ToColor(Mix3({ 0.40f, 0.39f, 0.37f }, { 0.30f, 0.30f, 0.31f }, Hash2i(cx * 7 + k, cz)));
+        Rng ir(seed);
+        if (far) { if (rad.x + rad.z >= minSize) FarLump(mb, c, 0.5f * (rad.x + rad.z), rad.y, col, -5.0f); continue; }
+        AddBlob(mb, ir, c, rad, 3, 7, col, 0.35f, 0.15f);
+        Vector3 top = { x, h + rad.y * 0.9f, z };
+        int n = ir.i(0, 3);
+        for (int i = 0; i < n; i++) {
+            Vector3 p = { top.x + ir.r(-0.4f, 0.4f) * rad.x, top.y, top.z + ir.r(-0.4f, 0.4f) * rad.z };
+            if (ir.f() < 0.5f) AddDeepAnemone(mb, ir, p, ir.r(0.04f, 0.07f) * S, ir.f() < 0.6f ? Color{ 236, 230, 222, 255 } : Color{ 150, 90, 160, 255 });
+            else AddStalkedSponge(mb, ir, p, ir.r(0.15f, 0.3f) * S);
+        }
+        if (obs && rad.x > 0.5f) obs->push_back({ x, z, rad.x, h + rad.y });
+    }
+    Rng gr(HashCell(cx, cz) ^ 0x8B66u);
+    for (int k = 0; k < 40; k++) {                                   // the upright animals: sponges, sea lilies, anemones, soft corals
+        float x = x0 + gr.f() * CHUNK, z = z0 + gr.f() * CHUNK, t = gr.f(), u = gr.f();
+        uint32_t seed = gr.next();
+        float patch = SmoothStepF(0.4f, 0.65f, Fbm2(x * 0.03f + 21.0f, z * 0.03f - 8.0f, 3));
+        if (gr.f() > 0.25f + 0.75f * patch) continue;
+        float h = gs.at(x, z) - 0.03f;
+        Vector3 b = { x, h, z };
+        Rng ir(seed);
+        float size;
+        if (t < 0.30f) {                                             // stalked glass sponges, up to ~25 cm tall (x3)
+            size = Lerp(0.15f, 0.25f, u) * S;
+            if (far) { if (size >= minSize) FarSpire(mb, b, size, size * 0.3f, ToColor({ 0.90f, 0.88f, 0.80f }), -5.0f); continue; }
+            AddStalkedSponge(mb, ir, b, size);
+        } else if (t < 0.50f) {                                      // sea lilies
+            size = Lerp(0.12f, 0.2f, u) * S;
+            if (far) continue;
+            AddSeaLily(mb, ir, b, size);
+        } else if (t < 0.65f) {                                      // carnivorous sponges
+            size = Lerp(0.1f, 0.18f, u) * S;
+            if (far) continue;
+            AddCarnivorousSponge(mb, ir, b, size);
+        } else if (t < 0.88f) {                                      // anemones: pearly white or purple
+            size = Lerp(0.03f, 0.06f, u) * S;
+            if (far) continue;
+            AddDeepAnemone(mb, ir, b, size, ir.f() < 0.65f ? Color{ 236, 230, 222, 255 } : Color{ 150, 90, 160, 255 });
+        } else {                                                     // soft coral Gersemia
+            size = Lerp(0.08f, 0.15f, u) * S;
+            if (far) continue;
+            AddSoftCoral(mb, ir, b, size);
+        }
+    }
+    if (far) return;                                                 // everything below is too small to see from far away
+    Rng br(HashCell(cx, cz) ^ 0x9C77u);
+    float swarm = SmoothStepF(0.55f, 0.7f, Fbm2(x0 * 0.006f + 3.0f, z0 * 0.006f + 17.0f, 3));   // where Kolga gathers
+    for (int k = 0; k < 320; k++) {                                  // the little things lying on the mud
+        float x = x0 + br.f() * CHUNK, z = z0 + br.f() * CHUNK, t = br.f();
+        uint32_t seed = br.next();
+        Vector3 c = { x, gs.at(x, z), z };
+        Rng ir(seed);
+        if (t < 0.45f) {                                             // brittle stars (Ophiocten gracilis)
+            AddSeaStar(mb, ir, c, ir.r(0.035f, 0.05f) * S, ToColor(Mix3({ 0.86f, 0.84f, 0.78f }, { 0.72f, 0.68f, 0.62f }, ir.f())), 5, 0.2f);
+        } else if (t < 0.70f) {                                      // Elpidia heckeri: small pale sea cucumbers
+            AddSmallCucumber(mb, ir, c, ir.r(0.02f, 0.04f) * S, ToColor({ 0.90f, 0.82f, 0.80f }));
+        } else if (t < 0.70f + 0.18f * swarm) {                      // Kolga hyalina: translucent pink, in swarms
+            AddSmallCucumber(mb, ir, c, ir.r(0.03f, 0.06f) * S, ToColor({ 0.95f, 0.66f, 0.70f }));
+        } else if (t < 0.92f) {                                      // worm tubes sticking out of the mud
+            Vector3 tip = Vector3Add(c, { ir.r(-0.01f, 0.01f), ir.r(0.02f, 0.04f) * S, ir.r(-0.01f, 0.01f) });
+            AddTube(mb, Vector3Subtract(c, Vector3Scale(UP, 0.02f)), tip, 0.006f * S, 0.005f * S, 3, ToColor({ 0.56f, 0.52f, 0.45f }), ToColor({ 0.64f, 0.60f, 0.52f }), ToColor({ 0.3f, 0.3f, 0.3f }), CAP_NONE);
+        } else if (t < 0.96f) {                                      // cushion star Hymenaster
+            AddSeaStar(mb, ir, c, ir.r(0.04f, 0.07f) * S, ToColor({ 0.92f, 0.78f, 0.76f }), 5, 0.7f);
+        } else if (t < 0.985f) {                                     // urchin Pourtalesia: a small pink bottle
+            AddBlob(mb, ir, Vector3Add(c, Vector3Scale(UP, 0.03f * S)), { 0.02f * S, 0.025f * S, 0.045f * S }, 2, 6, ToColor({ 0.85f, 0.55f, 0.65f }), 0.1f, 0.1f);
+        } else {                                                     // sea spider
+            AddSeaSpider(mb, ir, c, ir.r(0.04f, 0.07f) * S);
         }
     }
 }
@@ -2407,8 +2720,12 @@ static void FillSeabedChunk(MeshBuilder& mb, int loc, const GroundSampler& gs, i
                 AddKelp(mb, ir, { x, h - 0.05f, z }, maxH, !far ? 0 : minSize > 0.0f ? 2 : 1);   // (capped at 25 m down inside)
             }
     }
-    if (loc == 1 || loc == 2) {   // deep-sea gardens on the canyon floor / Arctic bottom
+    if (loc == 1) {   // deep-sea gardens on the canyon floor
         AddDeepGarden(mb, loc, gs, cx, cz, far, minSize, obs);
+        return;
+    }
+    if (loc == 2) {   // the Fram Strait floor, as filmed at HAUSGARTEN
+        AddHausgarten(mb, gs, cx, cz, far, minSize, obs);
         return;
     }
 
@@ -2503,7 +2820,7 @@ static bool HasChunk(const World& w, int cx, int cz) {
 }
 // Builds the nearest missing chunks (up to maxBuild per call) and drops far ones
 static void UpdateCoralChunks(World& w, int maxBuild) {
-    // reef: coral + seaweed; Monterey: kelp on the shelf + deep-sea gardens; Arctic: deep-sea gardens
+    // reef: coral + seaweed; Monterey: kelp on the shelf + deep-sea gardens; Fram Strait: HAUSGARTEN seafloor life
     int ccx = (int)floorf(w.pos.x / CHUNK), ccz = (int)floorf(w.pos.z / CHUNK);
     for (size_t i = 0; i < w.chunks.size();) {
         CoralChunk& c = w.chunks[i];
@@ -2805,7 +3122,7 @@ static void SpawnLife(World& w) {
             w.schools.push_back(sc);
         }
     }
-    if (w.loc == 1 || w.loc == 2) {  // crabs on the deep bottom: Tanner/box crabs in Monterey, snow crabs in the Arctic
+    if (w.loc == 1) {                // crabs on the deep bottom: Tanner/box crabs in Monterey
         if (w.crabMesh.vertexCount == 0) w.crabMesh = BuildCrabMesh();
         for (int i = 0; i < 80; i++) {
             float a = RandRange(0, 2 * PI), d = RandRange(5.0f, i < 40 ? 90.0f : 0.9f * WALKER_RANGE);
@@ -2936,7 +3253,7 @@ static void UpdateLife(World& w, float dt) {
 }
 
 // =====================================================================
-//  MONSTERS: the beasts at the bottom of Monterey Canyon and the Arctic basin
+//  MONSTERS: the (made-up) beasts at the bottom of Monterey Canyon and the Fram Strait
 //  Built from blocks, each face split into little squares of slightly different shades (a pixel-art look).
 //  Long boxy jaws lined with teeth, a glowing lure on a stalk over the mouth, ragged fins at the tail.
 // =====================================================================
@@ -3224,7 +3541,7 @@ static void SpawnPollution(World& w) {
         L.rank = Rand01(); L.seed = RandRange(0, 100); L.depthFrac = 0;
         PlaceLitter(w.loc, L, true);
     }
-    // the deep-sea monsters (canyon and Arctic only): by the end of the century their bodies float up, belly-up
+    // the deep-sea monsters (canyon and Fram Strait only): by the end of the century their bodies float up, belly-up
     w.deadMonsters.resize((w.loc == 1 || w.loc == 2) ? 8 : 0);
     for (size_t i = 0; i < w.deadMonsters.size(); i++) {
         Litter& L = w.deadMonsters[i];
@@ -3314,25 +3631,36 @@ static void BuildWorld(World& w, int loc) {
         w.shoreTex = BuildShoreMap();
     }
 
-    if (loc == 2) {   // Arctic: icebergs + floating sea ice
+    if (loc == 2) {   // Fram Strait: open water over the warm West Spitsbergen Current where you are; the sea ice of
+                      // the East Greenland Current lies to the west (+Z, the way you face). In reality the ice edge
+                      // is usually tens of km further west - here it's pulled in to the far side of the map.
         w.floeMesh = BuildFloe();
-        Vector3 first = { -160.0f, 0.0f, 420.0f };   // one big berg close by
-        for (int i = 0; i < 14; i++) {
-            Vector3 p = first;
-            if (i > 0) {
-                int tries = 0;
-                do {
-                    float a = RandRange(0, 2 * PI), d = RandRange(300.0f, 3800.0f);
-                    p = { sinf(a) * d, 0, cosf(a) * d };
-                } while (LocationHeight(loc, p.x, p.z) > -80.0f && ++tries < 30);
-            }
-            float radius = (i == 0) ? 60.0f : RandRange(15.0f, 90.0f);
-            w.bergs.push_back(BuildIceberg(radius, radius * RandRange(0.35f, 0.7f), (float)i * 13.7f));
-            w.bergPos.push_back(p);
+        // icebergs from Greenland's glaciers, drifting south with the ice: mostly out in the ice to the west
+        struct Plan { Vector3 p; int type; float R; };
+        std::vector<Plan> plan = {
+            { {  -250.0f, 0, 1300.0f }, BERG_TABULAR, 70.0f },     // one that has drifted out of the ice, ahead of you
+            { {   700.0f, 0, 2900.0f }, BERG_BLOCKY,  45.0f },
+            { {  -900.0f, 0, 3600.0f }, BERG_TABULAR, 95.0f },
+            { {   300.0f, 0, 4300.0f }, BERG_DOME,    55.0f },
+            { { -1900.0f, 0, 4700.0f }, BERG_PINNACLE, 40.0f },
+            { {  1800.0f, 0, 4900.0f }, BERG_TABULAR, 80.0f },
+        };
+        for (size_t i = 0; i < plan.size(); i++) {
+            BergShape sh;
+            w.bergs.push_back(BuildIceberg(sh, plan[i].type, plan[i].R, (float)i * 13.7f + 3.1f));
+            sh.pos = plan[i].p;
+            w.bergShape.push_back(sh);
         }
-        for (int i = 0; i < 50; i++) {
-            float a = RandRange(0, 2 * PI), d = RandRange(25.0f, 700.0f);
-            w.floes.push_back({ sinf(a) * d, cosf(a) * d, RandRange(2.0f, 9.0f), RandRange(0, 360) });
+        // sea ice: a few loose floes nearby, more and bigger toward the west, close pack beyond ~3.5 km
+        for (int i = 0; i < 420; i++) {
+            float z = Lerp(300.0f, 5400.0f, sqrtf(Rand01())), x = RandRange(-5000.0f, 5000.0f);
+            float pack = SmoothStepF(1500.0f, 4200.0f, z);
+            if (Rand01() > 0.12f + 0.88f * pack) continue;
+            Floe f = { x, z, Lerp(2.0f, 14.0f, Rand01() * (0.4f + 0.6f * pack)), RandRange(0, 360) };
+            bool inBerg = false;
+            for (const BergShape& bs : w.bergShape)
+                if (Vector2Distance({ f.x, f.z }, { bs.pos.x, bs.pos.z }) < bs.radiusAt(0.0f, atan2f(f.z - bs.pos.z, f.x - bs.pos.x)) + f.scale * 1.5f) inBerg = true;
+            if (!inBerg) w.floes.push_back(f);
         }
     }
 
@@ -3381,7 +3709,7 @@ static void BuildWorld(World& w, int loc) {
     UpdateFarTiles(w, 100000);
     SpawnLife(w);
     SpawnPollution(w);
-    if (loc == 1 || loc == 2) {                 // sea monsters lurk at the bottom of the canyon and the Arctic basin
+    if (loc == 1 || loc == 2) {                 // sea monsters lurk at the bottom of the canyon and the Fram Strait
         BuildMonster(w.monBody, w.monUpper, w.monLower, w.monTail);
         w.lurkers.resize(6);
         for (size_t i = 0; i < w.lurkers.size(); i++) w.lurkers[i].home = { 1e9f, 0, 1e9f };   // placed near you once you're down there
@@ -3565,6 +3893,12 @@ static void UpdateOcean(World& w, Camera3D& cam, float dt) {
     if (IsKeyPressed(KEY_N)) w.year += 1.0f;
     if (IsKeyPressed(KEY_B)) w.year -= 1.0f;
     if (IsKeyPressed(KEY_F)) w.lampOff = !w.lampOff;
+    // time of day: tap J for +10 minutes, H for -10 minutes; hold to keep going
+    float hdir = (IsKeyDown(KEY_J) ? 1.0f : 0.0f) - (IsKeyDown(KEY_H) ? 1.0f : 0.0f);
+    if (IsKeyPressed(KEY_J)) w.timeShift += 10.0f / 60.0f;
+    if (IsKeyPressed(KEY_H)) w.timeShift -= 10.0f / 60.0f;
+    if (hdir != 0.0f) { w.timeHold += dt; if (w.timeHold > 0.4f) w.timeShift += hdir * 2.0f * dt; }   // 2 hours a second
+    else w.timeHold = 0.0f;
     if (tdir != 0.0f) { w.yearHold += dt; if (w.yearHold > 0.4f) w.year += tdir * 15.0f * dt; }
     else { w.yearHold = 0.0f; w.year = roundf(w.year); }
     w.year = Clamp(w.year, 1950.0f, 2100.0f);
@@ -3596,6 +3930,19 @@ static void UpdateOcean(World& w, Camera3D& cam, float dt) {
     if (r > 5500.0f) { w.pos.x *= 5500.0f / r; w.pos.z *= 5500.0f / r; }
 
     PushOutOfLand(w.loc, w.pos, w.vel);
+    for (const BergShape& b : w.bergShape) {        // you can't swim through icebergs, above or below the water
+        float dx = w.pos.x - b.pos.x, dz = w.pos.z - b.pos.z, d = sqrtf(dx * dx + dz * dz);
+        float eyeY = w.pos.y;                       // your height (from last frame; close enough)
+        float R = b.radiusAt(fminf(eyeY, b.levelY.front()), atan2f(dz, dx));
+        if (R <= 0.0f) continue;
+        R += 1.5f;                                  // keep your face a little off the ice
+        if (d < R) {
+            Vector3 n = d > 1e-3f ? Vector3{ dx / d, 0, dz / d } : Vector3{ 1, 0, 0 };
+            w.pos.x = b.pos.x + n.x * R; w.pos.z = b.pos.z + n.z * R;
+            float vn = w.vel.x * n.x + w.vel.z * n.z;
+            if (vn < 0) { w.vel.x -= vn * n.x; w.vel.z -= vn * n.z; }   // slide along it
+        }
+    }
 
     // ---- Height: ride the waves at the surface, or swim freely below ----
     w.ripple.follow(w.pos.x, w.pos.z);
@@ -3665,7 +4012,12 @@ static void UpdateOcean(World& w, Camera3D& cam, float dt) {
 
     // ---- Particles ----
     float top = -(w.waveAmp + 0.6f);
+    // Fram Strait: the West Spitsbergen Current carries the water north (world -X here), strongest near the top
+    Vector3 northW = { -1.0f, 0.0f, 0.0f };
+    auto current = [&](float y) { return w.loc == 2 ? Vector3Scale(northW, 0.02f + 0.10f * expf(fminf(y, 0.0f) / 600.0f)) : Vector3{ 0, 0, 0 }; };
     for (Particle& p : w.plankton) {
+        Vector3 cur = current(p.p.y);
+        p.p.x += cur.x * dt; p.p.z += cur.z * dt;
         p.p.x += (p.v.x + 0.12f * sinf(w.time * 0.5f + p.seed)) * dt;
         p.p.y += p.v.y * dt;
         p.p.z += (p.v.z + 0.12f * cosf(w.time * 0.4f + p.seed)) * dt;
@@ -3771,29 +4123,59 @@ struct OceanGfx {
 
 // The deeper you go, the darker everything gets (darkest at the bottom of each location)
 static float DepthDarkness(const World& w) {
-    static const float floorDepth[3] = { 22.0f, 983.0f, 1250.0f };   // reef lagoon, Monterey canyon floor, Arctic basin floor
+    static const float floorDepth[3] = { 22.0f, 983.0f, 2460.0f };   // reef lagoon, Monterey canyon floor, Fram Strait floor at HG-IV
     return w.under ? 0.85f * Clamp(-w.pos.y / floorDepth[w.loc], 0.0f, 1.0f) : 0.0f;
 }
 // Your flashlight: on underwater (F turns it off), and stronger the darker it is around you
 static float LampStrength(const World& w) {
     if (!w.under || w.lampOff) return 0.0f;
-    return 0.4f + 0.6f * DepthDarkness(w) / 0.85f;
+    return 0.7f + 0.3f * DepthDarkness(w) / 0.85f;
+}
+// Local clock time at this location (0..24): when you arrived, plus time passed, plus J / H
+static float TimeOfDay(const World& w) {
+    float h = fmodf(START_HOUR[w.loc] + w.clock / 3600.0f + w.timeShift, 24.0f);
+    return h < 0 ? h + 24.0f : h;
+}
+// The sun right now: direction in the world (y = up) and its height above the horizon in degrees
+static Vector3 SunNow(const World& w, float* elevation = nullptr) {
+    float el, compass;
+    SolarPosition(w.loc, TimeOfDay(w), el, compass);
+    if (elevation) *elevation = el;
+    float az = (FACING[w.loc] - compass) * DEG2RAD, e = el * DEG2RAD;   // world azimuth: 0 = ahead at spawn, + = left
+    return { cosf(e) * sinf(az), sinf(e), cosf(e) * cosf(az) };
+}
+// How much daylight there is (1 = as bright as this place's noon, 0 = night). Twilight fades over the
+// sun's last degrees below the horizon (the Fram Strait in November never gets past twilight).
+static float Daylight(const World&, float el) {
+    return SmoothStepF(-14.0f, 4.0f, el);     // full day once the sun is 4 deg up; twilight fades out by 14 deg below
 }
 static void SetEnvUniforms(Shader s, const World& w, Vector3 camPos) {
     const OceanEnv& e = ENVS[w.loc];
     float pol = Pollution(w.year);                         // later years: smoggy sky, murky grey-green water
     auto murk = [](Vector3 c) { float l = 0.3f * c.x + 0.59f * c.y + 0.11f * c.z; return Vector3{ l * 1.05f, l * 1.12f, l * 0.85f }; };
-    SetU3(s, "sunDir", SunDirection(e));
-    SetU3(s, "sunColor", Vector3Lerp(e.sunColor, { 0.95f, 0.84f, 0.68f }, 0.45f * pol));
-    SetU3(s, "skyZenith", Vector3Lerp(e.skyZenith, { 0.50f, 0.52f, 0.54f }, 0.6f * pol));
-    SetU3(s, "skyHorizon", Vector3Lerp(e.skyHorizon, { 0.74f, 0.70f, 0.62f }, 0.65f * pol));
+    float sunEl;
+    Vector3 sunDir = SunNow(w, &sunEl);
+    float day = Daylight(w, sunEl);
+    // low sun: warm light and an orange horizon (only when it's lower than this place's noon sun)
+    float dusk = SmoothStepF(15.0f, 0.0f, sunEl) * SmoothStepF(-10.0f, -2.0f, sunEl);   // orange near the horizon; deep twilight stays blue
+    float sunUp = SmoothStepF(-3.0f, 3.0f, sunEl);
+    Vector3 sunCol = Vector3Scale(Vector3Lerp(e.sunColor, { 1.0f, 0.55f, 0.30f }, dusk), sunUp);
+    Vector3 zen = Vector3Lerp({ 0.012f, 0.018f, 0.045f }, Vector3Lerp(e.skyZenith, { 0.28f, 0.32f, 0.55f }, dusk * 0.6f), day);
+    Vector3 hor = Vector3Lerp({ 0.03f, 0.04f, 0.08f }, Vector3Lerp(e.skyHorizon, { 0.98f, 0.58f, 0.36f }, dusk * 0.8f), day);
+    SetU3(s, "sunDir", sunDir);
+    SetU3(s, "sunColor", Vector3Lerp(sunCol, Vector3Scale({ 0.95f, 0.84f, 0.68f }, sunUp), 0.45f * pol));
+    SetU3(s, "skyZenith", Vector3Lerp(zen, Vector3Scale({ 0.50f, 0.52f, 0.54f }, day), 0.6f * pol));
+    SetU3(s, "skyHorizon", Vector3Lerp(hor, Vector3Scale({ 0.74f, 0.70f, 0.62f }, day), 0.65f * pol));
+    SetU1(s, "daylight", day);
+    SetU1(s, "aurora", w.loc == 2 ? 1.0f - day : 0.0f);   // northern lights over the Fram Strait in the polar night
     SetU1(s, "cloudCover", Lerp(e.cloudCover, 0.75f, 0.5f * pol));
     SetU1(s, "time", w.time);
     SetU3(s, "camPos", camPos);
-    SetU1(s, "fogDensity", e.fogDensity * (1.0f + 4.0f * pol));
-    SetU3(s, "waterDeep", Vector3Lerp(e.waterDeep, murk(e.waterDeep), 0.85f * pol));
-    SetU3(s, "waterSurface", Vector3Lerp(e.waterSurface, murk(e.waterSurface), 0.85f * pol));
-    SetU3(s, "absorb", Vector3Scale(e.absorbRatio, (1.0f + 2.0f * pol) / e.clarity));
+    SetU1(s, "fogDensity", e.fogDensity);
+    float waterLight = 0.12f + 0.88f * day;                // the water is dark at night too
+    SetU3(s, "waterDeep", Vector3Scale(Vector3Lerp(e.waterDeep, murk(e.waterDeep), 0.85f * pol), waterLight));
+    SetU3(s, "waterSurface", Vector3Scale(Vector3Lerp(e.waterSurface, murk(e.waterSurface), 0.85f * pol), waterLight));
+    SetU3(s, "absorb", Vector3Scale(e.absorbRatio, 1.0f / e.clarity));
     SetU1(s, "pollution", pol);
     SetU1(s, "bleachable", 1.0f);
     SetU1(s, "camUnder", w.under ? 1.0f : 0.0f);
@@ -3816,14 +4198,23 @@ static void SetEnvUniforms(Shader s, const World& w, Vector3 camPos) {
 }
 
 // Approximate water temperature at a depth (metres) for each location
-static float WaterTemperature(int loc, float depth) {
+static float WaterTemperature(int loc, float depth, float year) {
     if (loc == 0) return 27.4f - 0.035f * depth;                                     // warm, well-mixed tropical water
     if (loc == 1) return 4.0f + 10.0f * expf(-depth / 120.0f);                       // ~14 °C at the top, ~4 °C down in the canyon
-    return -0.6f - 1.0f * expf(-depth / 60.0f) + 1.4f * expf(-powf((depth - 400.0f) / 250.0f, 2.0f));   // near-freezing, warmer Atlantic layer ~400 m
+    // Fram Strait at HG-IV, from the AWI / NPI mooring array at 78°50'N:
+    //  - top ~250 m: Atlantic Water of the West Spitsbergen Current, 3.1 °C on average (Beszczynska-Möller et al. 2012)
+    //  - ~2,500 m: deep water at -0.85 °C in the 2020s, up from about -0.95 °C in the 1980s (Karam et al. 2024)
+    //  - in between: a smooth blend through the bottom of the Atlantic layer (0 °C at ~900 m)
+    float t = depth < 250.0f ? 3.1f
+            : depth < 900.0f ? Lerp(3.1f, 0.0f, SmoothStepF(250.0f, 900.0f, depth))
+            : Lerp(0.0f, -0.85f, SmoothStepF(900.0f, 2500.0f, depth));
+    // Through the years (relative to the mid-2020s): the upper ocean warms ~0.3 °C per decade (NOAA Arctic Report
+    // Card, Arctic SST 1982-2025) and the deep water ~0.025 °C per decade (~0.1 °C since the 1980s). Before 1982 there's
+    // no record, so it stays at the 1982 value; after 2025 the same trends simply carry on (not a climate model).
+    float yrs = fmaxf(year, 1982.0f) - 2025.0f;
+    float upper = 1.0f - SmoothStepF(250.0f, 1200.0f, depth);
+    return t + yrs * (0.03f * upper + 0.0025f * (1.0f - upper));
 }
-static const float AIR_TEMP[3]   = { 29.0f, 16.0f, -9.0f };    // °C, typical late-November air
-static const float FACING[3]     = { 0.0f, 270.0f, 180.0f };   // compass direction you face on arrival (0 = north)
-static const float START_HOUR[3] = { 12.0f, 12.0f, 12.0f };    // clock time when you arrive: noon everywhere
 
 // Triangle helper: raylib wants a fixed winding order, so fix it here
 static void Tri2(Vector2 a, Vector2 b, Vector2 c, Color col) {
@@ -3869,6 +4260,57 @@ static void DrawCompass(float cx, float cy, float r, float heading, int fontSize
     const char* deg = TextFormat("%d°", (int)roundf(fmodf(fmodf(heading, 360.0f) + 360.0f, 360.0f)) % 360);
     int dw = MeasureText(deg, fontSize);
     DrawText(deg, (int)(cx - dw / 2.0f), (int)(cy + r + fontSize * 1.3f), fontSize, Fade(WHITE, 0.85f));
+}
+
+// A clock in the same style as the compass: 12 at the top, an hour hand (the compass arrow's colour) and a
+// thinner minute hand, the time written underneath, and a little sun or moon showing whether it's day.
+static void DrawClock(float cx, float cy, float r, float hours, bool sunUp, int fontSize) {
+    Vector2 c = { cx, cy };
+    auto at = [&](float deg, float rad) { float a = deg * DEG2RAD; return Vector2{ cx + sinf(a) * rad, cy - cosf(a) * rad }; };
+    DrawCircleV(c, r, Fade(BLACK, 0.35f));
+    DrawRing(c, r - 2.0f, r, 0.0f, 360.0f, 64, Fade(WHITE, 0.85f));
+    DrawRing(c, r * 0.62f, r * 0.62f + 1.0f, 0.0f, 360.0f, 48, Fade(WHITE, 0.35f));
+    for (int m = 0; m < 60; m++) {                // tick marks: longer every 5 minutes, longest at 12 / 3 / 6 / 9
+        if (m % 5 != 0 && r < 30.0f) continue;   // small dial: only the 5-minute ticks
+        float len = (m % 15 == 0) ? 0.22f : (m % 5 == 0) ? 0.15f : 0.05f;
+        DrawLineEx(at(m * 6.0f, r - 2.0f), at(m * 6.0f, r * (1.0f - len)), m % 5 == 0 ? 2.0f : 1.0f, Fade(WHITE, m % 5 == 0 ? 0.7f : 0.35f));
+    }
+    const char* lbl[4] = { "12", "3", "6", "9" };
+    for (int i = 0; i < 4; i++) {                 // numbers just outside the ring, like the compass letters
+        Vector2 p = at(i * 90.0f, r + fontSize * 0.85f);
+        int tw = MeasureText(lbl[i], fontSize);
+        DrawText(lbl[i], (int)(p.x - tw / 2.0f), (int)(p.y - fontSize / 2.0f), fontSize, i == 0 ? Color{ 255, 110, 90, 255 } : WHITE);
+    }
+    // day / night badge inside the dial
+    Vector2 badge = { cx, cy + r * 0.38f };
+    if (sunUp) {
+        DrawCircleV(badge, r * 0.10f, Color{ 255, 210, 90, 220 });
+        for (int k = 0; k < 8; k++) DrawLineEx(Vector2Add(badge, { sinf(k * PI / 4) * r * 0.14f, cosf(k * PI / 4) * r * 0.14f }),
+                                               Vector2Add(badge, { sinf(k * PI / 4) * r * 0.19f, cosf(k * PI / 4) * r * 0.19f }), 1.5f, Color{ 255, 210, 90, 200 });
+    } else {
+        DrawCircleV(badge, r * 0.11f, Color{ 220, 230, 255, 220 });
+        DrawCircleV(Vector2Add(badge, { r * 0.05f, -r * 0.03f }), r * 0.095f, Color{ 20, 25, 40, 255 });   // crescent
+    }
+    float minutes = fmodf(hours, 1.0f) * 60.0f;
+    float hourDeg = fmodf(hours, 12.0f) * 30.0f, minDeg = minutes * 6.0f;
+    Color arrow = { 150, 255, 250, 255 };
+    {   // hour hand: short and wide, shaped like the compass arrow
+        Vector2 tip = at(hourDeg, r * 0.55f), tail = at(hourDeg + 180.0f, r * 0.16f);
+        Vector2 l = at(hourDeg - 90.0f, r * 0.10f), rr = at(hourDeg + 90.0f, r * 0.10f);
+        Tri2(tip, l, c, arrow); Tri2(tip, c, rr, Shade(arrow, 0.75f));
+        Tri2(c, l, tail, Fade(arrow, 0.45f)); Tri2(c, tail, rr, Fade(arrow, 0.35f));
+    }
+    {   // minute hand: long and thin
+        Vector2 tip = at(minDeg, r * 0.86f), tail = at(minDeg + 180.0f, r * 0.18f);
+        Vector2 l = at(minDeg - 90.0f, r * 0.045f), rr = at(minDeg + 90.0f, r * 0.045f);
+        Tri2(tip, l, c, WHITE); Tri2(tip, c, rr, Fade(WHITE, 0.8f));
+        Tri2(c, l, tail, Fade(WHITE, 0.4f)); Tri2(c, tail, rr, Fade(WHITE, 0.3f));
+    }
+    DrawCircleV(c, r * 0.07f, WHITE);
+    int hh = (int)hours % 24, mm = (int)minutes;
+    const char* t = TextFormat("%02d:%02d", hh, mm);
+    int tw = MeasureText(t, fontSize);
+    DrawText(t, (int)(cx - tw / 2.0f), (int)(cy + r + fontSize * 1.3f), fontSize, Fade(WHITE, 0.85f));
 }
 
 // Timeline from 1950 to 2100 with a red marker at the current year (N = forward, B = back). Display only for now.
@@ -4158,7 +4600,7 @@ static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh)
         DrawMonsters(w, cam, g);
         DrawPollution(w, cam, g);
         for (size_t i = 0; i < w.bergs.size(); i++)
-            DrawMesh(w.bergs[i], g.worldMat, MatrixTranslate(w.bergPos[i].x, 0, w.bergPos[i].z));
+            DrawMesh(w.bergs[i], g.worldMat, MatrixTranslate(w.bergShape[i].pos.x, 0, w.bergShape[i].pos.z));
         for (const Floe& f : w.floes) {
             float y = Gerstner(w.waves, f.x, f.z, w.time, nullptr).y;
             Matrix m = MatrixMultiply(MatrixMultiply(MatrixScale(f.scale, 1, f.scale), MatrixRotateY(f.rot * DEG2RAD)),
@@ -4176,8 +4618,8 @@ static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh)
                 float dist = Vector3Distance(p.p, cam.position);
                 float a = (w.under ? 0.6f : expf(p.p.y / 12.0f) * 0.8f) * (1.0f - Clamp(dist / 42.0f, 0.0f, 1.0f));
                 if (w.under) {                           // specks your flashlight catches stay bright
-                    float inBeam = SmoothStepF(0.7f, 0.96f, Vector3DotProduct(Vector3Scale(Vector3Subtract(p.p, cam.position), 1.0f / fmaxf(dist, 0.01f)), fwdCam));
-                    a *= Clamp(lit + lamp * 1.5f * inBeam * expf(-dist * 0.02f), 0.0f, 1.0f);
+                    float inBeam = SmoothStepF(0.62f, 0.95f, Vector3DotProduct(Vector3Scale(Vector3Subtract(p.p, cam.position), 1.0f / fmaxf(dist, 0.01f)), fwdCam));
+                    a *= Clamp(lit + lamp * 3.0f * inBeam * expf(-dist * 0.01f), 0.0f, 1.0f);
                 }
                 if (a > 0.01f) DrawBillboard(cam, g.dot, p.p, p.size, Fade(e.planktonTint, a));
             }
@@ -4216,8 +4658,8 @@ static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh)
                 Vector3 to = Vector3Subtract(p.p, cam.position);
                 float dist = Vector3Length(to);
                 if (dist > MICRO_HALF || Vector3DotProduct(to, fwdCam) < 0.0f) continue;
-                float inBeam = SmoothStepF(0.7f, 0.96f, Vector3DotProduct(to, fwdCam) / fmaxf(dist, 0.01f));
-                float a = 0.9f * (1.0f - dist / MICRO_HALF) * Clamp(lit + lamp * 1.5f * inBeam * expf(-dist * 0.02f), 0.0f, 1.0f);
+                float inBeam = SmoothStepF(0.62f, 0.95f, Vector3DotProduct(to, fwdCam) / fmaxf(dist, 0.01f));
+                float a = 0.9f * (1.0f - dist / MICRO_HALF) * Clamp(lit + lamp * 3.0f * inBeam * expf(-dist * 0.01f), 0.0f, 1.0f);
                 if (a > 0.02f) DrawBillboard(cam, g.dot, p.p, p.size * 2.0f, Fade(MICRO_COL[(int)p.maxLife % 7], a));
             }
             EndBlendMode();
@@ -4225,9 +4667,12 @@ static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh)
         }
 
         if (w.under) {                // shafts of sunlight
-            Vector3 down = RefractV(Vector3Negate(SunDirection(e)), UP, 1.0f / 1.333f);
+            float shaftEl;
+            Vector3 sunNow = SunNow(w, &shaftEl);
+            if (sunNow.y < 0.05f) sunNow = Vector3Normalize({ sunNow.x, 0.05f, sunNow.z });
+            Vector3 down = RefractV(Vector3Negate(sunNow), UP, 1.0f / 1.333f);
             Vector3 rayUp = Vector3Normalize(Vector3Negate(down));
-            float strength = expf(-fmaxf(-cam.position.y, 0.0f) / 25.0f) * (1.0f - DepthDarkness(w));
+            float strength = expf(-fmaxf(-cam.position.y, 0.0f) / 25.0f) * (1.0f - DepthDarkness(w)) * Daylight(w, shaftEl);
             rlDrawRenderBatchActive(); rlDisableDepthMask();
             BeginBlendMode(BLEND_ADDITIVE);
             for (const Particle& p : w.rays) {
@@ -4289,18 +4734,19 @@ static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh)
     DrawText(depthTxt, 24, top + big + 8, small, Fade(WHITE, 0.9f));
     // Conditions panel (all locations)
     float depthNow = w.under ? fmaxf(-w.pos.y, 0.0f) : 0.0f;
-    float hours = fmodf(START_HOUR[w.loc] + w.clock / 3600.0f, 24.0f);
-    int hh = (int)hours, mm = (int)((hours - hh) * 60.0f);
-    const char* info[3] = {
-        TextFormat("Temperature: water %.1f°C   air %.0f°C", WaterTemperature(w.loc, depthNow), AIR_TEMP[w.loc]),
-        TextFormat("Time of day: %02d:%02d", hh, mm),
+    const char* info[2] = {
+        TextFormat("Temperature: water %.1f°C   air %.0f°C", WaterTemperature(w.loc, depthNow, w.year), AIR_TEMP[w.loc]),
         TextFormat("Active fish: %d", (int)(w.fish.size() * (1.0f - 0.8f * powf(Pollution(w.year), 1.3f)))),
     };
-    for (int i = 0; i < 3; i++) DrawText(info[i], 24, top + big + 8 + (small + 6) * (i + 1), small, Fade(WHITE, 0.9f));
-    const char* help = "Mouse: look    Wheel: zoom    WASD: swim    Shift: faster    Ctrl: dive    Space: rise    N / B: time travel    F: flashlight    Esc: back";
+    for (int i = 0; i < 2; i++) DrawText(info[i], 24, top + big + 8 + (small + 6) * (i + 1), small, Fade(WHITE, 0.9f));
+    const char* help = "Mouse: look    Wheel: zoom    WASD: swim    Shift: faster    Ctrl: dive    Space: rise    N / B: time travel    H / J: time of day    F: flashlight    Esc: back";
     DrawText(help, (sw - MeasureText(help, small)) / 2, sh - small - 20, small, Fade(WHITE, 0.8f));
     float cr = sh / 22.0f, cy = cr + small * 1.7f + 10.0f;                 // leave room above for the "N"
-    DrawCompass(sw / 2.0f, cy, cr, FACING[w.loc] - w.yaw * RAD2DEG, small);
+    float gap = cr * 2.0f;                                                 // compass on the left, clock on the right
+    DrawCompass(sw / 2.0f - gap, cy, cr, FACING[w.loc] - w.yaw * RAD2DEG, small);
+    float sunElHud;
+    SunNow(w, &sunElHud);
+    DrawClock(sw / 2.0f + gap, cy, cr, TimeOfDay(w), sunElHud > -0.5f, small);
     float tlY = cy + cr + small * 2.3f + small + 18.0f;
     DrawTimeline(sw / 2.0f, tlY, sh * 0.45f, w.year, small);
     {   // ocean health (a game meter, not real data): falls as pollution builds up
@@ -4564,7 +5010,7 @@ int main() {
             bool overCircle = CheckCollisionPointCircle(mouse, circleC, (float)circleR);
             if (overCircle) hoverAny = true;
             if (overCircle && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
-                // TODO: open settings / credits screen
+                screen = SCREEN_CREDITS;
             }
 
             bool overBack = CheckCollisionPointCircle(mouse, backC, (float)circleR);
@@ -4583,6 +5029,10 @@ int main() {
                 }
             }
             if (IsKeyPressed(KEY_ESCAPE)) quit = true;
+        } else if (screen == SCREEN_CREDITS) {
+            bool overBack = CheckCollisionPointCircle(mouse, backC, (float)circleR);
+            if (overBack) hoverAny = true;
+            if ((overBack && IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) || IsKeyPressed(KEY_ESCAPE)) screen = SCREEN_LOCATIONS;
         } else if (screen == SCREEN_OCEAN) {
             UpdateOcean(world, cam, GetFrameTime());
             if (IsKeyPressed(KEY_ESCAPE)) {
@@ -4674,6 +5124,48 @@ int main() {
                 }
 
                 DrawFPS(10, 10);
+            } else if (screen == SCREEN_CREDITS) {
+                DrawTexturePro(bg, src, dst, (Vector2){ 0, 0 }, 0.0f, WHITE);
+                DrawPixelGrid(screenWidth, screenHeight, 100, 2);
+                DrawRectangle(0, 0, screenWidth, screenHeight, Fade(BLACK, 0.45f));
+                const char* ct = "Credits";
+                DrawText(ct, (screenWidth - MeasureText(ct, fontSize)) / 2, textY, fontSize, WHITE);
+
+                // the names: role in small letters, name big underneath, one under another down the middle
+                int roleSize = screenHeight / 30, nameBig = screenHeight / 16;
+                int rowH = roleSize + nameBig + screenHeight / 18;
+                int y = (screenHeight - rowH * CREDIT_COUNT) / 2 + screenHeight / 20;
+                float panelW = screenWidth * 0.42f;
+                Rectangle panel = { (screenWidth - panelW) / 2.0f, y - screenHeight * 0.04f, panelW, rowH * CREDIT_COUNT + screenHeight * 0.05f };
+                DrawRectangleRec(panel, Fade(BLACK, 0.3f));
+                DrawRectangleLinesEx(panel, 5, edge);
+                for (int i = 0; i < CREDIT_COUNT; i++) {
+                    const char* role = CREDITS[i][0];
+                    const char* who  = CREDITS[i][1];
+                    int ns = nameBig;
+                    while (ns > 8 && MeasureText(who, ns) > panelW - 60) ns--;   // long names shrink to fit
+                    DrawText(role, (screenWidth - MeasureText(role, roleSize)) / 2, y, roleSize, textCol);
+                    DrawText(who, (screenWidth - MeasureText(who, ns)) / 2, y + roleSize + 10, ns, WHITE);
+                    y += rowH;
+                }
+                const char* made = "Made with raylib";
+                int ms = screenHeight / 45;
+                DrawText(made, (screenWidth - MeasureText(made, ms)) / 2, screenHeight - ms - screenHeight / 25, ms, Fade(textCol, 0.7f));
+
+                // the same X as the location screen, back to it
+                bool overBack = CheckCollisionPointCircle(mouse, backC, (float)circleR);
+                {
+                    Color xc = overBack ? edgeHover : textCol;
+                    float a = circleR * 0.72f;
+                    DrawLineEx({ backC.x - a, backC.y - a }, { backC.x + a, backC.y + a }, 5.0f, xc);
+                    DrawLineEx({ backC.x - a, backC.y + a }, { backC.x + a, backC.y - a }, 5.0f, xc);
+                }
+                Vector2 bTip  = { backTipX,  backC.y };
+                Vector2 bTail = { backTailX, backC.y };
+                DrawLineEx(bTail, bTip, 3, textCol);
+                DrawLineEx(bTip, (Vector2){ bTip.x - arrowHead, bTip.y - arrowHead / 2 }, 3, textCol);
+                DrawLineEx(bTip, (Vector2){ bTip.x - arrowHead, bTip.y + arrowHead / 2 }, 3, textCol);
+                DrawText(backLabel, (int)backLabelX, (int)labelY, circleLabelSize, textCol);
             } else if (screen == SCREEN_LOADING) {
                 DrawTexturePro(bg, src, dst, (Vector2){ 0, 0 }, 0.0f, WHITE);
                 DrawRectangle(0, 0, screenWidth, screenHeight, Fade(BLACK, 0.55f));
