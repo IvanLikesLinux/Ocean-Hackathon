@@ -447,6 +447,8 @@ uniform float fogDensity;
 uniform vec3  waterDeep;
 uniform vec3  absorb;      // per-channel light loss per metre of water
 uniform float camUnder;    // 1 when the camera is below the water surface
+uniform float pollution;   // 0 in 1950 .. 1 in 2100: colour drains out, the water turns murky
+uniform float bleachable;  // 1 = this can bleach and grey (corals, seabed, land); 0 = keeps its colours (fish, plastic)
 uniform float darkness;    // 0..0.85: how much darker everything gets the deeper you are (your lamp isn't dimmed)
 uniform float lampOn;      // your flashlight's strength (0 = off)
 uniform vec3  lampDir;     // which way it points (where you look)
@@ -671,6 +673,15 @@ void main() {
     vec3 N = normalize(vNormal);
     if (!gl_FrontFacing) N = -N;           // leaves, vase coral etc. are seen from both sides
     vec3 base = vColor.rgb;
+    if (pollution > 0.0 && bleachable > 0.5) {   // the years go by: coral bleaches white, then dies grey; everything else dulls
+        float lum = dot(base, vec3(0.299, 0.587, 0.114));
+        float sat = max(max(base.r, base.g), base.b) - min(min(base.r, base.g), base.b);
+        float under = 1.0 - smoothstep(-0.6, 0.2, vPos.y);
+        float bleach = clamp(sat * 2.0, 0.0, 1.0) * under * smoothstep(0.15, 0.45, pollution) * (1.0 - smoothstep(0.55, 0.9, pollution));
+        vec3 dead = vec3(lum) * vec3(0.98, 0.95, 0.88) * mix(1.0, 0.72, under);           // dull grey-brown
+        base = mix(base, vec3(0.94, 0.93, 0.90), bleach * 0.9);
+        base = mix(base, dead, smoothstep(mix(0.05, 0.4, clamp(sat * 2.0, 0.0, 1.0) * under), 1.0, pollution) * mix(0.6, 0.95, under));
+    }
     vec3 toFrag = vPos - camPos;
     float dist = length(toFrag);
     float closeUp = 1.0 - smoothstep(30.0, 350.0, dist);
@@ -851,7 +862,7 @@ void main() {
 
     // Colour of the water itself, plus sunlight glowing through thin wave tops
     float shallow = 1.0 - smoothstep(0.3, 6.0, depthS);
-    vec3 surfCol = mix(waterSurface, vec3(0.20, 0.80, 0.76), shallow);
+    vec3 surfCol = mix(waterSurface, mix(vec3(0.20, 0.80, 0.76), vec3(0.42, 0.47, 0.42), pollution), shallow);
     vec3 sunFlat = normalize(vec3(sunDir.x, 0.25, sunDir.z));
     float sss = pow(max(dot(-V, sunFlat), 0.0), 4.0) * smoothstep(0.0, 1.0, crest);
     vec3 body = surfCol * (0.5 + 0.5*max(dot(N, sunDir), 0.0)) + vec3(0.10, 0.70, 0.60) * sss * 0.8;
@@ -861,7 +872,14 @@ void main() {
     float P = mix(1200.0, 150.0, smoothstep(0.01, 0.2, fp));       // glints widen (and dim) far away instead of flickering
     float spec = pow(sr, P) * 40.0 * pow(P / 1200.0, 0.8) + pow(sr, 80.0) * 0.5;   // sun glitter
     vec3 col = mix(refr, refl, fres) + sunColor * spec;
-    col = mix(col, vec3(0.94, 0.97, 0.98) * (0.75 + 0.25*max(dot(N, sunDir), 0.0)), foam);
+    if (pollution > 0.0) {                    // oil slicks: dark patches with a rainbow sheen
+        float slick = smoothstep(0.56, 0.74, fbm(vXZ * 0.010 + vec2(time * 0.004, 0.0))) * smoothstep(0.25, 0.9, pollution)
+                    * (1.0 - smoothstep(300.0, 2500.0, dist));
+        vec3 rainbow = 0.5 + 0.5 * cos(6.2831 * (vec3(0.0, 0.33, 0.67) + fbm(vXZ * 0.07) * 2.5 + dot(N, V) * 1.5));
+        col = mix(col, col * 0.45 + rainbow * 0.22, slick * 0.75);
+    }
+    vec3 foamCol = mix(vec3(0.94, 0.97, 0.98), vec3(0.66, 0.60, 0.50), pollution * 0.8);   // foam turns into brown scum
+    col = mix(col, foamCol * (0.75 + 0.25*max(dot(N, sunDir), 0.0)), foam);
 
     float fogA;
     col = applyFog(col, vPos, fogA);
@@ -2026,6 +2044,8 @@ struct RippleSim {
 // A sea monster's pose: where it is, which way it faces, how wide its jaws are open
 struct MonsterPose { Vector3 pos, fwd, up; float jaw, tail, scale; };
 struct Lurker { Vector3 home, pos, fwd; float angle, radius, speed, height, seed; };
+// A piece of rubbish (or a dead fish): 'rank' 0..1 decides from what pollution level on it's there
+struct Litter { Vector3 pos; float yaw, roll, scale, rank, seed, depthFrac; int kind; bool ok; };
 
 struct World {
     int loc = -1;
@@ -2056,7 +2076,7 @@ struct World {
     std::vector<Walker> walkers;
     float fov = 70.0f, fovTarget = 70.0f;   // mouse-wheel zoom
     float clock = 0;             // seconds since you arrived (for the time of day)
-    float year = 2026.0f;        // timeline year (N / B). Kept when you switch location.
+    float year = 1950.0f;        // timeline year (N / B): pollution builds up as it goes on. Kept when you switch location.
     float yearHold = 0;          // how long N or B has been held
     float breath = 2.0f;         // seconds until you breathe out bubbles
     // player
@@ -2068,6 +2088,10 @@ struct World {
     bool lampOff = false;        // F switches your flashlight off / on
     Vector3 up = { 0, 1, 0 };
     int lookSkip = 0;
+    // ---- pollution (gets worse with the year, see Pollution) ----
+    std::vector<Mesh> trashMesh;          // one per TrashKind
+    std::vector<Litter> floating, sunk, deadFish, deadMonsters;
+    std::vector<Particle> micro;          // microplastics: life = when it shows up (0..1), maxLife = colour
     // ---- sea monsters at the bottom of the canyon and the Arctic (see MONSTERS) ----
     Mesh monBody = {}, monUpper = {}, monLower = {}, monTail = {};
     std::vector<Lurker> lurkers;
@@ -2087,6 +2111,7 @@ static float RandRange(float a, float b) { return a + (b - a) * Rand01(); }
 static void UnloadMeshes(std::vector<Mesh>& v) { for (Mesh& m : v) UnloadMesh(m); v.clear(); }
 static void UnloadFarTile(FarTile& t);
 static void UnloadWorld(World& w) {
+    UnloadMeshes(w.trashMesh);
     UnloadMeshes(w.terrain); UnloadMeshes(w.islandPatches); UnloadMeshes(w.vegetation); UnloadMeshes(w.bergs); UnloadMeshes(w.fishMesh);
     for (CoralChunk& c : w.chunks) if (c.mesh.vertexCount > 0) UnloadMesh(c.mesh);
     for (FarTile& t : w.tiles) UnloadFarTile(t);
@@ -3041,6 +3066,222 @@ static void BuildMonster(Mesh& body, Mesh& upper, Mesh& lower, Mesh& tail) {
     }
 }
 
+// =====================================================================
+//  POLLUTION: as the years go by (1950 -> 2100) plastic piles up on the water and in it, fish die,
+//  coral bleaches and greys (in the shaders), the water turns murky and the sky smoggy.
+// =====================================================================
+static float WrapAxis(float p, float c, float half);
+static float Pollution(float year) { return powf(Clamp((year - 1950.0f) / 150.0f, 0.0f, 1.0f), 1.15f); }
+
+enum TrashKind { TR_BOTTLE_CLEAR, TR_BOTTLE_GREEN, TR_BAG_WHITE, TR_BAG_BLUE, TR_CAN, TR_FOAM, TR_TYRE, TR_JERRYCAN,
+                 TR_FLIPFLOP, TR_NET, TR_BUOY, TR_CRATE, TRASH_KINDS };
+static const float TRASH_SCALE[TRASH_KINDS] = { 2.6f, 2.6f, 2.2f, 2.2f, 3.2f, 1.6f, 1.4f, 1.7f, 2.6f, 1.2f, 2.0f, 1.4f };
+
+static void TrashBox(MeshBuilder& mb, Vector3 mn, Vector3 mx, Color c, Matrix m = MatrixIdentity()) {
+    BlockPalette pal = { { c, c, c, c } };
+    AddBlock(mb, m, mn, mx, pal, 1, 10.0f);
+}
+// cylinder along Y from y0 to y1 (radius r0 at the bottom, r1 at the top), closed at both ends
+static void TrashCyl(MeshBuilder& mb, float y0, float y1, float r0, float r1, Color side, Color cap, int seg = 10, Matrix m = MatrixIdentity()) {
+    Vector3 c0 = Vector3Transform({ 0, y0, 0 }, m), c1 = Vector3Transform({ 0, y1, 0 }, m), mid = Vector3Lerp(c0, c1, 0.5f);
+    for (int i = 0; i < seg; i++) {
+        float a = 2 * PI * i / seg, b = 2 * PI * (i + 1) / seg;
+        Vector3 p0 = Vector3Transform({ cosf(a) * r0, y0, sinf(a) * r0 }, m), p1 = Vector3Transform({ cosf(b) * r0, y0, sinf(b) * r0 }, m);
+        Vector3 q0 = Vector3Transform({ cosf(a) * r1, y1, sinf(a) * r1 }, m), q1 = Vector3Transform({ cosf(b) * r1, y1, sinf(b) * r1 }, m);
+        mb.triIn(p0, p1, q1, side, mid); mb.triIn(p0, q1, q0, side, mid);
+        mb.triIn(c0, p1, p0, cap, mid);  mb.triIn(c1, q0, q1, cap, mid);
+    }
+}
+// lumpy squashed ball (bags, buoys, foam chunks)
+static void TrashBlob(MeshBuilder& mb, Vector3 c, Vector3 r, Color col, float lumpy, uint32_t seed, int segU = 10, int segV = 6) {
+    Rng rng(seed);
+    std::vector<float> bump((segU + 1) * (segV + 1));
+    for (float& b : bump) b = 1.0f + lumpy * (rng.f() - 0.5f) * 2.0f;
+    for (int v = 0; v <= segV; v++) bump[v * (segU + 1) + segU] = bump[v * (segU + 1)];
+    auto P = [&](int u, int v) {
+        float th = 2 * PI * u / segU, ph = PI * v / segV - PI / 2, k = bump[v * (segU + 1) + u];
+        return Vector3{ c.x + cosf(ph) * cosf(th) * r.x * k, c.y + sinf(ph) * r.y * k, c.z + cosf(ph) * sinf(th) * r.z * k };
+    };
+    for (int v = 0; v < segV; v++)
+        for (int u = 0; u < segU; u++) {
+            Color cc = rng.f() < 0.3f ? ToColor(Vector3Scale({ col.r / 255.0f, col.g / 255.0f, col.b / 255.0f }, 0.88f)) : col;
+            mb.triIn(P(u, v), P(u + 1, v), P(u + 1, v + 1), cc, c); mb.triIn(P(u, v), P(u + 1, v + 1), P(u, v + 1), cc, c);
+        }
+}
+// Each piece is built lying the way it floats: y = 0 is the waterline
+static void BuildTrashMeshes(std::vector<Mesh>& out) {
+    out.resize(TRASH_KINDS);
+    Matrix lying = MatrixMultiply(MatrixRotateZ(PI / 2), MatrixTranslate(0, 0.02f, 0));   // bottles and cans float on their side
+    for (int k = 0; k < TRASH_KINDS; k++) {
+        MeshBuilder mb;
+        switch (k) {
+        case TR_BOTTLE_CLEAR: case TR_BOTTLE_GREEN: {
+            Color body = k == TR_BOTTLE_CLEAR ? Color{ 190, 225, 235, 255 } : Color{ 70, 150, 90, 255 };
+            TrashCyl(mb, -0.15f, 0.08f, 0.085f, 0.085f, body, body, 10, lying);
+            TrashCyl(mb, 0.08f, 0.14f, 0.085f, 0.035f, body, body, 10, lying);
+            TrashCyl(mb, 0.14f, 0.175f, 0.04f, 0.04f, k == TR_BOTTLE_CLEAR ? Color{ 30, 90, 200, 255 } : Color{ 240, 240, 240, 255 }, WHITE, 8, lying);
+            TrashCyl(mb, -0.05f, 0.03f, 0.088f, 0.088f, k == TR_BOTTLE_CLEAR ? Color{ 220, 40, 40, 255 } : Color{ 245, 210, 60, 255 }, body, 10, lying);   // label
+        } break;
+        case TR_BAG_WHITE: TrashBlob(mb, { 0, 0.0f, 0 }, { 0.36f, 0.07f, 0.28f }, { 235, 235, 230, 255 }, 0.45f, 11, 12, 6);
+                           TrashBlob(mb, { 0.28f, 0.02f, 0.05f }, { 0.12f, 0.05f, 0.05f }, { 225, 225, 220, 255 }, 0.3f, 12, 6, 4); break;
+        case TR_BAG_BLUE:  TrashBlob(mb, { 0, 0.0f, 0 }, { 0.34f, 0.07f, 0.30f }, { 120, 170, 225, 255 }, 0.5f, 13, 12, 6); break;
+        case TR_CAN: TrashCyl(mb, -0.06f, 0.06f, 0.033f, 0.033f, { 210, 30, 35, 255 }, { 200, 200, 205, 255 }, 10, lying); break;
+        case TR_FOAM: {
+            Rng r(5);
+            TrashBox(mb, { -0.32f, -0.1f, -0.22f }, { 0.32f, 0.12f, 0.22f }, { 240, 240, 236, 255 });
+            for (int i = 0; i < 3; i++) TrashBlob(mb, { r.r(-0.5f, 0.5f), 0.0f, r.r(-0.4f, 0.4f) }, { 0.12f, 0.07f, 0.1f }, { 236, 236, 230, 255 }, 0.5f, 20 + i, 6, 4);
+        } break;
+        case TR_TYRE: {
+            const int A = 16, B = 6; float R = 0.32f, r = 0.11f;
+            auto T = [&](int i, int j) { float a = 2 * PI * i / A, b = 2 * PI * j / B; return Vector3{ (R + r * cosf(b)) * cosf(a), r * sinf(b), (R + r * cosf(b)) * sinf(a) }; };
+            for (int i = 0; i < A; i++) for (int j = 0; j < B; j++) {
+                float a = 2 * PI * (i + 0.5f) / A;
+                Vector3 ring = { R * cosf(a), 0, R * sinf(a) };
+                Color c = (j % 2) ? Color{ 22, 22, 24, 255 } : Color{ 34, 34, 36, 255 };
+                mb.triIn(T(i, j), T(i + 1, j), T(i + 1, j + 1), c, ring); mb.triIn(T(i, j), T(i + 1, j + 1), T(i, j + 1), c, ring);
+            }
+        } break;
+        case TR_JERRYCAN:
+            TrashBox(mb, { -0.2f, -0.12f, -0.14f }, { 0.2f, 0.14f, 0.14f }, { 235, 190, 30, 255 });
+            TrashCyl(mb, 0.14f, 0.22f, 0.04f, 0.04f, { 30, 30, 30, 255 }, { 30, 30, 30, 255 }, 8, MatrixTranslate(0.12f, 0, 0));
+            TrashBox(mb, { -0.12f, 0.14f, -0.03f }, { 0.02f, 0.2f, 0.03f }, { 220, 175, 25, 255 }); break;
+        case TR_FLIPFLOP:
+            TrashBlob(mb, { 0, 0.0f, 0 }, { 0.13f, 0.02f, 0.05f }, { 240, 90, 140, 255 }, 0.05f, 31, 10, 3);
+            TrashBox(mb, { -0.02f, 0.015f, -0.035f }, { 0.04f, 0.035f, 0.035f }, { 40, 40, 40, 255 }); break;
+        case TR_NET: {                                   // a tangle of old fishing net with orange floats
+            Rng r(41);
+            for (int i = 0; i < 26; i++) {
+                Vector3 a = { r.r(-0.8f, 0.8f), r.r(-0.25f, 0.1f), r.r(-0.6f, 0.6f) };
+                Vector3 b = Vector3Add(a, { r.r(-0.6f, 0.6f), r.r(-0.15f, 0.15f), r.r(-0.6f, 0.6f) });
+                BlockPalette pal = { { { 60, 90, 70, 255 }, { 70, 100, 60, 255 }, { 90, 95, 60, 255 }, { 50, 75, 60, 255 } } };
+                AddBeam(mb, a, b, 0.035f, pal, 50 + i);
+            }
+            for (int i = 0; i < 3; i++) TrashBlob(mb, { r.r(-0.7f, 0.7f), 0.0f, r.r(-0.5f, 0.5f) }, { 0.09f, 0.09f, 0.09f }, { 245, 120, 30, 255 }, 0.05f, 60 + i, 8, 5);
+        } break;
+        case TR_BUOY: TrashBlob(mb, { 0, 0.02f, 0 }, { 0.16f, 0.15f, 0.16f }, { 245, 110, 25, 255 }, 0.04f, 71, 10, 6);
+                      TrashCyl(mb, 0.14f, 0.22f, 0.025f, 0.025f, { 200, 200, 200, 255 }, { 200, 200, 200, 255 }, 6); break;
+        case TR_CRATE: {
+            Color c = { 40, 110, 200, 255 };
+            TrashBox(mb, { -0.3f, -0.15f, -0.2f }, { 0.3f, -0.11f, 0.2f }, c);
+            for (int sgn = -1; sgn <= 1; sgn += 2) {
+                TrashBox(mb, { -0.3f, -0.15f, sgn * 0.2f - 0.02f }, { 0.3f, 0.12f, sgn * 0.2f + 0.02f }, c);
+                TrashBox(mb, { sgn * 0.3f - 0.02f, -0.15f, -0.2f }, { sgn * 0.3f + 0.02f, 0.12f, 0.2f }, c);
+            }
+        } break;
+        }
+        out[k] = mb.build();
+    }
+}
+static const float FLOAT_HALF = 150.0f, SUNK_HALF = 110.0f, DEAD_HALF = 130.0f, MICRO_HALF = 24.0f, CARCASS_HALF = 260.0f;
+// Puts a piece of rubbish somewhere (relative to 'around'); things on the water need water there, things below need depth
+static void PlaceLitter(int loc, Litter& L, bool onWater) {
+    float g = LocationHeight(loc, L.pos.x, L.pos.z);
+    L.ok = g < (onWater ? -1.0f : -3.0f);
+    if (!onWater && L.ok) {
+        if (L.depthFrac < 0.0f) L.pos.y = g + 0.12f;                                   // lying on the bottom
+        else L.pos.y = Lerp(-2.0f, g + 2.0f, L.depthFrac);                             // drifting in the water
+    }
+}
+static void SpawnPollution(World& w) {
+    BuildTrashMeshes(w.trashMesh);
+    // floating rubbish: mostly in drifting patches, the rest scattered
+    std::vector<Vector2> patches;
+    for (int i = 0; i < 45; i++) patches.push_back({ RandRange(-FLOAT_HALF, FLOAT_HALF), RandRange(-FLOAT_HALF, FLOAT_HALF) });
+    w.floating.resize(2600);
+    for (Litter& L : w.floating) {
+        if (Rand01() < 0.7f) { Vector2 c = patches[GetRandomValue(0, (int)patches.size() - 1)]; float a = RandRange(0, 2 * PI), r = 18.0f * sqrtf(-2.0f * logf(fmaxf(Rand01(), 1e-4f))) * 0.6f; L.pos = { c.x + cosf(a) * r, 0, c.y + sinf(a) * r }; }
+        else L.pos = { RandRange(-FLOAT_HALF, FLOAT_HALF), 0, RandRange(-FLOAT_HALF, FLOAT_HALF) };
+        float r = Rand01();
+        L.kind = r < 0.16f ? TR_BOTTLE_CLEAR : r < 0.26f ? TR_BOTTLE_GREEN : r < 0.42f ? TR_BAG_WHITE : r < 0.50f ? TR_BAG_BLUE : r < 0.58f ? TR_CAN
+               : r < 0.70f ? TR_FOAM : r < 0.74f ? TR_TYRE : r < 0.78f ? TR_JERRYCAN : r < 0.85f ? TR_FLIPFLOP : r < 0.90f ? TR_NET : r < 0.95f ? TR_BUOY : TR_CRATE;
+        L.yaw = RandRange(0, 2 * PI); L.roll = RandRange(-0.25f, 0.25f); L.scale = TRASH_SCALE[L.kind] * RandRange(0.8f, 1.2f);
+        L.rank = Rand01(); L.seed = RandRange(0, 100); L.depthFrac = 0;
+        PlaceLitter(w.loc, L, true);
+    }
+    // sunken rubbish: bags drifting like jellyfish, bottles and tyres on the bottom
+    w.sunk.resize(420);
+    for (Litter& L : w.sunk) {
+        L.pos = { RandRange(-SUNK_HALF, SUNK_HALF), 0, RandRange(-SUNK_HALF, SUNK_HALF) };
+        bool drifting = Rand01() < 0.45f;
+        float r = Rand01();
+        L.kind = drifting ? (r < 0.6f ? TR_BAG_WHITE : r < 0.85f ? TR_BAG_BLUE : TR_NET)
+                          : (r < 0.25f ? TR_BOTTLE_CLEAR : r < 0.4f ? TR_BOTTLE_GREEN : r < 0.55f ? TR_CAN : r < 0.7f ? TR_TYRE : r < 0.8f ? TR_CRATE : r < 0.9f ? TR_BAG_WHITE : TR_NET);
+        L.depthFrac = drifting ? RandRange(0.05f, 0.9f) : -1.0f;
+        L.yaw = RandRange(0, 2 * PI); L.roll = RandRange(-0.6f, 0.6f); L.scale = TRASH_SCALE[L.kind] * RandRange(0.8f, 1.2f);
+        L.rank = Rand01(); L.seed = RandRange(0, 100);
+        PlaceLitter(w.loc, L, false);
+    }
+    // dead fish floating belly-up (species from this location, not the big animals)
+    std::vector<int> species;
+    for (int sp = 0; sp < FISH_SPECIES; sp++) if (FISH[sp].loc == w.loc && FISH[sp].lenMax < 2.5f) species.push_back(sp);
+    w.deadFish.resize(species.empty() ? 0 : 450);
+    for (Litter& L : w.deadFish) {
+        L.pos = { RandRange(-DEAD_HALF, DEAD_HALF), 0, RandRange(-DEAD_HALF, DEAD_HALF) };
+        L.kind = species[GetRandomValue(0, (int)species.size() - 1)];
+        const FishSpecies& S = FISH[L.kind];
+        L.scale = RandRange(S.lenMin, S.lenMax) * (S.lenMax < 1.2f ? FISH_SIZE_SCALE : 1.0f);
+        L.yaw = RandRange(0, 2 * PI); L.roll = PI * RandRange(0.55f, 1.0f) * (Rand01() < 0.5f ? 1 : -1);   // on its side or belly-up
+        L.rank = Rand01(); L.seed = RandRange(0, 100); L.depthFrac = 0;
+        PlaceLitter(w.loc, L, true);
+    }
+    // the deep-sea monsters (canyon and Arctic only): by the end of the century their bodies float up, belly-up
+    w.deadMonsters.resize((w.loc == 1 || w.loc == 2) ? 8 : 0);
+    for (size_t i = 0; i < w.deadMonsters.size(); i++) {
+        Litter& L = w.deadMonsters[i];
+        L.pos = i == 0 ? Vector3{ RandRange(-40.0f, 40.0f), 0, RandRange(35.0f, 70.0f) }               // one not far from where you start
+                       : Vector3{ RandRange(-CARCASS_HALF, CARCASS_HALF), 0, RandRange(-CARCASS_HALF, CARCASS_HALF) };
+        L.yaw = RandRange(0, 2 * PI); L.roll = PI + RandRange(-0.55f, 0.55f);                        // belly-up, some tipped on their side
+        L.scale = RandRange(0.9f, 1.2f); L.rank = i == 0 ? 0.0f : Rand01(); L.seed = RandRange(0, 100); L.depthFrac = 0; L.kind = 0;
+        L.ok = LocationHeight(w.loc, L.pos.x, L.pos.z) < -20.0f;
+    }
+    // microplastics: tiny coloured specks all through the water
+    w.micro.resize(3000);
+    for (Particle& p : w.micro) {
+        p.p = { RandRange(-MICRO_HALF, MICRO_HALF), RandRange(-40.0f, -0.8f), RandRange(-MICRO_HALF, MICRO_HALF) };
+        p.v = { RandRange(-0.08f, 0.08f), RandRange(-0.03f, 0.02f), RandRange(-0.08f, 0.08f) };
+        p.size = RandRange(0.03f, 0.09f); p.life = Rand01(); p.maxLife = (float)GetRandomValue(0, 6); p.seed = RandRange(0, 100);
+    }
+}
+// Keeps the rubbish, dead fish and microplastics around you as you swim (like the plankton)
+static void UpdatePollution(World& w, float dt) {
+    float pol = Pollution(w.year);
+    if (pol <= 0.0f) return;
+    for (Litter& L : w.floating) {
+        float ox = L.pos.x, oz = L.pos.z;
+        L.pos.x = WrapAxis(L.pos.x, w.pos.x, FLOAT_HALF); L.pos.z = WrapAxis(L.pos.z, w.pos.z, FLOAT_HALF);
+        if (ox != L.pos.x || oz != L.pos.z) PlaceLitter(w.loc, L, true);
+        L.pos.x += 0.05f * dt; L.pos.z += 0.03f * dt;                                   // drifting with the current
+    }
+    for (Litter& L : w.deadFish) {
+        float ox = L.pos.x, oz = L.pos.z;
+        L.pos.x = WrapAxis(L.pos.x, w.pos.x, DEAD_HALF); L.pos.z = WrapAxis(L.pos.z, w.pos.z, DEAD_HALF);
+        if (ox != L.pos.x || oz != L.pos.z) PlaceLitter(w.loc, L, true);
+        L.pos.x += 0.05f * dt; L.pos.z += 0.03f * dt;
+    }
+    for (Litter& L : w.deadMonsters) {
+        float ox = L.pos.x, oz = L.pos.z;
+        L.pos.x = WrapAxis(L.pos.x, w.pos.x, CARCASS_HALF); L.pos.z = WrapAxis(L.pos.z, w.pos.z, CARCASS_HALF);
+        if (ox != L.pos.x || oz != L.pos.z) L.ok = LocationHeight(w.loc, L.pos.x, L.pos.z) < -20.0f;
+        L.pos.x += 0.04f * dt; L.pos.z += 0.025f * dt;
+    }
+    for (Litter& L : w.sunk) {
+        float ox = L.pos.x, oz = L.pos.z;
+        L.pos.x = WrapAxis(L.pos.x, w.pos.x, SUNK_HALF); L.pos.z = WrapAxis(L.pos.z, w.pos.z, SUNK_HALF);
+        if (ox != L.pos.x || oz != L.pos.z) PlaceLitter(w.loc, L, false);
+    }
+    if (!w.under) return;
+    for (Particle& p : w.micro) {
+        p.p.x += (p.v.x + 0.05f * sinf(w.time * 0.6f + p.seed)) * dt;
+        p.p.y += (p.v.y + 0.03f * sinf(w.time * 0.9f + p.seed * 2.0f)) * dt;
+        p.p.z += (p.v.z + 0.05f * cosf(w.time * 0.5f + p.seed)) * dt;
+        p.p.x = WrapAxis(p.p.x, w.pos.x, MICRO_HALF); p.p.z = WrapAxis(p.p.z, w.pos.z, MICRO_HALF);
+        float c = fminf(w.pos.y, -1.0f);
+        if (p.p.y > c + MICRO_HALF) p.p.y -= 2 * MICRO_HALF;
+        if (p.p.y < c - MICRO_HALF) p.p.y += 2 * MICRO_HALF;
+        if (p.p.y > -0.6f) p.p.y -= MICRO_HALF;
+    }
+}
+
 static void BuildWorld(World& w, int loc) {
     float keepYear = w.year;
     UnloadWorld(w);
@@ -3139,6 +3380,7 @@ static void BuildWorld(World& w, int loc) {
     UpdateCoralChunks(w, 1000);
     UpdateFarTiles(w, 100000);
     SpawnLife(w);
+    SpawnPollution(w);
     if (loc == 1 || loc == 2) {                 // sea monsters lurk at the bottom of the canyon and the Arctic basin
         BuildMonster(w.monBody, w.monUpper, w.monLower, w.monTail);
         w.lurkers.resize(6);
@@ -3318,7 +3560,7 @@ static void UpdateOcean(World& w, Camera3D& cam, float dt) {
     w.fov = Lerp(w.fov, w.fovTarget, 1.0f - expf(-dt * 10.0f));
     cam.fovy = w.fov;
     w.clock += dt;
-    // timeline: tap N / B for one year, hold to travel faster (it doesn't change the world yet)
+    // timeline: tap N / B for one year, hold to travel faster (pollution builds up as the years pass)
     float tdir = (IsKeyDown(KEY_N) ? 1.0f : 0.0f) - (IsKeyDown(KEY_B) ? 1.0f : 0.0f);
     if (IsKeyPressed(KEY_N)) w.year += 1.0f;
     if (IsKeyPressed(KEY_B)) w.year -= 1.0f;
@@ -3415,6 +3657,7 @@ static void UpdateOcean(World& w, Camera3D& cam, float dt) {
     cam.target   = Vector3Add(w.pos, look);
     cam.up       = w.up;
     UpdateMonsters(w, cam, look, right, dt);
+    UpdatePollution(w, dt);
 
     UpdateCoralChunks(w, 1);
     UpdateFarTiles(w, 1);
@@ -3538,17 +3781,21 @@ static float LampStrength(const World& w) {
 }
 static void SetEnvUniforms(Shader s, const World& w, Vector3 camPos) {
     const OceanEnv& e = ENVS[w.loc];
+    float pol = Pollution(w.year);                         // later years: smoggy sky, murky grey-green water
+    auto murk = [](Vector3 c) { float l = 0.3f * c.x + 0.59f * c.y + 0.11f * c.z; return Vector3{ l * 1.05f, l * 1.12f, l * 0.85f }; };
     SetU3(s, "sunDir", SunDirection(e));
-    SetU3(s, "sunColor", e.sunColor);
-    SetU3(s, "skyZenith", e.skyZenith);
-    SetU3(s, "skyHorizon", e.skyHorizon);
-    SetU1(s, "cloudCover", e.cloudCover);
+    SetU3(s, "sunColor", Vector3Lerp(e.sunColor, { 0.95f, 0.84f, 0.68f }, 0.45f * pol));
+    SetU3(s, "skyZenith", Vector3Lerp(e.skyZenith, { 0.50f, 0.52f, 0.54f }, 0.6f * pol));
+    SetU3(s, "skyHorizon", Vector3Lerp(e.skyHorizon, { 0.74f, 0.70f, 0.62f }, 0.65f * pol));
+    SetU1(s, "cloudCover", Lerp(e.cloudCover, 0.75f, 0.5f * pol));
     SetU1(s, "time", w.time);
     SetU3(s, "camPos", camPos);
-    SetU1(s, "fogDensity", e.fogDensity);
-    SetU3(s, "waterDeep", e.waterDeep);
-    SetU3(s, "waterSurface", e.waterSurface);
-    SetU3(s, "absorb", Vector3Scale(e.absorbRatio, 1.0f / e.clarity));
+    SetU1(s, "fogDensity", e.fogDensity * (1.0f + 4.0f * pol));
+    SetU3(s, "waterDeep", Vector3Lerp(e.waterDeep, murk(e.waterDeep), 0.85f * pol));
+    SetU3(s, "waterSurface", Vector3Lerp(e.waterSurface, murk(e.waterSurface), 0.85f * pol));
+    SetU3(s, "absorb", Vector3Scale(e.absorbRatio, (1.0f + 2.0f * pol) / e.clarity));
+    SetU1(s, "pollution", pol);
+    SetU1(s, "bleachable", 1.0f);
     SetU1(s, "camUnder", w.under ? 1.0f : 0.0f);
     SetU1(s, "darkness", DepthDarkness(w));
     SetU1(s, "lampOn", LampStrength(w));
@@ -3722,7 +3969,9 @@ static void DrawAnimals(const World& w, Camera3D cam, OceanGfx& g) {
     static std::vector<Matrix> batch[64];
     Vector3 fwd = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
     for (int sp = 0; sp < FISH_SPECIES; sp++) batch[sp].clear();
+    float pol = Pollution(w.year);
     for (const Fish& f : w.fish) {
+        if (pol > 0.0f && Hash2i((int)(&f - w.fish.data()), 977) < 0.8f * powf(pol, 1.3f)) continue;   // fewer and fewer fish are left alive
         Vector3 to = Vector3Subtract(f.pos, cam.position);
         float dist = Vector3Length(to);
         if (dist > LifeRange(f.len) + 20.0f) continue;                      // big animals can be seen from further away
@@ -3758,6 +4007,80 @@ static void DrawAnimals(const World& w, Camera3D cam, OceanGfx& g) {
         DrawMesh(w.birdWing, g.worldMat, MatrixMultiply(MatrixMultiply(MatrixMultiply(MatrixTranslate(0.06f, 0, 0), MatrixScale(-1, 1, 1)),
                                                                        MatrixRotateZ(-flap)), body));
     }
+}
+
+// Floating rubbish, dead fish on the surface, sunken plastic (instanced, no swimming wiggle)
+static void DrawPollution(const World& w, Camera3D cam, OceanGfx& g) {
+    float pol = Pollution(w.year);
+    if (pol <= 0.0f || w.trashMesh.empty()) return;
+    static std::vector<Matrix> batch[TRASH_KINDS], fishBatch[64];
+    for (auto& b : batch) b.clear();
+    for (auto& b : fishBatch) b.clear();
+    Vector3 fwd = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
+    float floatAmount = powf(pol, 1.1f), deadAmount = powf(pol, 1.6f), sunkAmount = powf(pol, 1.2f);
+    auto onSurface = [&](const Litter& L, float sink) {
+        Vector3 n;
+        float y = Gerstner(w.waves, L.pos.x, L.pos.z, w.time, &n).y;
+        float bobRoll = 0.15f * sinf(w.time * 1.3f + L.seed), bobPitch = 0.12f * sinf(w.time * 1.1f + L.seed * 1.7f);
+        return MatrixMultiply(MatrixMultiply(MatrixRotateXYZ({ bobPitch, L.yaw, bobRoll }), MatrixScale(1, 1, 1)),
+                              MatrixTranslate(L.pos.x, y - sink, L.pos.z));
+    };
+    auto visible = [&](Vector3 p, float range, float size) {
+        Vector3 to = Vector3Subtract(p, cam.position);
+        float d = Vector3Length(to);
+        return d < range && Vector3DotProduct(to, fwd) > -size * 2.0f - 1.0f;
+    };
+    for (const Litter& L : w.floating) {
+        if (!L.ok || L.rank > floatAmount || !visible(L.pos, 260.0f, L.scale)) continue;
+        Matrix m = MatrixMultiply(MatrixMultiply(MatrixScale(L.scale, L.scale, L.scale), MatrixRotateZ(L.roll)), onSurface(L, 0.0f));
+        m.m3 = 0; m.m7 = 0;
+        batch[L.kind].push_back(m);
+    }
+    for (const Litter& L : w.deadFish) {
+        if (!L.ok || L.rank > deadAmount || !visible(L.pos, 220.0f, L.scale)) continue;
+        Matrix m = MatrixMultiply(MatrixMultiply(MatrixScale(L.scale, L.scale, L.scale), MatrixRotateZ(L.roll)), onSurface(L, L.scale * 0.04f));
+        m.m3 = 0; m.m7 = 0;                                       // no tail beat: it's dead
+        fishBatch[L.kind].push_back(m);
+    }
+    for (const Litter& L : w.sunk) {
+        if (!L.ok || L.rank > sunkAmount || !visible(L.pos, 140.0f, L.scale)) continue;
+        Vector3 p = L.pos;
+        float sway = 0.0f;
+        if (L.depthFrac >= 0.0f) {                               // bags drift and billow like jellyfish
+            p.y += 0.6f * sinf(w.time * 0.35f + L.seed);
+            p.x += 0.8f * sinf(w.time * 0.12f + L.seed * 3.0f);
+            sway = 0.4f * sinf(w.time * 0.5f + L.seed);
+        }
+        Matrix m = MatrixMultiply(MatrixMultiply(MatrixScale(L.scale, L.scale * (L.depthFrac >= 0 ? 1.0f + 0.25f * sinf(w.time * 0.8f + L.seed) : 1.0f), L.scale),
+                                  MatrixRotateXYZ({ L.roll + sway, L.yaw, 0.3f * sway })), MatrixTranslate(p.x, p.y, p.z));
+        m.m3 = 0; m.m7 = 0;
+        batch[L.kind].push_back(m);
+    }
+    for (int k = 0; k < TRASH_KINDS; k++)
+        if (!batch[k].empty()) DrawMeshInstanced(w.trashMesh[k], g.fishMat, batch[k].data(), (int)batch[k].size());
+    // dead monsters floating belly-up: they start washing up in the 2050s, and by 2100 they're all there
+    float carcassAmount = SmoothStepF(0.55f, 0.97f, pol);
+    if (w.monBody.vertexCount > 0)
+        for (const Litter& L : w.deadMonsters) {
+            if (!L.ok || L.rank > carcassAmount || !visible(L.pos, 900.0f, 15.0f * L.scale)) continue;
+            Vector3 n;
+            float y = Gerstner(w.waves, L.pos.x, L.pos.z, w.time, &n).y;
+            float roll = L.roll + 0.06f * sinf(w.time * 0.7f + L.seed), yaw = L.yaw + 0.03f * sinf(w.time * 0.2f + L.seed);
+            Vector3 fwdM = { sinf(yaw), 0.03f * sinf(w.time * 0.5f + L.seed), cosf(yaw) }, rightM = { cosf(yaw), 0, -sinf(yaw) };
+            MonsterPose P;
+            P.scale = L.scale;
+            P.fwd = fwdM;
+            P.up = Vector3Add(Vector3Scale(rightM, sinf(roll)), { 0, cosf(roll), 0 });
+            P.pos = { L.pos.x, y + L.scale * (1.9f + 1.4f * cosf(roll)), L.pos.z };   // bloated: floats high, belly and teeth up out of the water
+            P.jaw = 0.45f;                                                             // jaw hanging open
+            P.tail = 0.12f * sinf(w.time * 0.4f + L.seed);
+            Matrix body, upper, lower, tail;
+            MonsterParts(P, body, upper, lower, tail);
+            DrawMesh(w.monBody, g.worldMat, body);  DrawMesh(w.monUpper, g.worldMat, upper);
+            DrawMesh(w.monLower, g.worldMat, lower); DrawMesh(w.monTail, g.worldMat, tail);
+        }
+    for (int sp = 0; sp < FISH_SPECIES && sp < 64; sp++)
+        if (!fishBatch[sp].empty()) DrawMeshInstanced(w.fishMesh[sp], g.fishMat, fishBatch[sp].data(), (int)fishBatch[sp].size());
 }
 
 // Draws the lurking monsters and the one in the middle of a jumpscare, plus the glow of their eyes and lures
@@ -3801,6 +4124,7 @@ static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh)
     SetEnvUniforms(g.sky, w, cam.position);
     SetEnvUniforms(g.world, w, cam.position);
     SetEnvUniforms(g.fish, w, cam.position);
+    SetU1(g.fish, "bleachable", 0.0f);          // fish and plastic keep their colours
     SetEnvUniforms(g.water, w, cam.position);
     g.waterMat.maps[MATERIAL_MAP_DIFFUSE].texture  = w.shoreTex.id > 0 ? w.shoreTex : g.whiteTex;
     UpdateTexture(g.rippleTex, w.ripple.cur.data());
@@ -3832,6 +4156,7 @@ static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh)
         DrawSeabed(w, cam, aspect, g);
         DrawAnimals(w, cam, g);
         DrawMonsters(w, cam, g);
+        DrawPollution(w, cam, g);
         for (size_t i = 0; i < w.bergs.size(); i++)
             DrawMesh(w.bergs[i], g.worldMat, MatrixTranslate(w.bergPos[i].x, 0, w.bergPos[i].z));
         for (const Floe& f : w.floes) {
@@ -3879,6 +4204,25 @@ static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh)
         for (const Mesh& m : g.waterMesh) DrawMesh(m, g.waterMat, MatrixTranslate(cam.position.x, 0, cam.position.z));
         rlEnableBackfaceCulling();
         if (w.under) drawPlankton();
+        if (w.under && Pollution(w.year) > 0.0f) {      // microplastics: coloured specks drifting all around you
+            static const Color MICRO_COL[7] = { { 230, 60, 60, 255 }, { 60, 120, 235, 255 }, { 245, 245, 245, 255 }, { 70, 195, 95, 255 },
+                                                { 248, 205, 50, 255 }, { 245, 125, 40, 255 }, { 205, 95, 210, 255 } };
+            float amount = powf(Pollution(w.year), 1.1f), lit = 1.0f - DepthDarkness(w), lamp = LampStrength(w);
+            Vector3 fwdCam = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
+            rlDrawRenderBatchActive(); rlDisableDepthMask();
+            BeginBlendMode(BLEND_ALPHA);
+            for (const Particle& p : w.micro) {
+                if (p.life > amount) continue;
+                Vector3 to = Vector3Subtract(p.p, cam.position);
+                float dist = Vector3Length(to);
+                if (dist > MICRO_HALF || Vector3DotProduct(to, fwdCam) < 0.0f) continue;
+                float inBeam = SmoothStepF(0.7f, 0.96f, Vector3DotProduct(to, fwdCam) / fmaxf(dist, 0.01f));
+                float a = 0.9f * (1.0f - dist / MICRO_HALF) * Clamp(lit + lamp * 1.5f * inBeam * expf(-dist * 0.02f), 0.0f, 1.0f);
+                if (a > 0.02f) DrawBillboard(cam, g.dot, p.p, p.size * 2.0f, Fade(MICRO_COL[(int)p.maxLife % 7], a));
+            }
+            EndBlendMode();
+            rlDrawRenderBatchActive(); rlEnableDepthMask();
+        }
 
         if (w.under) {                // shafts of sunlight
             Vector3 down = RefractV(Vector3Negate(SunDirection(e)), UP, 1.0f / 1.333f);
@@ -3950,14 +4294,26 @@ static void DrawOcean(const World& w, Camera3D cam, OceanGfx& g, int sw, int sh)
     const char* info[3] = {
         TextFormat("Temperature: water %.1f°C   air %.0f°C", WaterTemperature(w.loc, depthNow), AIR_TEMP[w.loc]),
         TextFormat("Time of day: %02d:%02d", hh, mm),
-        TextFormat("Active fish: %d", (int)w.fish.size()),
+        TextFormat("Active fish: %d", (int)(w.fish.size() * (1.0f - 0.8f * powf(Pollution(w.year), 1.3f)))),
     };
     for (int i = 0; i < 3; i++) DrawText(info[i], 24, top + big + 8 + (small + 6) * (i + 1), small, Fade(WHITE, 0.9f));
     const char* help = "Mouse: look    Wheel: zoom    WASD: swim    Shift: faster    Ctrl: dive    Space: rise    N / B: time travel    F: flashlight    Esc: back";
     DrawText(help, (sw - MeasureText(help, small)) / 2, sh - small - 20, small, Fade(WHITE, 0.8f));
     float cr = sh / 22.0f, cy = cr + small * 1.7f + 10.0f;                 // leave room above for the "N"
     DrawCompass(sw / 2.0f, cy, cr, FACING[w.loc] - w.yaw * RAD2DEG, small);
-    DrawTimeline(sw / 2.0f, cy + cr + small * 2.3f + small + 18.0f, sh * 0.45f, w.year, small);
+    float tlY = cy + cr + small * 2.3f + small + 18.0f;
+    DrawTimeline(sw / 2.0f, tlY, sh * 0.45f, w.year, small);
+    {   // ocean health (a game meter, not real data): falls as pollution builds up
+        float health = 1.0f - 0.92f * Pollution(w.year);
+        int lab = std::max(10, (int)(small * 0.8f));
+        float bw = sh * 0.22f, bx = sw / 2.0f - bw / 2.0f, by = tlY + lab + 34.0f;
+        Color hc = ColorFromHSV(120.0f * health, 0.75f, 0.9f);
+        const char* ht = TextFormat("Ocean health: %d%%", (int)roundf(health * 100.0f));
+        DrawRectangleRounded({ bx - 12, by - 6, bw + 24, (float)lab + 22.0f }, 0.3f, 8, Fade(BLACK, 0.35f));
+        DrawText(ht, (int)(sw / 2.0f - MeasureText(ht, lab) / 2.0f), (int)by, lab, Fade(WHITE, 0.9f));
+        DrawRectangle((int)bx, (int)(by + lab + 4), (int)bw, 6, Fade(WHITE, 0.2f));
+        DrawRectangle((int)bx, (int)(by + lab + 4), (int)(bw * health), 6, hc);
+    }
 }
 
 // Soft vertical streak used for the underwater light shafts
