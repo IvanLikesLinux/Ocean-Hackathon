@@ -36,5 +36,5 @@ signed with a paid developer certificate. Click **More info**, then **Run anyway
 Again, I am not signed developer, so MacOS still dosen't trust the file. 
 
 # Credits: 
-Group Coder: Maxim Costev 
-Graphic Designer: Yaashini Sreenivasan
+Group Coder: [redacted]
+Graphic Designer: [redacted]
